@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   BookMarked, BookOpen, Check, ChevronRight, CircleAlert, Clock3, Download,
   Languages, Library, LoaderCircle, Pause, Play, Plus, RefreshCw, Search,
-  ShieldCheck, Sparkles, Square, X,
+  Sparkles, Square, X,
 } from 'lucide-react'
 import { api, sourceImage } from './api'
 import { Reader } from './Reader'
@@ -260,7 +260,7 @@ function App() {
         </form>
         <div className="header-actions">
           <button className="queue-shortcut" onClick={() => document.getElementById('translation-queue')?.scrollIntoView({ behavior: 'smooth' })}><Download /><span>佇列</span><b>{activeJobs.length}</b></button>
-          <div className="admin-chip"><ShieldCheck /><span>最高管理員</span></div>
+          <a className="aulama-link" aria-label="返回 Aulama" href="/">A</a>
         </div>
       </header>
 
