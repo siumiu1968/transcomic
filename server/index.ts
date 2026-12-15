@@ -65,7 +65,9 @@ async function ensurePages(chapterId: number): Promise<void> {
 }
 
 app.get('/transcomic/api/discover', asyncRoute(async (request, response) => {
-  response.json(await books.discover(request.query.refresh === '1'))
+  const refresh = request.query.refresh === '1'
+  const saved = !refresh && request.query.snapshot === '1' ? books.snapshot('discover') : undefined
+  response.json(saved ?? await books.discover(refresh))
 }))
 
 app.get('/transcomic/api/search', asyncRoute(async (request, response) => {
@@ -75,7 +77,9 @@ app.get('/transcomic/api/search', asyncRoute(async (request, response) => {
     response.json({ items: [] })
     return
   }
-  response.json(await books.search(query, searchPage, request.query.refresh === '1'))
+  const refresh = request.query.refresh === '1'
+  const saved = !refresh && request.query.snapshot === '1' ? books.snapshot({query,page:searchPage}) : undefined
+  response.json(saved ?? await books.search(query, searchPage, refresh))
 }))
 
 app.get('/transcomic/api/translation-status', (request, response) => {

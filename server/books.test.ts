@@ -101,6 +101,34 @@ test('search joins identical concurrent requests and labels offline fallback onl
   assert.equal((await books.search('Harbour',1,true)).cached,true)
   await assert.rejects(books.search('Harbour',2),/offline/)
 })
+test('expired shelves and exact search pages display immediately while one refresh is pending',async t=>{
+  let calls=0
+  let finish: ()=>void=()=>{}
+  const pending=new Promise<void>(done=>{finish=done})
+  let now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const {books}=setup(t,{
+    discover:async()=>({trending:[series],updates:[],newTitles:[]}),
+    search:async()=>{if(++calls>1)await pending;return {items:[series],meta:{page:2}}}
+  })
+  await books.discover()
+  await books.search('Harbour',2)
+  assert.equal(books.snapshot('discover'),undefined)
+  assert.equal(books.snapshot({query:'Harbour',page:2}),undefined)
+  now+=16*60_000
+  const first=books.search('Harbour',2)
+  const second=books.search('harbour',2)
+  assert.equal(books.snapshot('discover')?.stale,true)
+  const stored=books.snapshot({query:'HARBOUR',page:2})
+  assert.ok(stored?.stale && 'items' in stored && stored.items[0]?.hid===series.hid)
+  assert.equal(books.snapshot({query:'Harbour',page:1}),undefined)
+  assert.equal(books.snapshot({query:'Harbour II',page:2}),undefined)
+  finish()
+  await Promise.all([first,second])
+  assert.equal(calls,2)
+  assert.equal(books.snapshot({query:'Harbour',page:2}),undefined)
+})
+
 test('offline matching checks alternate titles without returning unrelated books',async t=>{
   let fail=false
   const {books}=setup(t,{discover:async()=>{if(fail)throw Error('offline');return {trending:[series],updates:[series],newTitles:[]}},search:async()=>{throw Error('offline')}})

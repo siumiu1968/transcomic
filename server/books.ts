@@ -11,6 +11,8 @@ type Entry = { saved: number; catalogue: string; details: string }
 export type Shelf = Discover & { updated: number; cached?: boolean }
 export type Search = SearchPage & { cached?: boolean; updated?: number }
 const MAX_WAIT = 15 * 60_000
+const searchKey = (query: string, page: number) =>
+  'search-' + createHash('sha256').update(query.toLowerCase() + '\n' + page).digest('hex')
 const fold = (str: string) => str.toLowerCase().normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, '')
 const statusRank = (row: ChapterRow) => Number(row.translated_pages > 0) * 4 + Number(['queued','translating'].includes(row.status)) * 2 + Number(row.page_count > 0)
 
@@ -49,6 +51,16 @@ export class Books {
     fs.renameSync(file + '.tmp', file)
   }
 
+  // Serve an existing list before a slow refresh, even while a different
+  // reader is already updating it. The follow-up request joins that work.
+  snapshot(key: 'discover' | { query: string; page: number }) {
+    const result = key === 'discover' ? this.read<Shelf>(key) :
+      this.read<Search>(searchKey(key.query,key.page))
+    if (!result?.updated || Date.now()-result.updated < MAX_WAIT) return
+    if ('items' in result && !result.items?.length) return
+    return { ...result, stale: true }
+  }
+
   discover(fresh = false): Promise<Shelf> {
     return this.once('discover', async () => {
       const old = this.read<Shelf>('discover')
@@ -65,7 +77,7 @@ export class Books {
   }
 
   search(query: string, page: number, fresh = false): Promise<Search> {
-    const key = 'search-' + createHash('sha256').update(query.toLowerCase() + '\n' + page).digest('hex')
+    const key = searchKey(query,page)
     return this.once(key, async () => {
       const old = this.read<Search>(key)
       if (!fresh && old?.updated && Date.now() - old.updated < MAX_WAIT) return old

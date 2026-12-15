@@ -40,15 +40,24 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
     const c=new AbortController()
     queueMicrotask(()=>{if(!c.signal.aborted){setError('');setLoading(true)}})
     const url=q ? '/search?q='+encodeURIComponent(q)+'&page='+page : '/discover?view=explore'
-    const req = api<Results|Feed>(url+(retry?'&refresh=1':''),{signal:c.signal})
-    req.then(data=>{
+    const display=(data:Results|Feed)=>{
       if(c.signal.aborted)return
       if ('items' in data) {
         if (q) lastSearch={q,page,data}
         setResults(data)
+      } else {lastFeed=data;setFeed(data)}
+    }
+    const load=async()=>{
+      const first=await api<(Results|Feed)&{stale?:boolean}>(url+(retry?'&refresh=1':'&snapshot=1'),{signal:c.signal})
+      display(first)
+      if(first.stale && !c.signal.aborted) {
+        try {
+          const updated=await api<Results|Feed>(url,{signal:c.signal})
+          display(updated)
+        } catch { display({...first,cached:true}) }
       }
-      else {lastFeed=data;setFeed(data)}
-    }).catch(e=>{if(!c.signal.aborted)setError(errorText(e))}).finally(()=>{if(!c.signal.aborted)setLoading(false)})
+    }
+    void load().catch(e=>{if(!c.signal.aborted)setError(errorText(e))}).finally(()=>{if(!c.signal.aborted)setLoading(false)})
     return ()=>c.abort()
   },[q,page,retry])
   const reload = ()=>setRetry(n=>n+1)
