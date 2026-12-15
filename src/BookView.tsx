@@ -9,13 +9,13 @@ const filters: [ChapterFilter,string][] = [['all','全部'],['pending','未翻�
 const language: Record<string,string> = {ja:'日漫',ko:'韓漫',zh:'華語漫畫',en:'英語漫畫'}
 type Data = { book: Book | null }
 type Batch = { whole: boolean; ids: number[] }
-interface Props { hid: string; go: Go; route: Route; status?: Status; jobs: Job[]; refresh:()=>void; notify:(message:string)=>void }
+interface Props { hid: string; preview?: { title: string; url?: string }; go: Go; route: Route; status?: Status; jobs: Job[]; refresh:()=>void; notify:(message:string)=>void }
 function relativeLabel(route:Route) {
   if(route.area==='library')return '我的書庫'
   if(route.area==='jobs')return '翻譯進度'
   return route.q?'搜尋結果':'探索'
 }
-export function BookView({ hid, go, route, status, jobs, refresh, notify }:Props) {
+export function BookView({ hid, preview, go, route, status, jobs, refresh, notify }:Props) {
   const [book,setBook]=useState<Book>()
   const [loading,setLoading]=useState(false)
   const [error,setError]=useState('')
@@ -95,13 +95,12 @@ export function BookView({ hid, go, route, status, jobs, refresh, notify }:Props
   }
   return <>
     <div className="detail-back"><Back go={back} label={relativeLabel(route)}/>{book&&<a className="source-link" href={'https://comix.ws/title/'+hid} target="_blank" rel="noreferrer">Comix <ExternalLink/></a>}</div>
-    {!book && (loading||!error) && <Loading>正在載入作品…</Loading>}
-    {!book && error && <Message retry={()=>void fetchBook({refresh:true})}>{error}</Message>}
-    {book&&s&&d&&<>
-      <div className="detail">
-        <Cover title={s.title} url={d.poster?.large??s.poster_url} eager/>
-        <div className="description">
-          <h1>{s.title}</h1>
+    {(s || preview) && <div className="detail">
+      <Cover title={s?.title??preview!.title} url={d?.poster?.large??s?.poster_url??preview?.url}
+        alternate={d?.poster?.medium??preview?.url??s?.poster_url} thumbnail={preview?.url} eager/>
+      <div className="description">
+        <h1>{s?.title??preview!.title}</h1>
+        {book&&s&&d&&<>
           <div className="byline">{[d.authors?.join('、'),language[s.source_language],d.year,seriesStatusLabel(s.status)].filter(Boolean).join(' · ')}</div>
           {s.synopsis && <div className="synopsis"><p className={expanded?'':'clamp'}>{synopsisText(s.synopsis)}</p>{isLong && <button className="quiet" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?'收起':'更多'}</button>}</div>}
           <div className="detail-actions">
@@ -109,8 +108,12 @@ export function BookView({ hid, go, route, status, jobs, refresh, notify }:Props
             <button className="secondary" aria-pressed={book.saved} disabled={saving} onClick={()=>void toggleSaved()}>{saving?<LoaderCircle className="spin"/>:book.saved?<BookmarkCheck/>:<Bookmark/>}{book.saved?'已加入書庫':'加入書庫'}</button>
             <button className="ink" disabled={(!chaptersReady.length&&book.complete)||!chapters.length} onClick={()=>setBatch({whole:true,ids:[]})}><Languages/>{!chaptersReady.length&&book.complete?'已全部處理':'翻譯全套'}</button>
           </div>
-        </div>
+        </>}
       </div>
+    </div>}
+    {!book && (loading||!error) && <Loading>正在載入作品…</Loading>}
+    {!book && error && <Message retry={()=>void fetchBook({refresh:true})}>{error}</Message>}
+    {book&&s&&d&&<>
       <div className="chapter-heading">
         <h2>章節{book.complete && <span className="count">{chapters.length}</span>}</h2>
         <div className="head-ops">

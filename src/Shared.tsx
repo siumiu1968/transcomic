@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode, type ComponentProps } from 'react'
 import { ArrowLeft, ArrowRight, ChevronLeft, ChevronRight, LoaderCircle, Search, X } from 'lucide-react'
 import { sourceImage } from './api'
+import { coverSources, drawCover, loadCover } from './covers'
 import type { SearchSeries, Series } from './types'
 import { seriesStatusLabel } from './workbench'
 
@@ -39,20 +40,77 @@ export function SearchBox({ initial='', submit, compact=false }: { initial?:stri
     <button className="submit" type="submit">搜尋</button>
   </form>
 }
-export function Cover({ url, title, eager=false }: { url?: string; title: string; eager?: boolean }) {
-  const src = sourceImage(url)
+export function Cover({ url, alternate, title, thumbnail, eager=false }: { url?: string; alternate?: string; thumbnail?: string; title: string; eager?: boolean }) {
+  const [primary, backup] = coverSources(url, alternate)
+  const thumb = sourceImage(thumbnail)
+  const ref = useRef<HTMLImageElement>(null)
+  const [ready, setReady] = useState('')
+  const [brokenThumb, setBrokenThumb] = useState('')
+  const hasThumb = thumb && thumb !== primary && brokenThumb !== thumb
   const [failed, setFailed] = useState('')
+  useEffect(() => {
+    const img = ref.current
+    if (!img || !primary) return
+    const controller = new AbortController()
+    const { signal } = controller
+    const sources = backup ? [primary, backup] : [primary]
+    let busy = false
+    const start = () => {
+      if (busy || signal.aborted) return
+      busy = true
+      setFailed('')
+      void loadCover(sources, signal, src => drawCover(img, src, signal)).then(() => {
+        if (!signal.aborted) {
+          setReady(primary)
+          stop()
+        }
+      }).catch(() => {
+        if (!signal.aborted) {
+          busy = false
+          setFailed(primary)
+          img.closest('button')?.addEventListener('focus', start, { signal })
+          img.parentElement?.addEventListener('pointerenter', start, { signal })
+        }
+      })
+    }
+    const stop = () => {
+      window.removeEventListener('online', start)
+      document.removeEventListener('visibilitychange', resume)
+      img.closest('button')?.removeEventListener('focus', start)
+      img.parentElement?.removeEventListener('pointerenter', start)
+    }
+    const resume = () => { if (!document.hidden) start() }
+    const activate = () => {
+      window.addEventListener('online', start)
+      document.addEventListener('visibilitychange', resume)
+      start()
+    }
+    let observer: IntersectionObserver | undefined
+    if (eager || !window.IntersectionObserver) activate()
+    else {
+      observer = new IntersectionObserver(entries => {
+        if (entries.some(entry => entry.isIntersecting)) {
+          observer?.disconnect()
+          activate()
+        }
+      }, { rootMargin: '280px 140px' })
+      observer.observe(img)
+    }
+    return () => { controller.abort(); observer?.disconnect(); stop() }
+  }, [primary, backup, eager])
   return <span className="cover">
-    {!src || failed === src ? <span className="cover-fallback">{title}</span> : <img src={src} alt="" loading={eager ? 'eager' : 'lazy'} decoding="async" onError={()=>setFailed(src)}/>}
+    {hasThumb && <img key={'preview-'+thumb} alt="" className="loaded thumbnail" src={thumb} onError={()=>setBrokenThumb(thumb)}/>}
+    {primary && <img key={primary} ref={ref} alt="" decoding="async" className={ready === primary ? 'loaded' : ''}/>}
+    {(!hasThumb && (!primary || failed === primary)) && <span className="cover-fallback">{title}</span>}
   </span>
 }
 export function Card({ item, open, eager=false }: { item: SearchSeries | Series; open: (id: string) => void; eager?:boolean }) {
   const found = 'poster' in item
-  const poster = found ? item.poster.medium ?? item.poster.large : item.poster_url
+  const poster = found ? item.poster.medium : item.poster_url
   const meta = found ? [item.latestChapter > 0 ? '第 ' + item.latestChapter + ' 話' : '', seriesStatusLabel(item.status)].filter(Boolean).join(' · ') :
     item.translated_count ? '已翻譯 ' + item.translated_count + ' 話' : seriesStatusLabel(item.status)
-  return <button className="card" onClick={()=>open(item.hid)} title={item.title}>
-    <Cover title={item.title} url={poster} eager={eager}/>
+  return <button className="card" data-hid={item.hid} data-poster={poster || (found ? item.poster.large : undefined)} onClick={()=>open(item.hid)} title={item.title}>
+    <Cover title={item.title} url={poster} alternate={found ? item.poster.large : undefined} eager={eager}/>
     <span className="card-name">{item.title}</span><span className="card-meta">{meta}</span>
   </button>
 }

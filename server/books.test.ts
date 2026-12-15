@@ -24,6 +24,29 @@ function setup(t:TestContext,overrides:Partial<ComicSource>={}){
   return {store,root,books:new Books(store,source,root),media:new LibraryMedia(root,store,source)}
 }
 
+test('legacy covers must match a stored series before the connector or cache is used',async t=>{
+  const url='https://static.comix.to/1234/i/a/ab/abcdef1234567.jpg'
+  const image=await sharp({create:{width:80,height:120,channels:3,background:'white'}}).jpeg().toBuffer()
+  let calls=0
+  const {store,media}=setup(t,{downloadSource:async raw=>{
+    calls++
+    assert.equal(raw,url)
+    return {body:image,contentType:'image/jpeg'}
+  }})
+  await assert.rejects(media.cover(url),/網域/)
+  store.upsertSeries({...series,poster:{large:url}})
+  for (const invalid of [url+'?v=1',url.replace('1234/','9999/'),url.replace('/i/','/other/'),url.replace('.to/', '.to.example/')]) {
+    await assert.rejects(media.cover(invalid),/網域/)
+  }
+  assert.equal(calls,0)
+  const result=await media.cover(url)
+  assert.equal((await sharp(result).metadata()).format,'webp')
+  assert.deepEqual(await media.cover(url),result)
+  assert.equal(calls,1)
+  store.upsertSeries(series)
+  await assert.rejects(media.cover(url),/網域/)
+})
+
 test('only a verified complete catalogue permits a whole-series request',async t=>{
   const {books,store}=setup(t)
   const a=await books.load(series.hid)

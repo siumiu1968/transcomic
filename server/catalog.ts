@@ -7,6 +7,11 @@ export const validChapter = (link: string, chapterId?: number, hid?: string) => 
   return !!match && (!chapterId || Number(match[2]) === chapterId) && (!hid || match[1] === hid)
 }
 
+// Old library rows used this exact CDN path. These URLs are never accepted
+// from a new catalogue entry and require an existing series record.
+export const legacyCover = (raw: string) =>
+  /^https:\/\/static\.comix\.to\/\d{1,8}\/i\/[a-f0-9]\/[a-f0-9]{2}\/[a-f0-9]{12,40}\.(?:jpg|jpeg|webp|png)$/.test(raw)
+
 export function allowedCover(raw: string): boolean {
   try {
     const u = new URL(raw)

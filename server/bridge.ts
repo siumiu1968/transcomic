@@ -1,5 +1,5 @@
 import { createServer, request, type IncomingMessage, type ServerResponse } from 'node:http'
-import { allowedCover, validChapter, validHid, type BookPage, type SearchPage, type Discover } from './catalog.js'
+import { allowedCover, legacyCover, validChapter, validHid, type BookPage, type SearchPage, type Discover } from './catalog.js'
 import { getComixStatus, imageType, type ComicSource, type SourceImage, type SourceImageRequest } from './comix.js'
 import type { SourcePage, SourceChapter } from './types.js'
 
@@ -17,7 +17,7 @@ export function allowedOperation(op: Operation) {
     case 'book': return typeof op.hid==='string' && validHid(op.hid) && validNumber(op.page,1000) && typeof op.query==='string' && (!op.query || /^\d{1,6}(?:\.\d{1,4})?$/.test(op.query))
     case 'pages': return !!op.chapter && typeof op.chapter.url==='string' && validNumber(op.chapter.id,Number.MAX_SAFE_INTEGER) && validChapter(op.chapter.url,op.chapter.id)
     case 'page': return typeof op.chapter==='string' && validChapter(op.chapter) && validNumber(op.position,1000)
-    case 'cover': return typeof op.url==='string' && allowedCover(op.url)
+    case 'cover': return typeof op.url==='string' && (allowedCover(op.url) || legacyCover(op.url))
     default: return false
   }
 }

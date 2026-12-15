@@ -4,6 +4,8 @@ import { api, errorText, hrefFor, parseRoute, readLocal, writeLocal } from './ap
 import { Account } from './Account'
 import { useAccount } from './useAccount'
 import { BookView } from './BookView'
+import { useCardTravel } from './cardTravel'
+import { useMotion } from './motion'
 import { Explore, Library } from './Explore'
 import { Jobs } from './Jobs'
 import { Reader } from './Reader'
@@ -18,6 +20,8 @@ const areas = [
 export default function App() {
   const user = useAccount()
   const [route,setRoute]=useState(parseRoute)
+  const { root, remember, beforeRoute, preview }=useCardTravel(route)
+  useMotion(root)
   const [library,setLibrary]=useState<Series[]>([])
   const [loading,setLoading]=useState(true)
   const [jobs,setJobs]=useState<Job[]>([])
@@ -33,6 +37,7 @@ export default function App() {
   const dark=theme==='auto'?systemDark:theme==='dark'
   const refresh=useCallback(()=>setVersion(i=>i+1),[])
   const go:Go=useCallback((next,replace=false)=>{
+    beforeRoute(next)
     const href=hrefFor(next)
     if(href!==location.pathname+location.search) {
       if(replace)history.replaceState(history.state,'',href)
@@ -40,12 +45,14 @@ export default function App() {
     }
     setRoute(next)
     if(!next.read)window.scrollTo({top:0,behavior:'instant'})
-    if(keyboard)requestAnimationFrame(()=>main.current?.focus({preventScroll:true}))
-  },[keyboard])
+    if(keyboard)requestAnimationFrame(()=>{
+      if (!main.current?.querySelector('.card:focus')) main.current?.focus({preventScroll:true})
+    })
+  },[keyboard,beforeRoute])
   useEffect(()=>{
     const themeQuery=matchMedia('(prefers-color-scheme: dark)')
     const update=()=>setSystemDark(themeQuery.matches)
-    const pop=()=>setRoute(parseRoute())
+    const pop=()=>{const next=parseRoute();beforeRoute(next);setRoute(next)}
     const key=(event:KeyboardEvent)=>{if(['Tab','Home','End','Enter','Escape',' '].includes(event.key)||event.key.startsWith('Arrow'))setKeyboard(true)}
     const pointer=()=>setKeyboard(false)
     window.addEventListener('popstate',pop)
@@ -53,7 +60,7 @@ export default function App() {
     window.addEventListener('pointerdown',pointer,true)
     themeQuery.addEventListener('change',update)
     return()=>{window.removeEventListener('popstate',pop);window.removeEventListener('keydown',key,true);window.removeEventListener('pointerdown',pointer,true);themeQuery.removeEventListener('change',update)}
-  },[])
+  },[beforeRoute])
   useEffect(()=>{
     const original=document.documentElement.style.backgroundColor
     document.documentElement.style.backgroundColor=dark?'#101114':'#faf9f6'
@@ -91,7 +98,7 @@ export default function App() {
     return()=>{c.abort();clearTimeout(timer)}
   },[route.area,version])
 
-  return <div className={'tc '+(dark?'dark ':'light ')+'standalone'} data-keyboard={keyboard?'true':'false'}>
+  return <div ref={root} onClickCapture={remember} className={'tc '+(dark?'dark ':'light ')+'standalone'} data-keyboard={keyboard?'true':'false'}>
     {route.read?<Reader key={route.read} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:
       <div className="inner">
         <header className="mast">
@@ -115,10 +122,10 @@ export default function App() {
         </header>
         <div ref={main} className="main" role="main" aria-label="漫畫內容" tabIndex={-1}>
           {error && <Message retry={refresh}>{error}</Message>}
-          {route.book ? <BookView key={route.book} hid={route.book} route={route} go={go} status={status} jobs={jobs} refresh={refresh} notify={notify}/>:
+          {route.book ? <BookView key={route.book} hid={route.book} preview={preview} route={route} go={go} status={status} jobs={jobs} refresh={refresh} notify={notify}/>:
             route.area==='library'?<Library loading={loading} library={library} go={go}/>:
             route.area==='jobs'?<Jobs items={jobs} active={active} go={go} status={status} refresh={refresh}/>:
-            <Explore library={library} key={(route.q??'')+'-'+(route.page??1)} route={route} go={go}/>}
+            <Explore library={library} key={hrefFor(route)} route={route} go={go}/>}
         </div>
       </div>}
       {toast&&<div className="toast" role="status">{toast}<IconButton label="關閉通知" onClick={()=>notify('')}><X/></IconButton></div>}

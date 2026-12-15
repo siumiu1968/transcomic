@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isAllowedSourceUrl } from './comix.js'
+import { imageType, isAllowedSourceUrl } from './comix.js'
 import { allowedCover, browsePath, parseChapter, parseSeries, preferredChapters, validChapter } from './catalog.js'
 
 test('Browse URLs preserve Unicode, punctuation and page without injecting parameters', () => {
@@ -10,6 +10,11 @@ test('Browse URLs preserve Unicode, punctuation and page without injecting param
   assert.equal(url.searchParams.get('page'), '2')
   assert.equal(url.searchParams.get('sort'), 'relevance:desc')
   assert.equal(url.searchParams.has('x'), false)
+})
+
+test('legacy JPG response type is normalised without accepting non-images', () => {
+  assert.equal(imageType('image/jpg; charset=binary'),'image/jpeg')
+  assert.throws(()=>imageType('text/html'),/圖片格式無效/)
 })
 
 test('only actual Comix cover paths are public image inputs', () => {

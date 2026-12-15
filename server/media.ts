@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import sharp from 'sharp'
-import { allowedCover } from './catalog.js'
+import { allowedCover, legacyCover } from './catalog.js'
 import type { ComicSource } from './comix.js'
 import type { Store } from './db.js'
 import { cachedOriginalPath } from './premium.js'
@@ -28,8 +28,13 @@ export class LibraryMedia {
     this.pending.set(key, job)
     try { return await job } finally { this.pending.delete(key) }
   }
+  acceptsCover(url: string) {
+    if (allowedCover(url)) return true
+    return legacyCover(url) && !!this.store.db.prepare('SELECT 1 FROM series WHERE poster_url=? LIMIT 1').get(url)
+  }
+
   async cover(url: string) {
-    if (!allowedCover(url)) throw new Error('圖片來源網域不受信任')
+    if (!this.acceptsCover(url)) throw new Error('圖片來源網域不受信任')
     const hash = createHash('sha256').update(url).digest('hex')
     return this.cached(hash, path.join('covers', hash + '.webp'), async () => {
       const source = await this.source.downloadSource(url)

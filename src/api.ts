@@ -1,11 +1,32 @@
 import type { Mark, Route, Series } from './types'
 const base = '/transcomic/api'
 
+export function waitForRetry(delay: number, signal?: AbortSignal | null) {
+  return new Promise<void>((resolve, reject) => {
+    signal?.throwIfAborted()
+    const stop = () => { clearTimeout(timer); reject(signal?.reason) }
+    const timer = setTimeout(() => { signal?.removeEventListener('abort', stop); resolve() }, delay)
+    signal?.addEventListener('abort', stop, { once:true })
+  })
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(base + path, {
+  const request = () => fetch(base + path, {
     ...init, credentials: 'same-origin',
     headers: { Accept: 'application/json', ...(init?.body ? { 'Content-Type': 'application/json' } : {}), ...init?.headers },
   })
+  let response = await request()
+  // A gateway can briefly lose the upstream. Never replay mutations, an
+  // authentication response or an error returned by the app itself.
+  if ((init?.method ?? 'GET') === 'GET') {
+    for (const delay of [450, 1250]) {
+      if (response.redirected || ![502,503,504].includes(response.status) ||
+          response.headers.get('content-type')?.includes('application/json')) break
+      await response.body?.cancel()
+      await waitForRetry(delay, init?.signal)
+      response = await request()
+    }
+  }
   if (response.status === 401 || response.status === 403 || response.redirected) {
     window.dispatchEvent(new Event('aulama:check-session'))
     throw new Error('請用有漫畫權限的 Aulama 帳戶登入。')
@@ -16,7 +37,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T
 }
 
-export const sourceImage = (url?: string) => url && url.startsWith('https://comix.ws/images/covers/') ? base + '/source-image?url=' + encodeURIComponent(url) : ''
+export const sourceImage = (url?: string) => url && (url.startsWith('https://comix.ws/images/covers/') || url.startsWith('https://static.comix.to/')) ? base + '/source-image?url=' + encodeURIComponent(url) : ''
 export function parseRoute(): Route {
   const p = new URL(location.href).searchParams
   const area = p.get('view')

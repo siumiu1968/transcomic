@@ -12,6 +12,10 @@ test('private connector rejects arbitrary destinations, mismatched identifiers a
   assert.equal(allowedOperation({op:'pages',chapter:{id:41,url:valid}}),true)
   assert.equal(allowedOperation({op:'pages',chapter:{id:40,url:valid}}),false)
   assert.equal(allowedOperation({op:'page',chapter:valid,position:0}),false)
+  const legacy='https://static.comix.to/1234/i/a/ab/abcdef1234567.jpg'
+  assert.equal(allowedOperation({op:'cover',url:legacy}),true)
+  assert.equal(allowedOperation({op:'cover',url:legacy+'?src=other'}),false)
+  assert.equal(allowedOperation({op:'cover',url:'https://static.comix.to/test.jpg'}),false)
   assert.equal(allowedOperation({op:'cover',url:'https://comix.ws/account'}),false)
   assert.equal(allowedOperation({op:'cover',url:'https://example.com/file.jpg'}),false)
   assert.equal(allowedOperation({op:'page',chapter:'https://example.com/',position:1}),false)

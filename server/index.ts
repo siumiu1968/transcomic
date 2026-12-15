@@ -5,7 +5,7 @@ import { assertTranslationReady, config, getTranslationStatus } from './config.j
 import { ComixClient, getComixStatus } from './comix.js'
 import { LinkedSource } from './bridge.js'
 import { Books } from './books.js'
-import { allowedCover, validHid } from './catalog.js'
+import { validHid } from './catalog.js'
 import { LibraryMedia } from './media.js'
 import { hasTranslationOutput, Store } from './db.js'
 import { shutdownOcrWorkers } from './ocr.js'
@@ -190,7 +190,7 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
 
 app.get('/transcomic/api/source-image', asyncRoute(async (request, response) => {
   const url = String(request.query.url ?? '')
-  if (url && !allowedCover(url)) { response.status(400).json({error:'無效封面。'}); return }
+  if (url && !media.acceptsCover(url)) { response.status(400).json({error:'無效封面。'}); return }
   const data = url ? await media.cover(url) : await media.original(parseId(request.query.chapterId), parseId(request.query.position))
   response.setHeader('Cache-Control', 'private, max-age=86400')
   response.type('image/webp').send(data)

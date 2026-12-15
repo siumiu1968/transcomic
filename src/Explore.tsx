@@ -8,6 +8,7 @@ import art from './reading.webp'
 const shelves = { trending:'人氣漫畫', updates:'最近更新', newTitles:'新上架' } as const
 const sections = Object.keys(shelves) as (keyof typeof shelves)[]
 let lastFeed: Feed | undefined
+let lastSearch: { q: string; page: number; data: Results } | undefined
 function cacheDate(when?:number) {
   return when ? new Date(when).toLocaleDateString('zh-HK', {month:'short',day:'numeric'}) : ''
 }
@@ -22,11 +23,11 @@ function Continue({go,origin,library}:{go:Go;origin:Route;library:Series[]}) {
 }
 export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]}) {
   const [feed,setFeed] = useState<Feed | undefined>(lastFeed)
-  const [results,setResults] = useState<Results>()
+  const {q,page=1,shelf} = route
+  const [results,setResults] = useState<Results | undefined>(()=>lastSearch && lastSearch.q===q && lastSearch.page===page ? lastSearch.data : undefined)
   const [error,setError] = useState('')
   const [retry,setRetry] = useState(0)
   const [loading,setLoading] = useState(false)
-  const {q,page=1,shelf} = route
   const key = sections.find(k=>k===shelf)
   const open=(hid:string)=>go({...route,book:hid})
   const submit=(text:string)=>{
@@ -42,7 +43,10 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
     const req = api<Results|Feed>(url+(retry?'&refresh=1':''),{signal:c.signal})
     req.then(data=>{
       if(c.signal.aborted)return
-      if ('items' in data) setResults(data)
+      if ('items' in data) {
+        if (q) lastSearch={q,page,data}
+        setResults(data)
+      }
       else {lastFeed=data;setFeed(data)}
     }).catch(e=>{if(!c.signal.aborted)setError(errorText(e))}).finally(()=>{if(!c.signal.aborted)setLoading(false)})
     return ()=>c.abort()

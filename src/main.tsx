@@ -3,6 +3,7 @@ import App from './App'
 import base from './index.css?inline'
 import styles from './App.css?inline'
 import reader from './Reader.css?inline'
+import motion from './motion.css?inline'
 
 class TransComicWorkspace extends HTMLElement {
   private view?: Root
@@ -20,7 +21,7 @@ class TransComicWorkspace extends HTMLElement {
     if (this.view) return
     const shadow = this.shadowRoot ?? this.attachShadow({mode:'open'})
     const skin = document.createElement('style')
-    skin.textContent = base + styles + reader
+    skin.textContent = base + styles + reader + motion
     const container = document.createElement('div')
     shadow.replaceChildren(skin, container)
     this.view = createRoot(container)

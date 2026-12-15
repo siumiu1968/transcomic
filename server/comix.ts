@@ -44,6 +44,7 @@ export function isAllowedSourceUrl(raw: string): boolean {
 
 export function imageType(value: string): string {
   const type = value.split(';')[0]!.toLowerCase().trim()
+  if (type === 'image/jpg') return 'image/jpeg'
   if (!/^image\/(?:webp|png|jpeg|avif|gif)$/.test(type)) throw new Error('Comix 圖片格式無效')
   return type
 }
