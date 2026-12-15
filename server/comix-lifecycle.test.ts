@@ -59,6 +59,32 @@ test('failed Comix bootstrap closes its browser and a retry mounts a fresh page'
   }
 })
 
+test('slow public searches recover from one network timeout with a fresh tab', async context => {
+  const slow = browserStub({ bootstrap: async () => { throw Object.assign(new Error('timed out'),{name:'TimeoutError'}) } })
+  const normal = browserStub()
+  let launches = 0
+  context.mock.method(chromium, 'launch', async () => launches++ === 0 ? slow.browser : normal.browser)
+  const client = new ComixClient()
+  try {
+    assert.deepEqual(await client.search('comic'),normal.result)
+    assert.equal(slow.closeCalls(),1)
+    assert.equal(launches,2)
+  } finally { await client.close() }
+})
+
+test('an interrupted catalogue connection retries only once before falling back', async context => {
+  let launches = 0
+  context.mock.method(chromium,'launch',async () => {
+    launches++
+    return browserStub({bootstrap:async()=>{throw new Error('page.goto: net::ERR_CONNECTION_RESET')}}).browser
+  })
+  const client = new ComixClient()
+  try {
+    await assert.rejects(client.discover(),/暫時未能完成載入/)
+    assert.equal(launches,2)
+  } finally { await client.close() }
+})
+
 test('closed Comix sessions are disposed before launching a replacement', async (context) => {
   const first = browserStub()
   const second = browserStub()

@@ -116,7 +116,8 @@ export class ComixClient implements ComicSource {
 
   private withTab<T>(name: string, task: (tab: Tab) => Promise<T>): Promise<T> {
     const generation = this.generation
-    const run = async () => {
+    const started = Date.now()
+    const run = async (retry: boolean): Promise<T> => {
       if (generation !== this.generation) throw new Error('Comix 連線已關閉，請重試')
       checkAccess()
       let tab = this.tabs.get(name)
@@ -133,10 +134,16 @@ export class ComixClient implements ComicSource {
             await old.close().catch(() => undefined)
           }
         }
+        // Only a failed catalogue connection can be retried. A challenge, a
+        // refusal, a rate limit or an invalid result must go straight to the UI.
+        if (retry && Date.now()-started < 50_000 && error instanceof Error &&
+            (error.name === 'TimeoutError' || /net::ERR_(?:CONNECTION_(?:RESET|CLOSED|TIMED_OUT)|TIMED_OUT|NETWORK_CHANGED)\b/.test(error.message))) {
+          return run(false)
+        }
         throw sourceError(error)
       }
     }
-    const result = (this.tails.get(name) ?? Promise.resolve()).then(run, run)
+    const result = (this.tails.get(name) ?? Promise.resolve()).then(() => run(name === 'catalog' || name === 'search'))
     this.tails.set(name, result.then(() => {}, () => {}))
     return result
   }
@@ -180,7 +187,7 @@ export class ComixClient implements ComicSource {
         const data = await r.json()
         if (!r.ok() || !Array.isArray(data?.result?.items)) throw new Error(readError)
         return data.result
-      }).catch((e: unknown) => sourceError(e))
+      }).catch((e: unknown) => e instanceof Error && e.name === 'TimeoutError' ? e : sourceError(e))
       const paging = this.lastSearch === query && page.url().startsWith(COMIX + '/browse') ? page.locator('nav[aria-label="Pagination"]').first().getByRole('button', { name: String(current), exact: true }) : undefined
       if (paging && await paging.count() && !await paging.getAttribute('aria-current')) await paging.press('Enter')
       else await this.navigate(page, browsePath(query, current))
