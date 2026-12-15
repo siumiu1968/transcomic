@@ -479,5 +479,8 @@ export function buildOcrHints(words: OcrWord[], imageWidth: number, imageHeight:
       confidence: Math.round(median(reliableCore.length > 0 ? reliableCore : confidences)),
       ...(engines[0] ? { engine: engines[0], engines } : {}),
     }]
-  }).sort((left, right) => left.box.y - right.box.y || right.box.x - left.box.x).slice(0, 120)
+  // Select by reliability before imposing the budget: artwork noise near the
+  // top must not displace clear dialogue at the bottom of a dense page.
+  }).sort((left, right) => right.confidence - left.confidence).slice(0, 120)
+    .sort((left, right) => left.box.y - right.box.y || right.box.x - left.box.x)
 }

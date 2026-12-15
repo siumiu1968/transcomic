@@ -184,6 +184,7 @@ test('a successful page atomically feeds bounded series memory into the next pag
   }))
   try {
     const store = seedStore(folder, chapterId, 2)
+    store.upsertPages(chapterId, pages)
     const original = await sharp({ create: { width: 120, height: 180, channels: 3, background: '#fff' } }).webp().toBuffer()
     for (const position of [1, 2]) {
       const relative = path.join('media', String(chapterId), 'original', `${String(position).padStart(3, '0')}.webp`)

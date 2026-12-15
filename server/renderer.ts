@@ -40,16 +40,18 @@ export function normalizeDisplayText(value: string): string {
     .trim()
   if (!CJK_PATTERN.test(compact)) return compact
   return compact
-    .replace(/\s*([，。！？、：；）》」』】])/gu, '$1')
-    .replace(/([（《「『【])\s*/gu, '$1')
+    .replace(/[ \t]*([，。！？、：；）》」』】])/gu, '$1')
+    .replace(/([（《「『【])[ \t]*/gu, '$1')
     .replace(/[!！]{2,}/gu, '！！')
     .replace(/[?？]{2,}/gu, '？？')
-    .replace(/\s+/g, '')
+    // Keep spaces inside Latin names and explicit dialogue line breaks.
+    .replace(/([\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af])[ \t]+/gu, '$1')
+    .replace(/[ \t]+(?=[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af])/gu, '')
 }
 
 function characterWeight(character: string): number {
   if (/\s/u.test(character)) return 0.3
-  if (CLOSING_PUNCTUATION.has(character) || OPENING_PUNCTUATION.has(character)) return 0.55
+  if (CLOSING_PUNCTUATION.has(character) || OPENING_PUNCTUATION.has(character)) return 1
   if ((character.codePointAt(0) ?? 0) <= 0xff) return 0.58
   return 1
 }
@@ -77,10 +79,8 @@ function balanceParagraph(paragraph: string, maximumWidth: number, fontSize: num
       current += characterWeight(characters[end])
       end += 1
     }
-    if (end < characters.length && CLOSING_PUNCTUATION.has(characters[end])) end += 1
+    while (end < characters.length && CLOSING_PUNCTUATION.has(characters[end])) end += 1
     while (end > start + 1 && OPENING_PUNCTUATION.has(characters[end - 1])) end -= 1
-    const minimumRemaining = remainingLines - 1
-    if (characters.length - end < minimumRemaining) end = characters.length - minimumRemaining
     lines.push(characters.slice(start, end).join(''))
     start = end
   }
@@ -96,14 +96,16 @@ function toPixelRegion(region: TranslationRegion, imageWidth: number, imageHeigh
   if (region.kind === 'sfx') return null
   const text = normalizeDisplayText(region.translation)
   if (!text) return null
+  const boxes = [region.bubble, region.safe, ...(region.lines ?? [])]
+  if (boxes.some((box) => ![box.x, box.y, box.width, box.height].every(Number.isFinite) || box.width <= 0 || box.height <= 0)) return null
   const convert = (box: TranslationRegion['bubble']): PixelBox => {
-    const x = Math.max(0, Math.round(box.x / 1000 * imageWidth))
-    const y = Math.max(0, Math.round(box.y / 1000 * imageHeight))
+    const x = Math.min(imageWidth, Math.max(0, Math.round(box.x / 1000 * imageWidth)))
+    const y = Math.min(imageHeight, Math.max(0, Math.round(box.y / 1000 * imageHeight)))
     return {
       x,
       y,
-      width: Math.min(imageWidth - x, Math.round(box.width / 1000 * imageWidth)),
-      height: Math.min(imageHeight - y, Math.round(box.height / 1000 * imageHeight)),
+      width: Math.max(0, Math.min(imageWidth, Math.round((box.x + box.width) / 1000 * imageWidth)) - x),
+      height: Math.max(0, Math.min(imageHeight, Math.round((box.y + box.height) / 1000 * imageHeight)) - y),
     }
   }
   const bubble = convert(region.bubble)
@@ -134,10 +136,11 @@ async function createTextLayer(region: PixelRegion, imageWidth: number): Promise
       text: {
         text: `<span foreground="${region.captionPlate ? '#ffffff' : '#111111'}" weight="700">${escapeMarkup(lines.join('\n'))}</span>`,
         font: `Noto Sans CJK HK ${fontSize}`,
-        width,
         align: 'centre',
         rgba: true,
-        wrap: 'char',
+        // Lines are already balanced with Chinese punctuation rules. A second
+        // Pango wrap can strand punctuation; measure natural width and shrink.
+        wrap: 'none',
         spacing: 0,
       },
     }).png().toBuffer({ resolveWithObject: true })
@@ -168,6 +171,7 @@ async function createTextLayer(region: PixelRegion, imageWidth: number): Promise
 
 interface InkComponent extends PixelBox {
   area: number
+  pixels?: number[]
 }
 
 interface InkRow extends PixelBox {
@@ -181,7 +185,7 @@ function median(values: number[]): number {
   return sorted[Math.floor(sorted.length / 2)]
 }
 
-function findInkComponents(gray: Uint8Array, width: number, height: number, threshold = 170): InkComponent[] {
+function findInkComponents(gray: Uint8Array, width: number, height: number, threshold = 170, includePixels = false): InkComponent[] {
   const visited = new Uint8Array(gray.length)
   const components: InkComponent[] = []
   const queue = new Int32Array(gray.length)
@@ -210,7 +214,7 @@ function findInkComponents(gray: Uint8Array, width: number, height: number, thre
         queue[tail++] = neighbour
       }
     }
-    if (tail >= 2) components.push({ x: left, y: top, width: right - left + 1, height: bottom - top + 1, area: tail })
+    if (tail >= 2) components.push({ x: left, y: top, width: right - left + 1, height: bottom - top + 1, area: tail, ...(includePixels ? { pixels: Array.from(queue.subarray(0, tail)) } : {}) })
   }
   return components
 }
@@ -351,11 +355,11 @@ export async function detectVisualTextLines(image: Buffer, region: PixelRegion):
 }
 
 function normalizedWord(value: string): string {
-  return value.normalize('NFKC').toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
+  return value.normalize('NFKC').toLocaleLowerCase().replace(/[^\p{L}\p{N}]+/gu, '').replace(/([a-z])\1{2,}/gu, '$1$1')
 }
 
 function isSourceWord(value: string): boolean {
-  return value.length >= 2 || value === 'i' || value === 'a'
+  return value.length >= 2 || value === 'i' || value === 'a' || CJK_PATTERN.test(value)
 }
 
 function ocrWordVariants(value: string): string[] {
@@ -413,7 +417,9 @@ function isResidualQaEligibleRegion(region: TranslationRegion): boolean {
 
 function sourceTokenMatch(value: string, source: string): boolean {
   if (!value || !source) return false
-  const candidates = ocrWordVariants(value)
+  const parts = value.match(/[\p{L}\p{N}]+/gu) ?? []
+  if (parts.length > 1) return parts.some((part) => sourceTokenMatch(normalizedWord(part), source))
+  const candidates = ocrWordVariants(normalizedWord(value))
   return candidates.some((candidate) => {
     if (candidate === source) return true
     if (source.length >= 4 && candidate.includes(source)) return true
@@ -491,12 +497,11 @@ export function findResidualSourceText(
       return word.confidence >= sourceConfidence
         && /[a-z]/u.test(normalized)
         && wordInsideBounds(word, safe, 0.2)
-        && sourceTokens.some((token) => sourceTokenMatch(normalized, token))
+        && sourceTokens.some((token) => sourceTokenMatch(word.text, token))
     })
     const matches: Array<{ token: string; sourceWord: OcrWord; renderedWord: OcrWord; overlap: number }> = []
     for (const sourceWord of originalCandidates) {
-      const original = normalizedWord(sourceWord.text)
-      const token = sourceTokens.find((candidate) => sourceTokenMatch(original, candidate))
+      const token = sourceTokens.find((candidate) => sourceTokenMatch(sourceWord.text, candidate))
       if (!token) continue
       let best: { word: OcrWord; overlap: number } | undefined
       for (const renderedWord of renderedWords) {
@@ -504,7 +509,7 @@ export function findResidualSourceText(
         if (renderedWord.confidence < renderedConfidence
           || !/[a-z]/u.test(rendered)
           || !wordInsideBounds(renderedWord, safe, 0.2)
-          || !sourceTokenMatch(rendered, token)) continue
+          || !sourceTokenMatch(renderedWord.text, token)) continue
         const position = sameWordPosition(sourceWord, renderedWord)
         if (!position.same || best && best.overlap >= position.overlap) continue
         best = { word: renderedWord, overlap: position.overlap }
@@ -543,6 +548,7 @@ interface OcrLine extends PixelBox {
 
 interface OcrMatch {
   lines: OcrLine[]
+  cleanupComplete?: boolean
   allLines?: OcrLine[]
   coverage: number
   complete: boolean
@@ -648,7 +654,19 @@ export function matchOcrLinesWithCoverage(words: OcrWord[], region: Pick<PixelRe
         }
       }
     }
-    if (bestAssignments.length === 0 || bestNewCharacters <= 0) continue
+    if (bestAssignments.length === 0) continue
+    if (bestNewCharacters <= 0) {
+      // Ensemble duplicates can consume repeated source tokens before their
+      // last physical row. Keep high-confidence words backed by an anchor even
+      // when they add no new letters; coverage is not a count of erased rows.
+      const anchors = 'lines' in region ? (region as PixelRegion).lines : []
+      const anchored = word.confidence >= 60 && bestRatio <= 0.2 && anchors.some((line) => {
+        const overlap = Math.max(0, Math.min(word.x + word.width, line.x + line.width) - Math.max(word.x, line.x))
+          * Math.max(0, Math.min(word.y + word.height, line.y + line.height) - Math.max(word.y, line.y))
+        return overlap / Math.max(1, word.width * word.height) >= 0.85
+      })
+      if (!anchored) continue
+    }
     const minimumConfidence = normalized.length <= 1 ? 70 : normalized.length <= 3 ? 40 : 10
     const reliableLowConfidenceMatch = normalized.length >= 2 && bestRatio <= 0.34
     if (word.confidence < minimumConfidence && !reliableLowConfidenceMatch) continue
@@ -689,6 +707,9 @@ export function matchOcrLinesWithCoverage(words: OcrWord[], region: Pick<PixelRe
   for (const word of lineWords.sort((left, right) => left.y - right.y || left.x - right.x)) {
     const centre = word.y + word.height / 2
     let line = grouped.find((candidate) => {
+      // Detector rows may overlap when lettering is slanted. They are still
+      // distinct lines; merging their boxes can exceed the cleanup guard.
+      if (word.engine === 'rapidocr' && candidate.some((item) => item.engine === 'rapidocr' && item.line !== word.line)) return false
       const candidateCentre = median(candidate.map((item) => item.y + item.height / 2))
       const sameTesseractLine = candidate[0]?.line !== '' && candidate[0]?.line === word.line
       return sameTesseractLine || Math.abs(centre - candidateCentre) <= Math.max(word.height, median(candidate.map((item) => item.height))) * 0.62
@@ -720,7 +741,12 @@ export function matchOcrLinesWithCoverage(words: OcrWord[], region: Pick<PixelRe
     const area = (value: OcrLine[]) => value.reduce((total, line) => total + line.width * line.height, 0)
     return area(right) - area(left)
   })[0] ?? []
-  return { lines: contiguousLines, allLines: lines, coverage: matchedCoverage, complete, unmatchedCharacters, incompleteSourceWords }
+  // Widely spaced source rows are safe to keep only when every row agrees
+  // with the model. Otherwise retain the spatial guard and report incomplete
+  // cleanup instead of calling the surviving block a complete translation.
+  const modelLines = 'lines' in region ? (region as PixelRegion).lines : []
+  const cleanupLines = modelBackedVisualLinesAreTight(lines, modelLines) ? lines : contiguousLines
+  return { lines: cleanupLines, allLines: lines, cleanupComplete: cleanupLines.length === lines.length, coverage: matchedCoverage, complete, unmatchedCharacters, incompleteSourceWords }
 }
 
 export function matchOcrLines(words: OcrWord[], region: Pick<PixelRegion, 'x' | 'y' | 'width' | 'height' | 'source'>): PixelBox[] {
@@ -847,7 +873,7 @@ async function createSpeechBubblePlate(image: Buffer, match: OcrMatch, region: P
   const nearComplete = match.complete || match.coverage >= 0.9
     && (match.unmatchedCharacters ?? Number.POSITIVE_INFINITY) <= 2
     && (match.incompleteSourceWords ?? Number.POSITIVE_INFINITY) <= 1
-  if (region.kind !== 'speech' || !nearComplete || sourceLines.length === 0) return null
+  if (region.kind !== 'speech' || !nearComplete || match.cleanupComplete === false || sourceLines.length === 0) return null
   if (sourceLines.some((line) => line.confidence < 25) || median(sourceLines.map((line) => line.confidence)) < 55) return null
   const lineHeight = Math.max(5, median(sourceLines.map((line) => line.height)))
   const envelopeMargin = Math.max(5, Math.round(lineHeight * 0.42))
@@ -870,13 +896,33 @@ async function createSpeechBubblePlate(image: Buffer, match: OcrMatch, region: P
   const width = right - x
   const height = bottom - y
   const area = width * height
-  if (width < 18 || height < 14 || area > region.width * region.height * 0.45 || area > imageWidth * imageHeight * 0.04) return null
+  // OCR-anchored regions intentionally hug the text rather than the whole
+  // bubble. Accept their tight plate only when every measured source row also
+  // agrees with a supplied line; pixel-level stray-ink checks below still apply.
+  const rowsAgree = match.complete && region.lines.length > 0 && sourceLines.every((line) => region.lines.some((anchor) => {
+    const overlap = Math.max(0, Math.min(line.x + line.width, anchor.x + anchor.width) - Math.max(line.x, anchor.x))
+      * Math.max(0, Math.min(line.y + line.height, anchor.y + anchor.height) - Math.max(line.y, anchor.y))
+    return overlap / Math.max(1, line.width * line.height) >= 0.85
+  }))
+  if (width < 18 || height < 14 || area > region.width * region.height * 0.45 && !rowsAgree || area > imageWidth * imageHeight * 0.04) return null
   const sampled = await sharp(image)
     .extract({ left: x, top: y, width, height })
     .removeAlpha()
     .toColourspace('srgb')
     .raw()
     .toBuffer({ resolveWithObject: true })
+  // A rectangular fallback must not erase a bubble outline or artwork which
+  // crosses its padded border. Only ink enclosed by a verified source row is
+  // eligible for a plate; glyph cleanup can preserve unrelated ink separately.
+  const gray = await sharp(image).extract({ left: x, top: y, width, height }).grayscale().extractChannel(0).raw().toBuffer()
+  const strayInk = findInkComponents(gray, width, height, 190).some((component) => {
+    if (component.area < 4) return false
+    return !sourceLines.some((line) => component.x + x >= line.x - 2
+      && component.y + y >= line.y - 2
+      && component.x + x + component.width <= line.x + line.width + 2
+      && component.y + y + component.height <= line.y + line.height + 2)
+  })
+  if (strayInk) return null
   const light: Array<{ r: number; g: number; b: number; luminance: number }> = []
   for (let offset = 0; offset < sampled.data.length; offset += sampled.info.channels) {
     const r = sampled.data[offset]
@@ -1018,7 +1064,7 @@ async function regionalOcrWords(image: Buffer, region: PixelRegion, imageWidth: 
 }
 
 function aggressiveCleanupIsSafe(match: OcrMatch, region: PixelRegion): boolean {
-  if (!match.complete || match.coverage < minimumOcrCoverage || match.lines.length === 0) return false
+  if (!match.complete || match.cleanupComplete === false || match.coverage < minimumOcrCoverage || match.lines.length === 0) return false
   if (match.lines.some((line) => line.confidence < 35) || median(match.lines.map((line) => line.confidence)) < 60) return false
   if (region.lines.length > 0 && match.lines.length > region.lines.length + 2) return false
   const padding = Math.max(3, Math.round(median(match.lines.map((line) => line.height)) * 0.42))
@@ -1041,27 +1087,36 @@ function aggressiveCleanupIsSafe(match: OcrMatch, region: PixelRegion): boolean 
 }
 
 async function createLineCleanupLayer(image: Buffer, region: PixelRegion, imageWidth: number, imageHeight: number, ocrWords: OcrWord[], aggressive = false): Promise<PreparedLayer | null> {
+  const usableMatch = (candidate: OcrMatch): OcrMatch => {
+    const lines = filterUsableOcrLines(candidate.lines, region)
+    const allAnchorsCovered = region.lines.every((anchor) => lines.some((line) => {
+      const overlap = Math.max(0, Math.min(line.x + line.width, anchor.x + anchor.width) - Math.max(line.x, anchor.x))
+        * Math.max(0, Math.min(line.y + line.height, anchor.y + anchor.height) - Math.max(line.y, anchor.y))
+      return overlap / Math.max(1, anchor.width * anchor.height) >= 0.5
+    }))
+    return { ...candidate, lines, cleanupComplete: candidate.cleanupComplete !== false && lines.length === candidate.lines.length && allAnchorsCovered }
+  }
   let rawMatch = matchOcrLinesWithCoverage(ocrWords, region)
-  let match = { ...rawMatch, lines: filterUsableOcrLines(rawMatch.lines, region) }
+  let match = usableMatch(rawMatch)
   // Full-page OCR is fast, but a bubble crop is much more accurate for small or
   // stylized lettering. Only use its result when its source coverage improves.
-  if (!match.complete || match.coverage < 0.98 || match.lines.length === 0) {
+  if (!match.complete || match.cleanupComplete === false || match.coverage < 0.98 || match.lines.length === 0) {
     const regionalWords = await regionalOcrWords(image, region, imageWidth, imageHeight, 11)
     let rawRegionalMatch = matchOcrLinesWithCoverage(regionalWords, region, true)
-    let regionalMatch = { ...rawRegionalMatch, lines: filterUsableOcrLines(rawRegionalMatch.lines, region) }
-    if (regionalMatch.coverage < minimumOcrCoverage || regionalMatch.lines.length === 0) {
+    let regionalMatch = usableMatch(rawRegionalMatch)
+    if (regionalMatch.cleanupComplete === false || regionalMatch.coverage < minimumOcrCoverage || regionalMatch.lines.length === 0) {
       const expandedWords = await regionalOcrWords(image, region, imageWidth, imageHeight, 11, true)
       const expandedMatch = matchOcrLinesWithCoverage([...regionalWords, ...expandedWords], region, true)
-      const usableExpanded = { ...expandedMatch, lines: filterUsableOcrLines(expandedMatch.lines, region) }
+      const usableExpanded = usableMatch(expandedMatch)
       if (usableExpanded.coverage > regionalMatch.coverage || usableExpanded.lines.length > regionalMatch.lines.length) {
         rawRegionalMatch = expandedMatch
         regionalMatch = usableExpanded
       }
     }
-    if (regionalMatch.coverage < minimumOcrCoverage || regionalMatch.lines.length === 0) {
+    if (regionalMatch.cleanupComplete === false || regionalMatch.coverage < minimumOcrCoverage || regionalMatch.lines.length === 0) {
       const fallbackWords = await regionalOcrWords(image, region, imageWidth, imageHeight, 6)
       const fallbackMatch = matchOcrLinesWithCoverage([...regionalWords, ...fallbackWords], region, true)
-      const usableFallback = { ...fallbackMatch, lines: filterUsableOcrLines(fallbackMatch.lines, region) }
+      const usableFallback = usableMatch(fallbackMatch)
       if (usableFallback.coverage > regionalMatch.coverage || usableFallback.lines.length > regionalMatch.lines.length) {
         rawRegionalMatch = fallbackMatch
         regionalMatch = usableFallback
@@ -1074,12 +1129,16 @@ async function createLineCleanupLayer(image: Buffer, region: PixelRegion, imageW
     const sourceMoreComplete = (rawRegionalMatch.unmatchedCharacters ?? Number.POSITIVE_INFINITY) < (rawMatch.unmatchedCharacters ?? Number.POSITIVE_INFINITY)
     const tighterOrMoreComplete = usableRegionalMatch.lines.length > match.lines.length
       || areaOf(usableRegionalMatch) < areaOf(match)
-    if (usableRegionalMatch.lines.length > 0 && (usableRegionalMatch.complete && !match.complete || coverageDelta > 0.03 || (sourceMoreComplete && coverageDelta >= 0) || (closeCoverage && tighterOrMoreComplete) || match.lines.length === 0)) {
+    if (usableRegionalMatch.lines.length > 0 && (usableRegionalMatch.complete && !match.complete || usableRegionalMatch.cleanupComplete && !match.cleanupComplete || coverageDelta > 0.03 || (sourceMoreComplete && coverageDelta >= 0) || (closeCoverage && tighterOrMoreComplete) || match.lines.length === 0)) {
       rawMatch = rawRegionalMatch
       match = usableRegionalMatch
     }
   }
   const safeAreaRatio = region.safe.width * region.safe.height / Math.max(1, region.width * region.height)
+  if (safeAreaRatio >= 0.6) {
+    const verifiedPlate = await createSpeechBubblePlate(image, match, region, imageWidth, imageHeight)
+    if (verifiedPlate) return verifiedPlate
+  }
   if (!aggressive && region.kind === 'narration' && safeAreaRatio >= 0.6) {
     const plan = narrationCaptionPlanFromMatch(rawMatch, region, imageWidth, imageHeight)
     if (plan && await narrationPlanHasColoredInk(image, plan)) {
@@ -1091,7 +1150,7 @@ async function createLineCleanupLayer(image: Buffer, region: PixelRegion, imageW
   // guessed CV rows into a partially matched OCR result: that caused artwork
   // and neighboring bubbles to be painted over in the old renderer.
   const edgeLines = edgeAwareCleanupLines(match, region, imageWidth, imageHeight)
-  const verifiedOcrLines = match.coverage >= minimumOcrCoverage && match.lines.length > 0
+  const verifiedOcrLines = match.coverage >= minimumOcrCoverage && match.cleanupComplete !== false && match.lines.length > 0
   const narrationFallback = (): Promise<PreparedLayerBase | null> => {
     return aggressive ? Promise.resolve(null) : createNarrationCaptionPlate(rawMatch, region, imageWidth, imageHeight)
   }
@@ -1113,10 +1172,11 @@ async function createLineCleanupLayer(image: Buffer, region: PixelRegion, imageW
     return cleanupFallback()
   }
   const padding = Math.max(2, Math.round(median(lines.map((line) => line.height)) * (aggressive ? 0.42 : 0.28)))
-  const boundaryLeft = aggressive ? region.x : ocrLines ? 0 : region.x
-  const boundaryTop = aggressive ? region.y : ocrLines ? 0 : region.y
-  const boundaryRight = aggressive ? region.x + region.width : ocrLines ? imageWidth : region.x + region.width
-  const boundaryBottom = aggressive ? region.y + region.height : ocrLines ? imageHeight : region.y + region.height
+  // Padding is not evidence that neighboring artwork belongs to this text.
+  const boundaryLeft = region.x
+  const boundaryTop = region.y
+  const boundaryRight = region.x + region.width
+  const boundaryBottom = region.y + region.height
   const boxes = lines.map((line) => ({
     left: Math.max(boundaryLeft, line.x - padding),
     top: Math.max(boundaryTop, line.y - padding),
@@ -1172,7 +1232,7 @@ async function createLineCleanupLayer(image: Buffer, region: PixelRegion, imageW
   const lineHeight = Math.max(5, median(lines.map((line) => line.height)))
   const componentMaximumWidth = Math.max(18, Math.round(lineHeight * (aggressive ? 3 : 2.5)))
   const componentMaximumHeight = Math.max(8, Math.round(lineHeight * (aggressive ? 1.4 : 1.25)))
-  const components = findInkComponents(grayscale, width, height, inkThreshold)
+  const components = findInkComponents(grayscale, width, height, inkThreshold, true)
   const acceptedComponents = components.filter((component) => {
     if (component.width > componentMaximumWidth || component.height > componentMaximumHeight) return false
     if (component.area < Math.max(2, Math.round(component.width * component.height * 0.04))) return false
@@ -1190,11 +1250,9 @@ async function createLineCleanupLayer(image: Buffer, region: PixelRegion, imageW
   })
   const dark = new Uint8Array(width * height)
   let darkPixels = 0
-  for (let y = 0; y < height; y += 1) {
-    for (let x = 0; x < width; x += 1) {
-      const index = y * width + x
+  for (const component of acceptedComponents) {
+    for (const index of component.pixels ?? []) {
       if (!rawDark[index]) continue
-      if (!acceptedComponents.some((component) => x >= component.x && x < component.x + component.width && y >= component.y && y < component.y + component.height)) continue
       dark[index] = 1
       darkPixels += 1
     }
@@ -1241,12 +1299,6 @@ async function createLineCleanupLayer(image: Buffer, region: PixelRegion, imageW
   if (!monochromeBubble && maskedPixels > region.width * region.height * 0.35) {
     return cleanupFallback()
   }
-  if (monochromeBubble) {
-    const nearWhite = Math.max(235, Math.round((background.r + background.g + background.b) / 3))
-    background.r = nearWhite
-    background.g = nearWhite
-    background.b = nearWhite
-  }
   const tightMonochromeOcr = ocrLines && monochromeBubble && lines.every((line) => {
     const centreX = line.x + line.width / 2
     const centreY = line.y + line.height / 2
@@ -1260,9 +1312,14 @@ async function createLineCleanupLayer(image: Buffer, region: PixelRegion, imageW
   })
   const tightModelBackedVisual = !ocrLines && monochromeBubble && region.kind === 'speech'
     && modelBackedVisualLinesAreTight(lines, region.lines)
-  if (tightMonochromeOcr || tightModelBackedVisual) {
+  const protectedComponents = components.filter((component) => !acceptedComponents.includes(component))
+  const hasProtectedInk = protectedComponents.some((component) => component.area >= 4
+    && boxes.some((box) => component.x + left < box.right && component.y + top < box.bottom
+      && component.x + left + component.width > box.left && component.y + top + component.height > box.top))
+  if ((tightMonochromeOcr || tightModelBackedVisual) && !hasProtectedInk) {
     // On light B/W bubbles, a tightly verified OCR box or a CV row backed by
     // every model line is safer than reconstructing anti-aliased glyph pixels.
+    const glyphMask = Buffer.from(alpha)
     for (const box of boxes) {
       for (let y = box.top - top; y < box.bottom - top; y += 1) {
         alpha.fill(255, y * width + box.left - left, y * width + box.right - left)
@@ -1271,11 +1328,29 @@ async function createLineCleanupLayer(image: Buffer, region: PixelRegion, imageW
     const filledPixels = alpha.reduce((total, value) => total + (value > 0 ? 1 : 0), 0)
     if (filledPixels > region.width * region.height * (aggressive ? 0.4 : 0.55)
       || aggressive && filledPixels > region.safe.width * region.safe.height * 1.15) {
-      return cleanupFallback()
+      // A tightly cropped OCR region may have too little surrounding paper
+      // for a rectangular fill. Keep the already-verified glyph-only mask.
+      glyphMask.copy(alpha)
     }
-    background.r = 255
-    background.g = 255
-    background.b = 255
+    // Preserve the sampled paper tone; forcing white leaves visible islands
+    // in gray or warm speech bubbles even when the source was fully removed.
+  }
+  // Rejected connected ink often belongs to the curved bubble border. Keep
+  // both it and its antialiased edge, even when a nearby glyph mask dilates.
+  if (hasProtectedInk) {
+    for (const component of protectedComponents) {
+      for (const index of component.pixels ?? []) {
+        const x = index % width
+        const y = Math.floor(index / width)
+        for (let dy = -1; dy <= 1; dy += 1) {
+          for (let dx = -1; dx <= 1; dx += 1) {
+            const px = x + dx
+            const py = y + dy
+            if (px >= 0 && py >= 0 && px < width && py < height) alpha[py * width + px] = 0
+          }
+        }
+      }
+    }
   }
   const input = await sharp({ create: { width, height, channels: 3, background } })
     .joinChannel(alpha, { raw: { width, height, channels: 1 } })

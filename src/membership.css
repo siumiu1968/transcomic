@@ -1,0 +1,23 @@
+/* Apply to the circular avatar wrapper, leaving the image and its hit area intact. */
+[data-aulama-plan="pro_x1"] { --aulama-ring: linear-gradient(135deg, #16d8cd, #0899ed 65%, #3986ff); }
+[data-aulama-plan="pro_x2"] { --aulama-ring: linear-gradient(135deg, #43acff, #566bff 52%, #a061f6); }
+[data-aulama-plan="pro_x5"] { --aulama-ring: linear-gradient(135deg, #824bff, #c55bea 52%, #ff669e); }
+[data-aulama-plan="max"] { --aulama-ring: linear-gradient(135deg, #ffdf74, #ed9f1b 53%, #ff692d); }
+[data-aulama-plan="super_admin"] { --aulama-ring: conic-gradient(from -35deg, #16d7dc, #5495ff, #aa62ff, #fc4698, #ff8c4f, #ffc94e, #16d7dc); }
+:where([data-aulama-plan]:not([data-aulama-plan="free"])) {
+  position: relative;
+  overflow: visible;
+}
+[data-aulama-plan]:not([data-aulama-plan="free"])::before {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  inset: -3.5px;
+  border-radius: 50%;
+  padding: 2px;
+  background: var(--aulama-ring, none);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
+}

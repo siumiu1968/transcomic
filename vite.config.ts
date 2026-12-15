@@ -8,7 +8,7 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/transcomic/api': 'http://127.0.0.1:4178',
+      '/transcomic/api': process.env.TRANSCOMIC_API_TARGET ?? 'http://127.0.0.1:4178',
     },
   },
 })

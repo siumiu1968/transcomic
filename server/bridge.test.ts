@@ -1,0 +1,45 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { once } from 'node:events'
+import { allowedOperation, connectorServer, LinkedSource } from './bridge.js'
+import type { ComicSource } from './comix.js'
+
+test('private connector rejects arbitrary destinations, mismatched identifiers and unbounded requests',()=>{
+  const valid='/title/ab12-harbour/41-chapter-0.5'
+  assert.equal(allowedOperation({op:'pages',chapter:{id:41,url:valid}}),true)
+  assert.equal(allowedOperation({op:'pages',chapter:{id:40,url:valid}}),false)
+  assert.equal(allowedOperation({op:'page',chapter:valid,position:0}),false)
+  assert.equal(allowedOperation({op:'cover',url:'https://comix.ws/account'}),false)
+  assert.equal(allowedOperation({op:'cover',url:'https://example.com/file.jpg'}),false)
+  assert.equal(allowedOperation({op:'page',chapter:'https://example.com/',position:1}),false)
+  assert.equal(allowedOperation({op:'book',hid:'ab12',page:1,query:'hello'}),false)
+  assert.equal(allowedOperation({op:'search',query:'x'.repeat(101),page:1}),false)
+  assert.equal(allowedOperation({op:'search',query:'海港',page:1}),true)
+})
+test('connector only forwards the selected comic operation and never leaks underlying errors',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'tc-link-'))
+  const sock=path.join(dir,'test.sock')
+  const calls:unknown[]=[]
+  const server=connectorServer({
+    search:async(q:string,p:number)=>{calls.push([q,p]);return {items:[],meta:{page:p}}},
+    downloadSource:async(u:string,o:unknown)=>{calls.push([u,o]);return {body:Buffer.from('image'),contentType:'image/webp'}},
+    discover:async()=>{throw Error('private details')},
+  } as unknown as ComicSource)
+  t.after(()=>{if(server.listening)server.close();fs.rmSync(dir,{recursive:true,force:true})})
+  server.listen(sock)
+  await once(server,'listening')
+  const cli=new LinkedSource(sock)
+  assert.equal((await cli.search('海港',3)).meta.page,3)
+  const page={chapterUrl:'/title/ab12/41-chapter-1',pagePosition:2}
+  const image=await cli.downloadSource('https://not-forwarded.invalid/',page)
+  assert.equal(image.body.toString(),'image')
+  assert.deepEqual(calls,[['海港',3],['',page]])
+  await assert.rejects(cli.discover(),/暫時未能提供內容/)
+  await assert.rejects(cli.downloadSource('https://example.org/'),/不完整/)
+  server.close()
+  await once(server,'close')
+  await assert.rejects(cli.search('test'),/離線/)
+})

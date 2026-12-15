@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { assertTranslationModel } from './config.js'
+import { assertTranslationModel, config, isFreeOpenRouterModel } from './config.js'
 import type {
   ChapterRow,
   JobRow,
@@ -25,12 +25,35 @@ export function hasTranslationOutput(page: Pick<PageRow, 'translated_path' | 'tr
   return page.status === 'completed' && Boolean(page.translated_path && page.translation_json.trim())
 }
 
+function sourceImageIdentity(value: string): string {
+  try {
+    const url = new URL(value)
+    url.hash = ''
+    // Expiring access signatures do not change the image. Preserve all other
+    // parameters, since sources can identify or transform an image by query.
+    for (const key of [...url.searchParams.keys()]) {
+      if (/^(?:token|expires?|exp|signature|sig|policy|key-pair-id|auth_key|x-amz-.+|x-goog-.+)$/iu.test(key)) {
+        url.searchParams.delete(key)
+      }
+    }
+    url.searchParams.sort()
+    return url.href
+  } catch {
+    return value
+  }
+}
+
 export class Store {
   readonly db: DatabaseSync
 
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true })
     this.db = new DatabaseSync(path.join(dataDir, 'transcomic.sqlite'))
+    // Keep persisted model constraints identical to the application validator.
+    this.db.function('transcomic_model_allowed', { deterministic: true }, (value) => {
+      if (typeof value !== 'string') return 0
+      try { assertTranslationModel(value); return 1 } catch { return 0 }
+    })
     this.db.exec('PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;')
     this.migrate()
   }
@@ -47,6 +70,12 @@ export class Store {
         synopsis TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS book_state (
+        hid TEXT PRIMARY KEY REFERENCES series(hid) ON DELETE CASCADE,
+        saved INTEGER NOT NULL DEFAULT 0,
+        details TEXT NOT NULL DEFAULT '{}',
+        catalogue TEXT NOT NULL DEFAULT '{}'
       );
       CREATE TABLE IF NOT EXISTS series_memory (
         series_hid TEXT NOT NULL REFERENCES series(hid) ON DELETE CASCADE,
@@ -113,17 +142,43 @@ export class Store {
     if (!jobColumns.some((column) => column.name === 'reasoning_effort')) {
       this.db.exec("ALTER TABLE jobs ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'max'")
     }
-    this.db.prepare("UPDATE jobs SET status='queued', started_at='' WHERE status='running'").run()
-    this.db.prepare("UPDATE chapters SET status='queued' WHERE status='translating'").run()
-    this.db.prepare("UPDATE jobs SET model='gpt-5.6-luna', reasoning_effort='max' WHERE status='queued' AND model!='gpt-5.6-luna'").run()
-    this.db.exec(`
-      CREATE TRIGGER IF NOT EXISTS jobs_luna_only_insert
-      BEFORE INSERT ON jobs WHEN NEW.model!='gpt-5.6-luna'
-      BEGIN SELECT RAISE(ABORT, '翻譯工作只允許使用 gpt-5.6-luna'); END;
-      CREATE TRIGGER IF NOT EXISTS jobs_luna_only_model_update
-      BEFORE UPDATE OF model ON jobs WHEN NEW.model!='gpt-5.6-luna'
-      BEGIN SELECT RAISE(ABORT, '翻譯工作只允許使用 gpt-5.6-luna'); END;
-    `)
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      this.db.exec(`
+        DROP TRIGGER IF EXISTS jobs_luna_only_insert;
+        DROP TRIGGER IF EXISTS jobs_luna_only_model_update;
+        CREATE TRIGGER IF NOT EXISTS jobs_supported_model_insert
+        BEFORE INSERT ON jobs WHEN transcomic_model_allowed(NEW.model)=0
+        BEGIN SELECT RAISE(ABORT, '翻譯工作模型不受支援'); END;
+        CREATE TRIGGER IF NOT EXISTS jobs_supported_model_update
+        BEFORE UPDATE OF model ON jobs WHEN transcomic_model_allowed(NEW.model)=0
+        BEGIN SELECT RAISE(ABORT, '翻譯工作模型不受支援'); END;
+      `)
+      const pending = this.db.prepare("SELECT id, chapter_id, model FROM jobs WHERE status IN ('queued','running')").all() as unknown as Array<Pick<JobRow, 'id' | 'chapter_id' | 'model'>>
+      const incompatible = pending.filter((job) => config.translationBackend === 'openrouter'
+        ? !isFreeOpenRouterModel(job.model)
+        : job.model !== 'gpt-5.6-luna')
+      const message = config.translationBackend === 'openrouter'
+        ? '服務已改用免費模型，此舊工作已停止自動恢復；請重新以免費模型提交'
+        : '此工作模型與目前翻譯服務不相容，請重新提交'
+      const stop = this.db.prepare("UPDATE jobs SET status='failed', error=?, finished_at=CURRENT_TIMESTAMP WHERE id=?")
+      for (const job of incompatible) stop.run(message, job.id)
+      // Preserve both model identity and completed history. Resuming a job must
+      // never silently change its provider or turn a free request into a charge.
+      this.db.prepare("UPDATE jobs SET status='queued', started_at='' WHERE status='running'").run()
+      this.db.prepare("UPDATE chapters SET status='queued' WHERE status='translating'").run()
+      const stopChapter = this.db.prepare(`
+        UPDATE chapters SET status='failed', updated_at=CURRENT_TIMESTAMP
+        WHERE id=? AND status='queued' AND NOT EXISTS (
+          SELECT 1 FROM jobs WHERE chapter_id=chapters.id AND status IN ('queued','running')
+        )
+      `)
+      for (const chapterId of new Set(incompatible.map((job) => job.chapter_id))) stopChapter.run(chapterId)
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
     // A pre-region renderer could write a translated image without recording any
     // translation output. Keep the file intact, but prevent it being presented as
     // a real translation or silently skipped by a later manual retry.
@@ -152,7 +207,7 @@ export class Store {
     `).run(series.hid, series.title, JSON.stringify(series.altTitles ?? []), series.poster?.large ?? series.poster?.medium ?? '', series.originalLanguage ?? '', series.status ?? '', series.synopsis ?? '')
   }
 
-  upsertChapters(seriesHid: string, chapters: SourceChapter[]): void {
+  upsertChapters(seriesHid: string, chapters: SourceChapter[], prune = true): void {
     const statement = this.db.prepare(`
       INSERT INTO chapters (id, series_hid, number, volume, name, language, source_url)
       VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -166,7 +221,7 @@ export class Store {
       for (const chapter of chapters) {
         statement.run(chapter.id, seriesHid, chapter.number ?? 0, chapter.volume ?? 0, chapter.name ?? '', chapter.language ?? '', chapter.url)
       }
-      if (chapters.length > 0) {
+      if (prune && chapters.length > 0) {
         const placeholders = chapters.map(() => '?').join(',')
         this.db.prepare(`
           DELETE FROM chapters
@@ -182,12 +237,18 @@ export class Store {
     }
   }
 
+  setSaved(hid: string, saved: boolean): void {
+    this.db.prepare('INSERT INTO book_state (hid,saved) VALUES (?,?) ON CONFLICT(hid) DO UPDATE SET saved=excluded.saved').run(hid, Number(saved))
+  }
+
   listSeries(): SeriesRow[] {
     return this.db.prepare(`
       SELECT s.*,
         COUNT(c.id) AS chapter_count,
         COALESCE(SUM(CASE WHEN c.status='completed' THEN 1 ELSE 0 END), 0) AS translated_count
       FROM series s LEFT JOIN chapters c ON c.series_hid=s.hid
+      LEFT JOIN book_state b ON b.hid=s.hid
+      WHERE COALESCE(b.saved,1)=1
       GROUP BY s.hid ORDER BY s.updated_at DESC
     `).all() as unknown as SeriesRow[]
   }
@@ -221,23 +282,53 @@ export class Store {
   }
 
   upsertPages(chapterId: number, pages: SourcePage[]): void {
+    const existingPages = new Map(this.listPages(chapterId).map((page) => [page.position, page]))
     const statement = this.db.prepare(`
       INSERT INTO pages (chapter_id, position, source_url, width, height, scramble)
-      VALUES (?, ?, ?, ?, ?, ?)
+      VALUES ($chapterId, $position, $url, $width, $height, $scramble)
       ON CONFLICT(chapter_id, position) DO UPDATE SET
         source_url=excluded.source_url, width=excluded.width, height=excluded.height,
         scramble=excluded.scramble,
-        original_path=CASE WHEN excluded.scramble=1 AND COALESCE(pages.scramble, 0)=0 THEN '' ELSE original_path END,
-        translated_path=CASE WHEN excluded.scramble=1 AND COALESCE(pages.scramble, 0)=0 THEN '' ELSE translated_path END,
-        translation_json=CASE WHEN excluded.scramble=1 AND COALESCE(pages.scramble, 0)=0 THEN '' ELSE translation_json END,
-        status=CASE WHEN excluded.scramble=1 AND COALESCE(pages.scramble, 0)=0 THEN 'pending' ELSE status END,
-        error=CASE WHEN excluded.scramble=1 AND COALESCE(pages.scramble, 0)=0 THEN '' ELSE error END
+        original_path=CASE WHEN $invalidate THEN '' ELSE original_path END,
+        translated_path=CASE WHEN $invalidate THEN '' ELSE translated_path END,
+        translation_json=CASE WHEN $invalidate THEN '' ELSE translation_json END,
+        status=CASE WHEN $invalidate THEN 'pending' ELSE status END,
+        error=CASE WHEN $invalidate THEN '' ELSE error END
     `)
     this.db.exec('BEGIN')
     try {
-      pages.forEach((page, index) => statement.run(chapterId, index + 1, page.url, page.width ?? 0, page.height ?? 0, page.scramble ? 1 : 0))
+      pages.forEach((page, index) => {
+        const previous = existingPages.get(index + 1)
+        const scramble = page.scramble ? 1 : 0
+        // A reader link identifies the same legacy chapter and position. Keep
+        // the previous bytes when its dimensions match the rendered page.
+        const sameEdition = previous && page.url.startsWith('https://comix.ws/title/')
+          && !previous.source_url.startsWith('https://comix.ws/title/')
+          && !!previous.original_path && previous.width === page.width && previous.height === page.height
+          && page.url.split('/').at(-1)?.startsWith(String(chapterId) + '-chapter-')
+          && page.url.endsWith('#page=' + String(index + 1))
+        const invalidate = previous && !sameEdition && (
+          sourceImageIdentity(previous.source_url) !== sourceImageIdentity(page.url)
+          || (previous.scramble ?? 0) !== scramble
+        )
+        statement.run({
+          chapterId,
+          position: index + 1,
+          url: page.url,
+          width: page.width ?? 0,
+          height: page.height ?? 0,
+          scramble,
+          invalidate: invalidate ? 1 : 0,
+        })
+      })
       this.db.prepare('DELETE FROM pages WHERE chapter_id=? AND position>?').run(chapterId, pages.length)
-      this.db.prepare('UPDATE chapters SET page_count=?, updated_at=CURRENT_TIMESTAMP WHERE id=?').run(pages.length, chapterId)
+      this.db.prepare(`
+        UPDATE chapters SET page_count=?, updated_at=CURRENT_TIMESTAMP,
+          status=CASE WHEN status='completed' AND EXISTS (
+            SELECT 1 FROM pages WHERE chapter_id=chapters.id AND status!='completed'
+          ) THEN 'ready' ELSE status END
+        WHERE id=?
+      `).run(pages.length, chapterId)
       this.db.exec('COMMIT')
     } catch (error) {
       this.db.exec('ROLLBACK')
@@ -392,7 +483,8 @@ export class Store {
     return this.db.prepare(`
       SELECT j.*, c.series_hid, s.title AS series_title, c.number AS chapter_number
       FROM jobs j JOIN chapters c ON c.id=j.chapter_id JOIN series s ON s.hid=c.series_hid
-      ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END, j.created_at DESC
+      ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
+        CASE WHEN j.status IN ('running','queued') THEN j.created_at END ASC, j.created_at DESC, j.rowid ASC
       LIMIT ?
     `).all(limit) as unknown as JobRow[]
   }

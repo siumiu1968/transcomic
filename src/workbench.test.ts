@@ -1,0 +1,76 @@
+/// <reference types="node" />
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import type { Chapter } from './types'
+import { eligibleSelection, filterChapters } from './workbench'
+
+function chapter(id: number, status: Chapter['status'], name = '', number = id): Chapter {
+  return {
+    id, status, name, number,
+    series_hid: 'active-series',
+    volume: 1,
+    language: 'en',
+    page_count: 3,
+    translated_pages: status === 'completed' ? 3 : 0,
+    updated_at: '2026-09-30T00:00:00.000Z',
+  }
+}
+
+test('switching books cannot submit chapter IDs retained from the previous book', () => {
+  const activeChapters = [chapter(201, 'ready'), chapter(202, 'completed')]
+  const oldSelection = new Set([101, 102])
+
+  assert.deepEqual(eligibleSelection(activeChapters, oldSelection), [])
+  assert.deepEqual(eligibleSelection(activeChapters, new Set([...oldSelection, 201])).map((item) => item.id), [201])
+  assert.deepEqual(eligibleSelection([], new Set([201])), [])
+})
+
+test('a selected chapter becoming queued or translating is excluded before submission', () => {
+  const selected = new Set([1, 2, 3, 4, 5, 6])
+  const refreshedChapters = [
+    chapter(1, 'ready'), chapter(2, 'queued'), chapter(3, 'translating'),
+    chapter(4, 'failed'), chapter(5, 'needs_retranslation'), chapter(6, 'completed'),
+  ]
+
+  assert.deepEqual(eligibleSelection(refreshedChapters, selected).map((item) => item.id), [1, 4, 5, 6])
+  assert.deepEqual([...selected], [1, 2, 3, 4, 5, 6], 'checking eligibility must not discard the stored selection')
+})
+
+const statuses = [
+  chapter(1, 'ready', 'A new start'),
+  chapter(2, 'queued', 'The waiting room'),
+  chapter(3, 'translating', 'A new journey'),
+  chapter(4, 'completed', 'A new friend'),
+  chapter(5, 'failed', 'A new chance'),
+  chapter(6, 'needs_retranslation', 'The return'),
+]
+
+test('pending shows chapters that need translation while excluding completed and active jobs', () => {
+  assert.deepEqual(filterChapters(statuses, 'pending', '').map((item) => item.id), [1, 5, 6])
+})
+
+test('needs-attention filter contains failures and retranslation requests, but not untouched chapters', () => {
+  assert.deepEqual(filterChapters(statuses, 'failed', '').map((item) => item.id), [5, 6])
+  assert.deepEqual(filterChapters(statuses, 'completed', '').map((item) => item.id), [4])
+  assert.deepEqual(filterChapters(statuses, 'all', '').map((item) => item.id), [1, 2, 3, 4, 5, 6])
+})
+
+test('chapter search trims whitespace and matches titles without case sensitivity', () => {
+  assert.deepEqual(filterChapters(statuses, 'all', '  NEW  ').map((item) => item.id), [1, 3, 4, 5])
+  assert.deepEqual(filterChapters(statuses, 'all', '  ').map((item) => item.id), [1, 2, 3, 4, 5, 6])
+  assert.deepEqual(filterChapters(statuses, 'all', 'missing title'), [])
+})
+
+test('chapter query uses displayed chapter numbers, including fractional chapters, rather than database IDs', () => {
+  const chapters = [chapter(90001, 'ready', '番外篇', 12.5), chapter(90002, 'ready', '重逢', 13)]
+
+  assert.deepEqual(filterChapters(chapters, 'all', '12.5').map((item) => item.id), [90001])
+  assert.deepEqual(filterChapters(chapters, 'all', '番外').map((item) => item.id), [90001])
+  assert.deepEqual(filterChapters(chapters, 'all', '90001'), [])
+})
+
+test('chapter query narrows the status filter rather than reintroducing other statuses', () => {
+  assert.deepEqual(filterChapters(statuses, 'pending', 'new').map((item) => item.id), [1, 5])
+  assert.deepEqual(filterChapters(statuses, 'failed', 'new').map((item) => item.id), [5])
+  assert.deepEqual(filterChapters(statuses, 'completed', 'return'), [])
+})

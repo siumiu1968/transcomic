@@ -1,0 +1,167 @@
+import assert from 'node:assert/strict'
+import test, { after, before } from 'node:test'
+import { chromium, type Browser } from 'patchright'
+import { ComixClient, getComixStatus } from './comix.js'
+
+const originalAccessBlock = process.env.COMIX_ACCESS_BLOCKED
+before(() => { delete process.env.COMIX_ACCESS_BLOCKED })
+after(() => {
+  if (originalAccessBlock === undefined) delete process.env.COMIX_ACCESS_BLOCKED
+  else process.env.COMIX_ACCESS_BLOCKED = originalAccessBlock
+})
+
+function browserStub(options: { bootstrap?: () => Promise<void>; close?: () => Promise<void>; status?: number; body?: string } = {}) {
+  let closed = false
+  let closeCalls = 0
+  let mounted = 0
+  const result = { items: [], meta: { page:1, lastPage:1, total:0, hasNext:false } }
+  const page = {
+    isClosed: () => closed,
+    goto: async () => ({ status: () => options.status ?? 200, ok: () => true }),
+    url: () => 'https://comix.ws/browse',
+    on: () => {},
+    close: async () => { closed = true },
+    waitForResponse: async () => ({ ok:()=>true, status:()=>200, json:async()=>({result}) }),
+    locator: () => ({ innerText: async () => options.body ?? '' }),
+    waitForSelector: async () => { mounted += 1; await options.bootstrap?.() },
+    evaluate: async () => undefined,
+  }
+  const browser = {
+    isConnected: () => !closed,
+    newContext: async () => ({ newPage: async () => page }),
+    close: async () => { closeCalls += 1; closed = true; await options.close?.() },
+  }
+  return {
+    browser: browser as unknown as Browser,
+    result,
+    closePage: () => { closed = true },
+    closeCalls: () => closeCalls,
+    mounted: () => mounted,
+  }
+}
+
+test('failed Comix bootstrap closes its browser and a retry mounts a fresh page', async (context) => {
+  const failed = browserStub({ bootstrap: async () => { throw new Error('mount timed out') } })
+  const recovered = browserStub()
+  let launches = 0
+  context.mock.method(chromium, 'launch', async () => launches++ === 0 ? failed.browser : recovered.browser)
+  const client = new ComixClient()
+  try {
+    await assert.rejects(client.search('comic'), /^Error: Comix 暫時未能完成載入，請稍後再試$/)
+    assert.equal(failed.closeCalls(), 1)
+    assert.deepEqual(await client.search('comic'), recovered.result)
+    assert.equal(launches, 2)
+    assert.equal(recovered.mounted(), 1)
+    assert.deepEqual(await client.search('another comic'), recovered.result)
+    assert.equal(launches, 2, 'A successfully bootstrapped session should remain reusable')
+  } finally {
+    await client.close()
+  }
+})
+
+test('closed Comix sessions are disposed before launching a replacement', async (context) => {
+  const first = browserStub()
+  const second = browserStub()
+  let launches = 0
+  context.mock.method(chromium, 'launch', async () => launches++ === 0 ? first.browser : second.browser)
+  const client = new ComixClient()
+  try {
+    await client.search('comic')
+    first.closePage()
+    assert.deepEqual(await client.search('comic'), second.result)
+    assert.equal(first.closeCalls(), 1, "disconnected browser disposed")
+    assert.equal(launches, 2)
+  } finally {
+    await client.close()
+  }
+})
+
+test('shutdown during browser launch closes the late browser instead of publishing it', async (context) => {
+  const pending = browserStub()
+  let resolveLaunch!: (browser: Browser) => void
+  let launched!: () => void
+  const launching = new Promise<void>((resolve) => { launched = resolve })
+  context.mock.method(chromium, 'launch', () => {
+    launched()
+    return new Promise<Browser>((resolve) => { resolveLaunch = resolve })
+  })
+  const client = new ComixClient()
+  const search = client.search('comic')
+  await launching
+  await client.close()
+  resolveLaunch(pending.browser)
+  await assert.rejects(search, /Comix 連線已關閉/)
+  assert.equal(pending.closeCalls(), 1)
+  assert.equal(pending.mounted(), 0)
+})
+
+test('a browser close error does not leave a failed Comix session reusable', async (context) => {
+  const failed = browserStub({ close: async () => { throw new Error('browser already disconnected') } })
+  const recovered = browserStub()
+  let launches = 0
+  context.mock.method(chromium, 'launch', async () => launches++ === 0 ? failed.browser : recovered.browser)
+  const client = new ComixClient()
+  try {
+    await client.search('comic')
+    await assert.rejects(client.close(), /browser already disconnected/)
+    assert.deepEqual(await client.search('comic'), recovered.result)
+    assert.equal(launches, 2)
+  } finally {
+    await client.close()
+  }
+})
+
+
+test('an explicit local source pause prevents all new browser launches', async (context) => {
+  let launches = 0
+  context.mock.method(chromium, 'launch', async () => { launches += 1; return browserStub().browser })
+  const client = new ComixClient()
+  process.env.COMIX_ACCESS_BLOCKED = '1'
+  try {
+    assert.equal(getComixStatus().blocked, true)
+    assert.match(getComixStatus().message ?? '', /已暫停來源存取/)
+    await assert.rejects(client.search('comic'), /已暫停來源存取/)
+    await assert.rejects(client.downloadSource('https://static.comix.to/test.webp'), /已暫停來源存取/)
+    assert.equal(launches, 0)
+  } finally {
+    delete process.env.COMIX_ACCESS_BLOCKED
+    await client.close()
+  }
+})
+
+test('a verification page fails immediately without permanently blocking a later request', async (context) => {
+  const challenge = browserStub({ body: 'Verify you are human' })
+  const recovered = browserStub()
+  let launches = 0
+  context.mock.method(chromium, 'launch', async () => launches++ === 0 ? challenge.browser : recovered.browser)
+  const client = new ComixClient()
+  try {
+    await assert.rejects(client.search('comic'), /需要存取驗證/)
+    assert.equal(challenge.mounted(), 1, 'The document body is inspected once before failing')
+    assert.equal(challenge.closeCalls(), 1)
+    assert.deepEqual(await client.search('comic'), recovered.result)
+  } finally {
+    await client.close()
+  }
+})
+
+test('a confirmed 403 fails fast and stops queued requests across catalog and image clients', async (context) => {
+  const denied = browserStub({ status: 403 })
+  let launches = 0
+  context.mock.method(chromium, 'launch', async () => { launches += 1; return denied.browser })
+  const catalog = new ComixClient()
+  const media = new ComixClient()
+  try {
+    const first = catalog.search('comic')
+    const queued = catalog.search('another comic')
+    const results = await Promise.allSettled([first, queued])
+    assert.ok(results.every((result) => result.status === 'rejected' && /Comix 暫時拒絕連線（403）/.test(String(result.reason))))
+    await assert.rejects(media.downloadSource('https://static.comix.to/test.webp'), /Comix 暫時拒絕連線（403）/)
+    assert.equal(denied.mounted(), 0, 'A denied page must never enter the 90-second mount wait')
+    assert.equal(denied.closeCalls(), 1)
+    assert.equal(launches, 1, 'Other queued clients must not open more browsers after a confirmed denial')
+    assert.deepEqual(getComixStatus(), { blocked: true, message: 'Comix 暫時拒絕連線（403），請稍後再試或在原站確認存取權限' })
+  } finally {
+    await Promise.all([catalog.close(), media.close()])
+  }
+})

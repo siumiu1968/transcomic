@@ -4,9 +4,9 @@ import path from 'node:path'
 import sharp from 'sharp'
 import { config } from './config.js'
 import { hasTranslationOutput, type Store } from './db.js'
-import type { ComixClient } from './comix.js'
+import type { ComicSource } from './comix.js'
 import { isTranslationCompletenessError, parseTranslationOutput, type MangaTranslator, type TranslationContext } from './translator.js'
-import type { JobRow, TranslationMode, TranslationResult } from './types.js'
+import type { JobRow, SourcePage, TranslationMode, TranslationResult } from './types.js'
 import { detectOcrWordsDetailed, type OcrDetection } from './ocr.js'
 import { findResidualSourceText, renderTranslationDetailed } from './renderer.js'
 
@@ -60,7 +60,7 @@ export class TranslationQueue {
 
   constructor(
     private readonly store: Store,
-    private readonly comix: ComixClient,
+    private readonly comix: ComicSource,
     private readonly translator: MangaTranslator,
     concurrency = config.translationChapterConcurrency,
     private readonly detectOcr: OcrDetector = detectOcrWordsDetailed,
@@ -119,6 +119,9 @@ export class TranslationQueue {
     const job = this.store.getJob(id)
     if (!job || (job.status !== 'queued' && job.status !== 'running')) return false
     this.store.updateJob(id, { status: 'cancelled', finished_at: new Date().toISOString() })
+    for (const page of this.store.listPages(job.chapter_id)) {
+      if (page.status === 'translating') this.store.updatePage(job.chapter_id, page.position, { status: 'pending', error: '' })
+    }
     this.store.setChapterStatus(job.chapter_id, 'ready')
     return true
   }
@@ -176,6 +179,8 @@ export class TranslationQueue {
   }
 
   private takeNextEligibleJob(): JobRow | undefined {
+    let selected: JobRow | undefined
+    let selectedIndex = -1
     for (let index = 0; index < this.pending.length;) {
       const id = this.pending[index]
       const job = id ? this.store.getJob(id) : undefined
@@ -194,11 +199,22 @@ export class TranslationQueue {
         index += 1
         continue
       }
-      this.pending.splice(index, 1)
-      this.scheduled.delete(job.id)
-      return job
+      // Keep priority between series, but always finish earlier queued chapters
+      // first so a forced retry or restart cannot reverse dialogue context.
+      if (!selected || (job.series_hid === selected.series_hid && (
+        job.chapter_number < selected.chapter_number
+        || (job.chapter_number === selected.chapter_number && job.chapter_id < selected.chapter_id)
+      ))) {
+        selected = job
+        selectedIndex = index
+      }
+      index += 1
     }
-    return undefined
+    if (selected) {
+      this.pending.splice(selectedIndex, 1)
+      this.scheduled.delete(selected.id)
+    }
+    return selected
   }
 
   private startJob(job: JobRow): void {
@@ -213,6 +229,23 @@ export class TranslationQueue {
     this.activeTasks.add(task)
   }
 
+  private async cachedSourcePages(chapterId: number): Promise<SourcePage[] | undefined> {
+    // getChapter().page_count is an aggregate of saved rows, so compare against
+    // the persisted source count to avoid accepting an incomplete snapshot.
+    const metadata = this.store.db.prepare('SELECT page_count FROM chapters WHERE id=?').get(chapterId) as { page_count: number } | undefined
+    const pages = this.store.listPages(chapterId)
+    if (!metadata || !Number.isSafeInteger(metadata.page_count) || metadata.page_count < 1 || metadata.page_count !== pages.length) return
+    if (pages.some((page, index) => page.position !== index + 1 || !page.source_url.trim() || !page.original_path.trim()
+      || (page.scramble !== 0 && page.scramble !== 1)
+      || !Number.isFinite(page.width) || page.width <= 0 || !Number.isFinite(page.height) || page.height <= 0)) return
+    try {
+      await Promise.all(pages.map((page) => fs.access(path.join(config.dataDir, page.original_path))))
+    } catch {
+      return
+    }
+    return pages.map((page) => ({ url: page.source_url, width: page.width, height: page.height, scramble: page.scramble === 1 }))
+  }
+
   private async process(job: JobRow): Promise<void> {
     const chapter = this.store.getChapter(job.chapter_id)
     if (!chapter) return
@@ -221,9 +254,10 @@ export class TranslationQueue {
     this.store.updateJob(job.id, { status: 'running', started_at: new Date().toISOString(), error: '' })
     this.store.setChapterStatus(chapter.id, 'translating')
     try {
-      const sourcePages = await this.comix.getChapterPages({ id: chapter.id, url: chapter.source_url })
+      const cachedPages = await this.cachedSourcePages(chapter.id)
+      const sourcePages = cachedPages ?? await this.comix.getChapterPages({ id: chapter.id, url: chapter.source_url })
       if (sourcePages.length === 0) throw new Error('章節未有可用圖片')
-      this.store.upsertPages(chapter.id, sourcePages)
+      if (!cachedPages) this.store.upsertPages(chapter.id, sourcePages)
       this.store.updateJob(job.id, { total_pages: sourcePages.length })
       const pages = this.store.listPages(chapter.id)
       const series = this.store.getSeries(chapter.series_hid)
@@ -257,7 +291,7 @@ export class TranslationQueue {
         }
         this.store.updatePage(chapter.id, page.position, { status: 'translating', error: '' })
         const folder = path.join('media', String(chapter.id))
-        const originalRelative = path.join(folder, 'original', `${String(page.position).padStart(3, '0')}.webp`)
+        const originalRelative = page.original_path || path.join(folder, 'original', `${String(page.position).padStart(3, '0')}.webp`)
         const translatedRelative = path.join(folder, 'translated', `${String(page.position).padStart(3, '0')}.webp`)
         const originalPath = path.join(config.dataDir, originalRelative)
         let original: Buffer
@@ -344,7 +378,7 @@ export class TranslationQueue {
             translated_path: '',
             translation_json: partialJson,
             status: 'needs_retranslation',
-            error: `尚有 ${error.unresolvedHints.length} 個高信心英文區域未翻譯，請重譯`,
+            error: `尚有 ${error.unresolvedHints.length} 個高信心原文區域未翻譯，請重譯`,
           })
           currentChapterContext.push(partialJson)
           this.store.updateJob(job.id, { current_page: page.position })

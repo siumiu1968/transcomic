@@ -24,3 +24,44 @@ test('scramble metadata invalidates a previously saved source and translation', 
     fs.rmSync(folder, { recursive: true, force: true })
   }
 })
+
+test('source refresh preserves signed image caches but invalidates different content', () => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'transcomic-source-refresh-'))
+  const store = new Store(folder)
+  try {
+    store.upsertSeries({
+      hid: 'series', title: '測試', altTitles: [], type: 'manga', status: 'releasing', originalLanguage: '', poster: {}, latestChapter: 1, url: '/title/series',
+    })
+    store.upsertChapters('series', [{ id: 10, mangaId: 1, number: 1, volume: 1, name: '', language: '', url: '/title/series/10' }])
+    const first = 'https://static.comix.to/image.webp?page=1&token=old&expires=1'
+    const renewed = 'https://static.comix.to/image.webp?expires=2&token=new&page=1'
+    const saved = { original_path: 'original.webp', translated_path: 'translated.webp', translation_json: '{"regions":[]}', status: 'completed' as const }
+    store.upsertPages(10, [{ url: first }])
+    store.updatePage(10, 1, saved)
+    store.setChapterStatus(10, 'completed')
+    store.upsertPages(10, [{ url: renewed }])
+    assert.equal(store.listPages(10)[0]?.translated_path, saved.translated_path)
+    assert.equal(store.listPages(10)[0]?.source_url, renewed)
+    assert.equal(store.getChapter(10)?.status, 'completed')
+
+    for (const source of [
+      { url: 'https://static.comix.to/replaced.webp?page=1', scramble: false },
+      { url: 'https://static.comix.to/replaced.webp?page=2', scramble: false },
+      { url: 'https://static.comix.to/replaced.webp?page=2', scramble: true },
+      { url: 'https://static.comix.to/replaced.webp?page=2', scramble: false },
+    ]) {
+      store.upsertPages(10, [source])
+      const refreshed = store.listPages(10)[0]
+      assert.equal(refreshed?.original_path, '')
+      assert.equal(refreshed?.translated_path, '')
+      assert.equal(refreshed?.translation_json, '')
+      assert.equal(refreshed?.status, 'pending')
+      assert.equal(store.getChapter(10)?.status, 'ready')
+      store.updatePage(10, 1, saved)
+      store.setChapterStatus(10, 'completed')
+    }
+  } finally {
+    store.db.close()
+    fs.rmSync(folder, { recursive: true, force: true })
+  }
+})

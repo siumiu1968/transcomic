@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import sharp from 'sharp'
+import type { ComixClient } from './comix.js'
+import { config, defaultFreeModel } from './config.js'
+import { Store } from './db.js'
+import { TranslationQueue } from './queue.js'
+import type { MangaTranslator } from './translator.js'
+import type { SourcePage } from './types.js'
+
+const chapterId = 10
+const sources: SourcePage[] = [1, 2].map((position) => ({ url: `https://static.comix.to/cache-${position}.webp`, width: 120, height: 180, scramble: position === 2 }))
+const emptyOcr = async () => ({ words: [], successfulEngines: ['tesseract' as const], failedEngines: [] })
+
+async function fixture() {
+  const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'transcomic-local-cache-'))
+  const previousDataDir = config.dataDir
+  config.dataDir = folder
+  const store = new Store(folder)
+  store.upsertSeries({ hid: 'cache', title: '快取測試', altTitles: [], type: 'manga', status: 'releasing', originalLanguage: 'en', poster: {}, latestChapter: 1, url: '/title/cache' })
+  store.upsertChapters('cache', [{ id: chapterId, mangaId: 1, number: 1, volume: 1, name: '', language: 'en', url: '/title/cache/chapter-1' }])
+  store.upsertPages(chapterId, sources)
+  const original = await sharp({ create: { width: 120, height: 180, channels: 3, background: '#fff' } }).webp().toBuffer()
+  await fs.mkdir(path.join(folder, 'saved'), { recursive: true })
+  for (const position of [1, 2]) {
+    const relative = `saved/source-${position}.webp`
+    await fs.writeFile(path.join(folder, relative), original)
+    store.updatePage(chapterId, position, { original_path: relative, translated_path: relative, translation_json: '{"regions":[]}', status: 'completed' })
+  }
+  const images: Buffer[] = []
+  const translator = {
+    profileFor: () => ({ model: defaultFreeModel, effort: 'low' }),
+    translate: async (image: Buffer) => { images.push(image); return { regions: [] } },
+  } as unknown as MangaTranslator
+  return {
+    folder, store, original, translator, images,
+    cleanup: async () => { store.db.close(); config.dataDir = previousDataDir; await fs.rm(folder, { recursive: true, force: true }) },
+  }
+}
+
+async function finish(queue: TranslationQueue, store: Store): Promise<string> {
+  const job = queue.enqueue([chapterId], 'balanced', new Set([chapterId]))[0]!
+  const deadline = Date.now() + 8_000
+  while (['queued', 'running'].includes(store.getJob(job.id)?.status ?? '')) {
+    if (Date.now() >= deadline) throw new Error('快取測試工作未結束')
+    await new Promise((resolve) => setTimeout(resolve, 2))
+  }
+  await queue.stop()
+  return job.id
+}
+
+test('forced retranslation of a complete saved chapter needs no Comix metadata or image requests', async () => {
+  const data = await fixture()
+  let sourceRequests = 0
+  const comix = {
+    getChapterPages: async () => { sourceRequests++; throw new Error('unexpected external metadata request') },
+    downloadSource: async () => { sourceRequests++; throw new Error('unexpected external image request') },
+  } as unknown as ComixClient
+  const queue = new TranslationQueue(data.store, comix, data.translator, 1, emptyOcr)
+  try {
+    const jobId = await finish(queue, data.store)
+    assert.equal(data.store.getJob(jobId)?.status, 'completed')
+    assert.equal(sourceRequests, 0)
+    assert.equal(data.images.length, 2)
+    assert.ok(data.images.every((image) => image.equals(data.original)))
+    assert.deepEqual(data.store.listPages(chapterId).map((page) => page.original_path), ['saved/source-1.webp', 'saved/source-2.webp'])
+    assert.deepEqual(data.store.listPages(chapterId).map((page) => page.scramble), [0, 1])
+  } finally {
+    await queue.stop()
+    await data.cleanup()
+  }
+})
+
+test('a missing original refreshes metadata and invalidates a changed source before downloading', async () => {
+  const data = await fixture()
+  await fs.unlink(path.join(data.folder, 'saved/source-2.webp'))
+  const replacement = await sharp({ create: { width: 120, height: 180, channels: 3, background: '#000' } }).webp().toBuffer()
+  const refreshed = sources.map((page, index) => index === 0 ? { ...page, url: 'https://static.comix.to/replaced.webp', scramble: true } : page)
+  let metadataRequests = 0
+  const downloads: Array<{ url: string; scramble: boolean }> = []
+  const comix = {
+    getChapterPages: async () => { metadataRequests++; return refreshed },
+    downloadSource: async (url: string, request: { scramble: boolean }) => { downloads.push({ url, scramble: request.scramble }); return { body: replacement } },
+  } as unknown as ComixClient
+  const queue = new TranslationQueue(data.store, comix, data.translator, 1, emptyOcr)
+  try {
+    const jobId = await finish(queue, data.store)
+    assert.equal(data.store.getJob(jobId)?.status, 'completed')
+    assert.equal(metadataRequests, 1)
+    assert.deepEqual(downloads, refreshed.map((page) => ({ url: page.url, scramble: true })))
+    assert.equal(data.images.length, 2)
+    assert.ok(data.images.every((image) => !image.equals(data.original)), 'changed source must not reuse the old original')
+    assert.equal(data.store.listPages(chapterId)[0]?.source_url, refreshed[0]?.url)
+  } finally {
+    await queue.stop()
+    await data.cleanup()
+  }
+})
+
+test('incomplete counts, page positions and uncertain source metadata require the existing refresh path', async () => {
+  const invalidate = [
+    (store: Store) => store.db.prepare('UPDATE chapters SET page_count=3 WHERE id=?').run(chapterId),
+    (store: Store) => store.db.prepare('UPDATE chapters SET page_count=0 WHERE id=?').run(chapterId),
+    (store: Store) => store.db.prepare('UPDATE pages SET position=3 WHERE chapter_id=? AND position=2').run(chapterId),
+    (store: Store) => store.db.prepare('UPDATE pages SET scramble=2 WHERE chapter_id=?').run(chapterId),
+    (store: Store) => store.db.prepare("UPDATE pages SET source_url='' WHERE chapter_id=?").run(chapterId),
+    (store: Store) => store.db.prepare('UPDATE pages SET width=0 WHERE chapter_id=?').run(chapterId),
+    (store: Store) => {
+      const list = store.listPages.bind(store)
+      store.listPages = (id) => list(id).map((page) => ({ ...page, scramble: null }))
+    },
+  ]
+  for (const change of invalidate) {
+    const data = await fixture()
+    change(data.store)
+    let metadataRequests = 0
+    const comix = { getChapterPages: async () => { metadataRequests++; throw new Error('expected metadata refresh') } } as unknown as ComixClient
+    const queue = new TranslationQueue(data.store, comix, data.translator, 1, emptyOcr)
+    try {
+      const jobId = await finish(queue, data.store)
+      assert.equal(data.store.getJob(jobId)?.error, 'expected metadata refresh')
+      assert.equal(metadataRequests, 1)
+      assert.equal(data.images.length, 0)
+    } finally {
+      await queue.stop()
+      await data.cleanup()
+    }
+  }
+})

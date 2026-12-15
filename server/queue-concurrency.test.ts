@@ -182,6 +182,87 @@ test('translation queue never runs two jobs for the same chapter together', asyn
   }
 })
 
+for (const scenario of ['forced retry', 'restart'] as const) {
+  test(`earlier queued chapters keep their context order after ${scenario}`, async () => {
+    const base = 8_210_000_000 + process.pid * 10
+    const chapterIds = [base + 1, base + 2]
+    const { folder, store } = createStore(chapterIds)
+    const requests: HeldRequest[] = []
+    const translator = { profileFor: () => ({ model: 'gpt-5.6-luna', effort: 'max' }) } as unknown as MangaTranslator
+    const queue = new TranslationQueue(store, heldComix(requests), translator, 2)
+    try {
+      if (scenario === 'forced retry') {
+        queue.enqueue(chapterIds, 'quality', new Set([chapterIds[1]!]))
+      } else {
+        for (const chapterId of [...chapterIds].reverse()) {
+          store.createJob({ id: `restart-${chapterId}`, chapter_id: chapterId, model: 'gpt-5.6-luna', reasoning_effort: 'max' })
+          store.db.prepare('UPDATE jobs SET created_at=? WHERE id=?').run(
+            chapterId === chapterIds[1] ? '2026-01-01 00:00:00' : '2026-01-01 00:00:01', `restart-${chapterId}`,
+          )
+        }
+        queue.start()
+      }
+      await waitFor(() => requests.length === 1, '首個章節未開始')
+      assert.equal(requests[0]?.chapterId, chapterIds[0])
+      requests[0]?.release()
+      await waitFor(() => requests.length === 2, '第二章未接續開始')
+      assert.equal(requests[1]?.chapterId, chapterIds[1])
+      requests[1]?.release()
+      await queue.stop()
+    } finally {
+      requests.forEach(({ release }) => release())
+      await queue.stop()
+      store.db.close()
+      fs.rmSync(folder, { recursive: true, force: true })
+    }
+  })
+}
+
+test('cancelling during a failing translation clears the in-progress page for retry', async () => {
+  const chapterId = 8_230_000_000 + process.pid
+  const { folder, store } = createStore([chapterId])
+  const mediaFolder = path.join(config.dataDir, 'media', String(chapterId))
+  const page: SourcePage = { url: 'https://static.comix.to/cancel-translation.webp', width: 120, height: 180 }
+  let release = () => {}
+  let enteredTranslation = false
+  const held = new Promise<void>((resolve) => { release = resolve })
+  const translator = {
+    translate: async () => {
+      enteredTranslation = true
+      await held
+      throw new Error('Cancelled upstream response')
+    },
+  } as unknown as MangaTranslator
+  const comix = { getChapterPages: async () => [page] } as unknown as ComixClient
+  const queue = new TranslationQueue(store, comix, translator, 1, successfulEmptyOcr)
+  try {
+    store.upsertPages(chapterId, [page])
+    const relative = path.join('media', String(chapterId), 'original', '001.webp')
+    const absolute = path.join(config.dataDir, relative)
+    fs.mkdirSync(path.dirname(absolute), { recursive: true })
+    fs.writeFileSync(absolute, await sharp({ create: { width: 120, height: 180, channels: 3, background: '#fff' } }).webp().toBuffer())
+    store.updatePage(chapterId, 1, { original_path: relative })
+    const jobId = `cancel-translation-${process.pid}`
+    store.createJob({ id: jobId, chapter_id: chapterId, model: 'gpt-5.6-luna', reasoning_effort: 'max' })
+    queue.start()
+    await waitFor(() => enteredTranslation, '翻譯未開始')
+    assert.equal(store.listPages(chapterId)[0]?.status, 'translating')
+    assert.equal(queue.cancel(jobId), true)
+    assert.equal(store.listPages(chapterId)[0]?.status, 'pending')
+    release()
+    await queue.stop()
+    assert.equal(store.getJob(jobId)?.status, 'cancelled')
+    assert.equal(store.listPages(chapterId)[0]?.status, 'pending')
+    assert.equal(store.getChapter(chapterId)?.status, 'ready')
+  } finally {
+    release()
+    await queue.stop()
+    store.db.close()
+    fs.rmSync(folder, { recursive: true, force: true })
+    fs.rmSync(mediaFolder, { recursive: true, force: true })
+  }
+})
+
 test('cancelling one running chapter does not interrupt its parallel peer', async () => {
   const base = 8_250_000_000 + process.pid * 10
   const chapterIds = [base + 1, base + 2]
@@ -267,7 +348,7 @@ test('an incomplete page fails closed while the queue continues the rest of the 
     assert.equal(storedPages[0]?.status, 'needs_retranslation')
     assert.equal(storedPages[0]?.translated_path, '')
     assert.deepEqual(JSON.parse(storedPages[0]?.translation_json ?? ''), partialResult)
-    assert.match(storedPages[0]?.error ?? '', /尚有 2 個高信心英文區域未翻譯/u)
+    assert.match(storedPages[0]?.error ?? '', /尚有 2 個高信心原文區域未翻譯/u)
     assert.equal(fs.existsSync(path.join(mediaFolder, 'translated', '001.webp')), false)
     assert.equal(storedPages[1]?.status, 'completed')
     assert.ok(storedPages[1]?.translated_path)

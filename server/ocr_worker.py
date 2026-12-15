@@ -34,7 +34,10 @@ def _flatten_paddle(value: Any) -> Iterable[Any]:
 def _recognise(engine: Any, backend: str, image: Any) -> Iterable[Any]:
     if backend == "paddleocr":
         return _flatten_paddle(engine.ocr(image, cls=True))
-    result = engine(image)
+    # Manga lettering is already oriented by the text detector. The optional
+    # 180-degree classifier flips stylised Latin rows and produces plausible
+    # but corrupt text (e.g. IS HE?!, JUST ASSUMED). Keep detected orientation.
+    result = engine(image, use_cls=False)
     if hasattr(result, "boxes") and hasattr(result, "txts") and hasattr(result, "scores"):
         boxes = result.boxes if result.boxes is not None else []
         texts = result.txts if result.txts is not None else []

@@ -1,0 +1,149 @@
+import { type Store } from './db.js'
+import { type BookPage, type Discover, type SearchPage, preferredChapters, validChapter, validHid } from './catalog.js'
+import { type ComicSource } from './comix.js'
+import { type ChapterRow, type SourceSeries } from './types.js'
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+
+interface Progress { pages: number[]; lastPage: number; sourceCount: number; refreshed: number; official: Record<string, boolean> }
+type Entry = { saved: number; catalogue: string; details: string }
+export type Shelf = Discover & { updated: number; cached?: boolean }
+export type Search = SearchPage & { cached?: boolean; updated?: number }
+const MAX_WAIT = 15 * 60_000
+const fold = (str: string) => str.toLowerCase().normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, '')
+const statusRank = (row: ChapterRow) => Number(row.translated_pages > 0) * 4 + Number(['queued','translating'].includes(row.status)) * 2 + Number(row.page_count > 0)
+
+function dedupRows(rows: ChapterRow[], priority: Record<string, boolean>) {
+  const chosen = new Map<number, ChapterRow>()
+  for (const row of rows) {
+    const other = chosen.get(row.number)
+    const rank = (c: ChapterRow) => statusRank(c) * 2 + Number(!!priority[c.id])
+    if (!other || rank(row) > rank(other)) chosen.set(row.number, row)
+  }
+  return [...chosen.values()]
+}
+
+export class Books {
+  private active = new Map<string, Promise<unknown>>()
+  private readonly cacheRoot: string
+  constructor(readonly store: Store, readonly source: ComicSource, root: string) {
+    this.cacheRoot = path.join(root, 'catalog-v2')
+    fs.mkdirSync(this.cacheRoot, { recursive: true, mode: 0o700 })
+  }
+
+  private async once<T>(key: string, work: () => Promise<T>): Promise<T> {
+    const active = this.active.get(key) as Promise<T> | undefined
+    if (active) return active
+    const task = work()
+    this.active.set(key, task)
+    try { return await task } finally { this.active.delete(key) }
+  }
+
+  private read<T>(key: string): T | undefined {
+    try { return JSON.parse(fs.readFileSync(path.join(this.cacheRoot, key + '.json'), 'utf8')) as T } catch { return }
+  }
+  private save(key: string, data: unknown) {
+    const file = path.join(this.cacheRoot, key + '.json')
+    fs.writeFileSync(file + '.tmp', JSON.stringify(data), { mode: 0o600 })
+    fs.renameSync(file + '.tmp', file)
+  }
+
+  discover(fresh = false): Promise<Shelf> {
+    return this.once('discover', async () => {
+      const old = this.read<Shelf>('discover')
+      if (old && !fresh && Date.now() - old.updated < MAX_WAIT) return old
+      try {
+        const result = { ...await this.source.discover(), updated: Date.now() }
+        this.save('discover', result)
+        return result
+      } catch (error) {
+        if (!old) throw error
+        return { ...old, cached: true }
+      }
+    })
+  }
+
+  search(query: string, page: number, fresh = false): Promise<Search> {
+    const key = 'search-' + createHash('sha256').update(query.toLowerCase() + '\n' + page).digest('hex')
+    return this.once(key, async () => {
+      const old = this.read<Search>(key)
+      if (!fresh && old?.updated && Date.now() - old.updated < MAX_WAIT) return old
+      try {
+        const result = { ...await this.source.search(query, page), updated: Date.now() }
+        this.save(key, result)
+        const entries = fs.readdirSync(this.cacheRoot).filter(k => /^search-[\da-f]{64}\.json$/.test(k))
+        if (entries.length > 75) {
+          const ordered = entries.map(k => ({ k, stamp: fs.statSync(path.join(this.cacheRoot, k)).mtimeMs })).sort((a,b) => a.stamp-b.stamp)
+          for (const {k} of ordered.slice(0, -60)) fs.rmSync(path.join(this.cacheRoot, k), {force: true})
+        }
+        return result
+      } catch (error) {
+        if (old) return { ...old, cached: true }
+        const shelf = this.read<Shelf>('discover')
+        const library: SourceSeries[] = this.store.listSeries().map(s => ({
+          hid: s.hid, title:s.title, altTitles:JSON.parse(s.alt_titles), originalLanguage:s.source_language, poster:{medium:s.poster_url},
+          url:'/title/'+s.hid, status:s.status, type:'', synopsis:s.synopsis, latestChapter:this.store.listChapters(s.hid)[0]?.number ?? 0,
+        }))
+        const choices = [...library, ...(shelf ? [...shelf.trending, ...shelf.updates, ...shelf.newTitles] : [])]
+        const needle = fold(query)
+        const items = [...new Map(choices.filter(s => needle && [s.title, ...s.altTitles].some(n => fold(n).includes(needle))).map(s => [s.hid,s])).values()]
+        if (!items.length || page !== 1) throw error
+        return { items, meta: { page: 1, lastPage: 1, hasNext:false }, cached: true, updated: shelf?.updated }
+      }
+    })
+  }
+
+  private state(hid: string) {
+    const entry = this.store.db.prepare('SELECT saved, catalogue, details FROM book_state WHERE hid=?').get(hid) as Entry | undefined
+    const progress: Progress = { pages: [], lastPage: 0, sourceCount: 0, refreshed: 0, official: {}, ...JSON.parse(entry?.catalogue || '{}') }
+    return { progress, saved: entry ? !!entry.saved : !!this.store.getSeries(hid), details: JSON.parse(entry?.details || '{}') as Partial<SourceSeries> }
+  }
+
+  info(hid: string) {
+    const row = this.store.getSeries(hid)
+    if (!row) return
+    const { progress, details, saved } = this.state(hid)
+    const chapters = dedupRows(this.store.listChapters(hid), progress.official)
+    const series = { ...row, chapter_count: chapters.length, translated_count: chapters.filter(c => c.status === 'completed').length }
+    const { pages, lastPage, refreshed } = progress
+    const complete = lastPage > 0 && pages.length === lastPage && pages.every((page,i) => page === i+1)
+    return { series, chapters, details, saved, complete, lastPage, loadedPages: pages.length, nextPage: complete ? null : pages.findIndex((n,i) => n !== i+1) === -1 ? pages.length+1 : pages.findIndex((n,i) => n !== i+1)+1, refreshed }
+  }
+
+  record(data: BookPage, query = '') {
+    const { series, page, lastPage, sourceCount } = data
+    const hid = series.hid
+    if (!validHid(hid) || data.chapters.some(c => !validChapter(c.url, c.id, hid))) throw new Error('章節連結不屬於此作品。')
+    const { saved, progress } = this.state(hid)
+    const chapters = preferredChapters(data.chapters)
+    if (!query) {
+      if (progress.sourceCount !== sourceCount || progress.lastPage !== lastPage) progress.pages = []
+      progress.sourceCount = sourceCount
+      progress.lastPage = lastPage
+      progress.pages = [...new Set([...progress.pages, page])].sort((a,b) => a-b)
+      if (page === 1) progress.refreshed = Date.now()
+    }
+    for (const c of chapters) {
+      if (c.isOfficial) progress.official[c.id] = true
+      const stored = this.store.getChapter(c.id)
+      if (stored && stored.series_hid !== hid) throw new Error('章節與書庫資料不一致。')
+      if (stored && !c.name) c.name = stored.name
+    }
+    this.store.upsertSeries(series)
+    this.store.upsertChapters(hid, chapters, false)
+    this.store.db.prepare(`INSERT INTO book_state(hid,saved,details,catalogue) VALUES(?,?,?,?)
+      ON CONFLICT(hid) DO UPDATE SET details=excluded.details,catalogue=excluded.catalogue`).run(hid,Number(saved),JSON.stringify(series),JSON.stringify(progress))
+    return this.info(hid)!
+  }
+
+  async load(hid: string, page = 1, query = '', refresh = false) {
+    if (!validHid(hid)) throw new Error('作品編號無效')
+    const existing = this.info(hid)
+    if (!query && !refresh && page === 1 && existing?.refreshed && Date.now() - existing.refreshed < MAX_WAIT) return existing
+    const result = await this.once('book-' + hid + '-' + page + '-' + query, () => this.source.book(hid, page, query))
+    if (result.series.hid !== hid || result.page !== page) throw new Error('Comix 傳回不同作品或目錄頁。')
+    if (query && !result.chapters.length) throw new Error('找不到指定章節。')
+    return this.record(result, query)
+  }
+}

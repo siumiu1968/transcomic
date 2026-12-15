@@ -87,14 +87,15 @@ test('Python OCR worker times out only the active request and restarts for the q
     'for line in sys.stdin:',
     '    request = json.loads(line)',
     '    image = base64.b64decode(request["image_base64"])',
-    '    if image == b"first": time.sleep(0.4)',
+    '    if image == b"first": time.sleep(5)',
     '    response = {"id": request["id"], "words": [{"x": 1, "y": 2, "width": 30, "height": 12, "confidence": 95, "line": "fixture:0", "text": "OK"}]}',
     '    print(json.dumps(response), flush=True)',
   ].join('\n'))
   const worker = new JsonlOcrWorker('rapidocr', {
     pythonPath: 'python3',
     workerPath,
-    timeoutMs: 200,
+    // Allow a cold Python process to start even while the test suite is running in parallel.
+    timeoutMs: 1500,
   })
   try {
     const [first, second] = await Promise.allSettled([worker.run(Buffer.from('first')), worker.run(Buffer.from('second'))])
@@ -133,4 +134,13 @@ test('Python OCR worker contains stdin EPIPE when the child closes its input', a
     await worker.close()
     fs.rmSync(folder, { recursive: true, force: true })
   }
+})
+
+
+test('OCR hint budget retains reliable bottom-page dialogue over upper-page artwork noise', () => {
+  const noise = Array.from({ length: 140 }, (_, i) => ({ text: 'noise', line: `noise:${i}`, confidence: 35, x: 10, y: i * 3, width: 50, height: 10 }))
+  const words = [...noise, { text: 'Never leave me.', line: 'last', confidence: 99, x: 200, y: 950, width: 170, height: 24 }]
+  const hints = buildOcrHints(words, 1000, 1000)
+  assert.equal(hints.length, 120)
+  assert.equal(hints.at(-1)?.text, 'Never leave me.')
 })

@@ -21,6 +21,11 @@ export interface SearchSeries {
   status: string
   synopsis?: string
   latestChapter: number
+  type?: string
+  year?: number
+  authors?: string[]
+  rating?: number
+  genres?: string[]
 }
 
 export interface Chapter {
@@ -36,6 +41,17 @@ export interface Chapter {
   updated_at: string
 }
 
+export interface Book {
+  series: Series
+  chapters: Chapter[]
+  details: Partial<SearchSeries>
+  saved: boolean
+  complete: boolean
+  lastPage: number
+  nextPage: number | null
+  loadedPages: number
+  refreshed: number
+}
 export interface Job {
   id: string
   chapter_id: number
@@ -49,7 +65,6 @@ export interface Job {
   error: string
   created_at: string
 }
-
 export interface ReaderPage {
   position: number
   width: number
@@ -59,3 +74,18 @@ export interface ReaderPage {
   translatedUrl: string | null
   needsRetranslation?: boolean
 }
+export interface ChapterData { chapter: Chapter; series: Series; pages: ReaderPage[] }
+export interface Mark { hid: string; id: number; number: number; page: number; total: number; time: number; title: string; cover: string }
+export interface Status {
+  provider: string
+  configured: boolean
+  freeOnly: boolean
+  model: string
+  message?: string
+  premium: { allowed: boolean; automatic: boolean }
+  source: { blocked: boolean; message?: string }
+}
+export interface Feed { trending: SearchSeries[]; updates: SearchSeries[]; newTitles: SearchSeries[]; updated: number; cached?: boolean }
+export interface Results { items: SearchSeries[]; meta: { page: number; lastPage: number; hasNext: boolean }; cached?: boolean; updated?: number }
+export type Route = { area: 'explore' | 'library' | 'jobs'; q?: string; page?: number; book?: string; read?: number; shelf?: string }
+export type Go = (to: Route, replace?: boolean) => void

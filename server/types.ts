@@ -9,6 +9,11 @@ export interface SourceSeries {
   originalLanguage: string
   poster: { medium?: string; large?: string }
   latestChapter: number
+  rating?: number
+  authors?: string[]
+  genres?: string[]
+  firstChapterUrl?: string
+  latestChapterUrl?: string
   year?: number
   synopsis?: string
   url: string

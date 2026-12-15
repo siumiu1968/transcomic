@@ -2,16 +2,21 @@
 <html lang="zh-HK">
   <head>
     <meta charset="UTF-8" />
-    <link rel="icon" type="image/svg+xml" href="/transcomic/favicon.svg" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#090909" />
-    <meta name="description" content="私人漫畫翻譯工作台與閱讀器" />
-    <title>TransComic 漫譯</title>
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="theme-color" content="#faf9f6" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#101114" media="(prefers-color-scheme: dark)" />
+    <meta name="robots" content="noindex,nofollow" />
+    <meta name="description" content="在 TransComic 搜尋漫畫、管理書庫，閱讀原文和繁體中文譯本。" />
+    <link rel="icon" type="image/png" sizes="48x48" href="/icon-1954c1ff.png" />
+    <link rel="apple-touch-icon" sizes="192x192" href="/logo-1954c1ff.png" />
+    <title>TransComic · 漫畫翻譯</title>
+    <style>html{color-scheme:light dark;background:light-dark(#faf9f6,#101114)}body{margin:0}</style>
     <link rel="stylesheet" href="/assets/aulama-services-4283ee2dbdb1.css">
     <script defer src="/assets/aulama-services-b50af87cf35f.js"></script>
   </head>
   <body>
-    <div id="root"></div>
+    <transcomic-workspace></transcomic-workspace>
+    <noscript>請啟用 JavaScript 使用 TransComic。</noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

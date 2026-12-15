@@ -5,20 +5,21 @@
   "type": "module",
   "scripts": {
     "dev": "concurrently -k \"vite\" \"tsx watch server/index.ts\"",
-    "build": "vite build && tsc -p tsconfig.server.json",
+    "build": "tsc -p tsconfig.app.json && vite build && tsc -p tsconfig.server.json",
     "start": "node dist-server/index.js",
     "lint": "oxlint src server",
-    "test": "tsx --test server/*.test.ts",
+    "test": "tsx --test server/*.test.ts src/*.test.ts",
     "check": "npm run lint && npm run test && npm run build"
   },
   "dependencies": {
     "express": "^5.2.1",
     "lucide-react": "^0.577.0",
     "openai": "^6.27.0",
+    "opencc-js": "1.4.2",
     "patchright": "^1.58.2",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
-    "sharp": "^0.35.4"
+    "sharp": "^0.35.5"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
@@ -33,7 +34,10 @@
     "vite": "^8.2.2"
   },
   "optionalDependencies": {
-    "@img/sharp-darwin-arm64": "0.35.4",
-    "@img/sharp-linux-arm64": "0.35.4"
+    "@img/sharp-darwin-arm64": "0.35.5",
+    "@img/sharp-linux-arm64": "0.35.5"
+  },
+  "overrides": {
+    "proxy-addr": "2.0.8"
   }
 }

@@ -112,3 +112,10 @@ test('aggressive cleanup fails closed when source-linked OCR is incomplete', asy
   const artwork = await sharp(rendered.image).extract({ left: 125, top: 110, width: 1, height: 1 }).removeAlpha().raw().toBuffer()
   assert.ok(artwork[0] < 80)
 })
+
+
+test('residual QA detects repeated short words in full-row OCR', () => {
+  const original = { ...word('HOO HOO!', 120, 170), width: 110, engine: 'rapidocr' as const }
+  const result = findResidualSourceText([original], [{ ...original, x: 121 }], [{ ...dialogue, source: 'HOO!! HOO-HOO, HOO HOO!', translation: '呼！呼呼，呼呼！' }], { imageWidth: 800, imageHeight: 1000 })
+  assert.equal(result.length, 1)
+})

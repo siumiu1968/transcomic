@@ -49,7 +49,7 @@ test('audit may supply missing line geometry without changing primary wording', 
   assert.deepEqual(merged.regions[0]?.lines, [{ x: 150, y: 165, width: 130, height: 24 }])
 })
 
-test('audit may correct existing geometry without changing primary wording', () => {
+test('audit cannot relocate a repeated utterance using a renumbered region id alone', () => {
   const primary = parseTranslationOutput(JSON.stringify({ regions: [{
     id: 1,
     bubble: { x: 100, y: 100, width: 240, height: 220 },
@@ -66,9 +66,10 @@ test('audit may correct existing geometry without changing primary wording', () 
   }] }))
 
   const merged = mergeTranslationResults(primary, audit)
-  assert.equal(merged.regions.length, 1)
+  assert.equal(merged.regions.length, 2)
   assert.equal(merged.regions[0]?.translation, '記住我。')
-  assert.deepEqual(merged.regions[0]?.safe, { x: 530, y: 540, width: 170, height: 120 })
+  assert.deepEqual(merged.regions[0]?.safe, primary.regions[0]?.safe)
+  assert.deepEqual(merged.regions[1]?.safe, { x: 530, y: 540, width: 170, height: 120 })
 })
 
 test('audit keeps heavily overlapping bubbles with different dialogue distinct', () => {

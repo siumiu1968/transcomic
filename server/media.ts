@@ -1,0 +1,62 @@
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import sharp from 'sharp'
+import { allowedCover } from './catalog.js'
+import type { ComicSource } from './comix.js'
+import type { Store } from './db.js'
+import { cachedOriginalPath } from './premium.js'
+
+export class LibraryMedia {
+  private pending = new Map<string, Promise<Buffer>>()
+  constructor(private root: string, private store: Store, private source: ComicSource) {}
+
+  private async cached(key: string, relative: string, fetch: () => Promise<Buffer>): Promise<Buffer> {
+    const filename = path.join(this.root, relative)
+    const work = async () => {
+      try { return await fs.readFile(filename) } catch { /* First load. */ }
+      const image = await fetch()
+      await fs.mkdir(path.dirname(filename), { recursive:true, mode: 0o700 })
+      const tmp = filename + '.' + randomUUID() + '.tmp'
+      await fs.writeFile(tmp, image, { mode:0o600 })
+      await fs.rename(tmp, filename)
+      return image
+    }
+    const duplicate = this.pending.get(key)
+    if (duplicate) return duplicate
+    const job = work()
+    this.pending.set(key, job)
+    try { return await job } finally { this.pending.delete(key) }
+  }
+  async cover(url: string) {
+    if (!allowedCover(url)) throw new Error('圖片來源網域不受信任')
+    const hash = createHash('sha256').update(url).digest('hex')
+    return this.cached(hash, path.join('covers', hash + '.webp'), async () => {
+      const source = await this.source.downloadSource(url)
+      return sharp(source.body, { limitInputPixels: 20_000_000 }).rotate().resize({ width: 560, withoutEnlargement: true }).webp({ quality: 88 }).toBuffer()
+    })
+  }
+
+  async original(chapterId: number, position: number) {
+    const page = this.store.listPages(chapterId).find(p => p.position === position)
+    const chapter = this.store.getChapter(chapterId)
+    if (!page || !chapter) throw new Error('找不到來源頁面')
+    const existing = cachedOriginalPath(this.root, page.original_path)
+    if (existing) {
+      const file = await fs.readFile(existing).catch(() => null)
+      if (file) return file
+    }
+    const key = chapterId + '-' + position + '-' + createHash('sha256').update(page.source_url).digest('hex').slice(0, 16)
+    const relative = path.join('media', String(chapterId), 'original', key + '.webp')
+    const buffer = await this.cached(key, relative, async () => {
+      const { body, contentType } = await this.source.downloadSource(page.source_url, { chapterUrl: chapter.source_url, pagePosition: position })
+      const image = sharp(body, { limitInputPixels: 80_000_000 })
+      const meta = await image.metadata()
+      if (!meta.width || !meta.height || (page.width && page.height && Math.abs((meta.width / meta.height)/(page.width/page.height) - 1) > 0.015)) throw new Error('圖片尺寸不符，請重新載入這一話。')
+      return contentType === 'image/webp' && meta.format === 'webp' ? body : image.rotate().webp({ quality: 94 }).toBuffer()
+    })
+    this.store.db.prepare('UPDATE pages SET original_path=? WHERE chapter_id=? AND position=? AND source_url=? AND original_path=?')
+      .run(relative, chapterId, position, page.source_url, page.original_path)
+    return buffer
+  }
+}
