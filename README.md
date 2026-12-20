@@ -34,4 +34,4 @@ python3 -m venv .venv-ocr
 
 只應處理你擁有、獲授權或法律容許處理的內容。請勿繞過存取控制、批量鏡像網站或重新分發未獲授權的作品。
 
-本項目受 [manga-translator-ui](https://github.com/hgmzhn/manga-translator-ui) 啟發，獨立實作，並非 Comix 或 OpenAI 官方產品。程式碼以 [MIT License](LICENSE) 開源。
+本項目受 [manga-translator-ui](https://github.com/hgmzhn/manga-translator-ui) 啟發，獨立實作，並非 Comix 或 OpenAI 官方產品。原創程式碼採用 [MITNC-1.0](LICENSE) 授權。
