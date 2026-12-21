@@ -19,10 +19,10 @@ export function useMotion(root: RefObject<HTMLDivElement | null>) {
     const reduced = matchMedia('(prefers-reduced-motion: reduce)')
     const played = new WeakSet<Element>()
     const running = new Map<Element, Animation>()
-    function play(el: Element, frames: Keyframe[], duration: number, delay=0) {
+    function play(el: Element, frames: Keyframe[], duration: number, delay=0, easing=ease) {
       if (reduced.matches) return
       running.get(el)?.cancel()
-      const effect = el.animate(frames, { duration, delay, easing:ease, fill:'backwards' })
+      const effect = el.animate(frames, { duration, delay, easing, fill:'backwards' })
       running.set(el, effect)
       effect.onfinish = effect.oncancel = () => {
         if (running.get(el)===effect) running.delete(el)
@@ -30,34 +30,43 @@ export function useMotion(root: RefObject<HTMLDivElement | null>) {
     }
     function reveal(batch: Element[]) {
       const compact = innerWidth <= 900
-      let cards=0, heads=0, rows=0
+      let cards=0, heads=0, rows=0, chapterRow=-1, previousTop=-Infinity
       const count = batch.filter(el => el.matches('.card,.resume>button')).length
       const step = Math.min(compact ? 34 : 40, 480 / Math.max(1, count-1))
       for (const el of batch) {
         if (played.has(el)) continue
         played.add(el)
         observer.unobserve(el)
+        el.removeAttribute('data-entering')
         if (reduced.matches || el.matches('[data-returned],:focus-within')) continue
-        const chapter = el.matches('.chapter,.job')
+        if (el.matches('.chapter')) {
+          const top = el.getBoundingClientRect().top
+          if (top > previousTop + 1) chapterRow++
+          previousTop = top
+          play(el, [{ opacity:0, translate:'0 14px' }, { opacity:1, translate:'0 0' }],
+            420, Math.min(chapterRow * 55, 220), 'cubic-bezier(.22,.68,.25,1)')
+          continue
+        }
+        const job = el.matches('.job')
         const card = el.matches('.card,.resume>button')
-        const delay = chapter ? Math.min(180,rows++ * 22) :
+        const delay = job ? Math.min(180,rows++ * 22) :
           card ? Math.round(cards++ * step) : Math.min(165,heads++ * (compact ? 45 : 55))
-        const lift = chapter ? 9 : card ? 16 : compact ? 14 : 20
+        const lift = job ? 9 : card ? 16 : compact ? 14 : 20
         play(el, [
           { opacity:0, translate:'0 '+lift+'px', scale:card ? '.966' : '1' },
           { opacity:1, translate:'0 0', scale:'1' },
-        ], chapter ? 340 : card ? 440 : 540, delay)
+        ], job ? 340 : card ? 440 : 540, delay)
       }
     }
     const observer = new IntersectionObserver(entries => {
       const visible = entries.filter(e => e.isIntersecting && e.target.isConnected)
       visible.sort((a,b)=>a.boundingClientRect.top-b.boundingClientRect.top || a.boundingClientRect.left-b.boundingClientRect.left)
       reveal(visible.map(e=>e.target))
-    }, { rootMargin: '0px 0px 32px' })
+    })
     function visit(node: Node, batch: Set<Element>, add: boolean) {
       if (!(node instanceof Element)) return
       const register = (el: Element) => {
-        if (!add) { batch.delete(el); observer.unobserve(el); running.get(el)?.cancel() }
+        if (!add) { batch.delete(el); observer.unobserve(el); el.removeAttribute('data-entering'); running.get(el)?.cancel() }
         else if (!played.has(el)) batch.add(el)
       }
       if (node.matches(targets)) register(node)
@@ -75,9 +84,13 @@ export function useMotion(root: RefObject<HTMLDivElement | null>) {
         const rail = el.closest('.carousel')
         if (rail && !bounds.has(rail)) bounds.set(rail,rail.getBoundingClientRect())
         const clip = rail && bounds.get(rail)
-        if (box.bottom>0 && box.top<innerHeight+32 && box.right>(clip?.left??0) && box.left<(clip?.right??innerWidth)) {
+        if (box.bottom>0 && box.top<innerHeight && box.right>(clip?.left??0) && box.left<(clip?.right??innerWidth)) {
           visible.push(el)
-        } else observer.observe(el)
+        } else {
+          // Keep new rows from flashing at full opacity before the observer runs.
+          if (el.matches('.chapter')) el.setAttribute('data-entering','')
+          observer.observe(el)
+        }
       }
       reveal(visible)
     }
@@ -95,7 +108,7 @@ export function useMotion(root: RefObject<HTMLDivElement | null>) {
       if (!el) return
       if (event.type!=='pointerover') {
         const item = el.closest(targets)
-        if (item) { played.add(item); observer.unobserve(item); running.get(item)?.cancel() }
+        if (item) { played.add(item); observer.unobserve(item); item.removeAttribute('data-entering'); running.get(item)?.cancel() }
       }
       if (el.matches('.brand')) {
         if (event.type==='pointerover' && ((event as PointerEvent).pointerType!=='mouse' ||
@@ -119,6 +132,7 @@ export function useMotion(root: RefObject<HTMLDivElement | null>) {
     enter(initial)
     return () => {
       observer.disconnect()
+      host.querySelectorAll('[data-entering]').forEach(el=>el.removeAttribute('data-entering'))
       changes.disconnect()
       running.forEach(a=>a.cancel())
       reduced.removeEventListener('change', reset)

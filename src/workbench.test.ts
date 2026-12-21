@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Book, Chapter } from './types'
-import { chapterList, eligibleSelection, filterChapters, moreChapters } from './workbench'
+import { chapterBatch, chapterList, eligibleSelection, filterChapters, moreChapters } from './workbench'
 
 function chapter(id: number, status: Chapter['status'], name = '', number = id): Chapter {
   return {
@@ -123,11 +123,11 @@ test('oldest starts at the final source page and latest at the first, even with 
     const source:Record<number,number[]>={6:[2,1,0],5:[3,2.5,2],2:[254,253,252]}
     return book=partial({...book.chapterPages,[page]:source[page]})
   }
-  book=await moreChapters(book,true,'all',load)
+  book=await moreChapters(book,true,'all',3,load)
   assert.deepEqual(numbers(book,true),[0,1,2])
-  book=await moreChapters(book,false,'all',load)
+  book=await moreChapters(book,false,'all',6,load)
   assert.deepEqual(numbers(book),[256,255,254.5,254,253,252])
-  book=await moreChapters(book,true,'all',load)
+  book=await moreChapters(book,true,'all',5,load)
   assert.deepEqual(numbers(book,true),[0,1,2,2.5,3])
   assert.deepEqual(calls,[6,2,5])
   assert.equal(chapterList(book,false,'all','').nextPage,3)
@@ -142,16 +142,64 @@ test('one click advances past duplicate-only pages, stops on no progress and pre
     pages[page]=page===2?[255]:page===3?[255,254]:[117,2]
     return partial(pages,5)
   }
-  const next=await moreChapters(book,false,'all',load)
+  const next=await moreChapters(book,false,'all',3,load)
   assert.deepEqual(calls,[2,3])
   assert.deepEqual(numbers(next),[256,255,254])
-  const done=await moreChapters(next,true,'all',load)
+  const done=await moreChapters(next,true,'all',7,load)
   assert.deepEqual(numbers(done,true),[0,1,2,117,254,255,256])
   assert.deepEqual(numbers(done),numbers(done,true).reverse())
   assert.equal(chapterList(done,true,'all','').nextPage,null)
-  await assert.rejects(moreChapters(book,false,'all',async()=>book),/未有更新/)
-  await assert.rejects(moreChapters(book,true,'all',async()=>{throw Error('offline')}),/offline/)
+  await assert.rejects(moreChapters(book,false,'all',chapterBatch,async()=>book),/未有更新/)
+  await assert.rejects(moreChapters(book,true,'all',chapterBatch,async()=>{throw Error('offline')}),/offline/)
 })
+test('a detached first chapter never jumps ahead of the second source page in either direction',async()=>{
+  const newest=Array.from({length:20},(_,i)=>25-i)
+  const book={...partial({1:newest},2),chapters:[...newest,1].map(n=>chapter(n,'ready','',n))}
+  const all=Array.from({length:25},(_,i)=>1+i)
+  assert.deepEqual(numbers(book),newest)
+  assert.deepEqual(numbers(book,true),[])
+  for(const ascending of [false,true]){
+    const calls:number[]=[]
+    const done=await moreChapters(book,ascending,'all',chapterBatch,async p=>{
+      calls.push(p)
+      return {...book,complete:true,chapters:all.map(n=>chapter(n,'ready','',n))}
+    })
+    assert.deepEqual(calls,[2])
+    assert.deepEqual(numbers(done,ascending),ascending?all:[...all].reverse())
+  }
+})
+
+test('both ends keep the same depth midway through a long catalogue and only append at the end',async()=>{
+  const all=Array.from({length:257},(_,i)=>256-i)
+  const pages:Record<number,number[]>={}
+  for(let i=0;i<all.length;i+=6)pages[i/6+1]=all.slice(Math.max(0,i-1),i+6)
+  const last=Object.keys(pages).length
+  let book=partial({1:pages[1]},last)
+  const load=async(p:number)=>{
+    assert.equal(book.chapterPages?.[p],undefined)
+    return book=partial({...book.chapterPages,[p]:pages[p]},last)
+  }
+  let previous:number[]=[]
+  for(const goal of [chapterBatch,80,120]){
+    book=await moreChapters(book,false,'all',goal,load)
+    const visible=numbers(book).slice(0,goal)
+    assert.deepEqual(visible.slice(0,previous.length),previous)
+    assert.equal(visible.length-previous.length,40)
+    assert.deepEqual(visible,all.slice(0,goal))
+    previous=visible
+  }
+  const depth=previous.length
+  for(const ascending of [true,false,true]){
+    book=await moreChapters(book,ascending,'all',depth,load)
+    assert.deepEqual(numbers(book,ascending).slice(0,depth),(ascending?[...all].reverse():all).slice(0,depth))
+  }
+  assert.equal(book.complete,false)
+  book=await moreChapters(book,true,'all',depth+chapterBatch,load)
+  assert.equal(book.complete,true)
+  assert.deepEqual(numbers(book),all)
+  assert.deepEqual(numbers(book,true),[...all].reverse())
+})
+
 test('long catalogues sort all available rows numerically before limiting either end',()=>{
   const book=partial({1:Array.from({length:256},(_,i)=>i+1)},1)
   assert.equal(numbers(book,true).slice(0,80).at(-1),79)

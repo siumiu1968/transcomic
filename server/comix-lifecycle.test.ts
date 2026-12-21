@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test, { after, before } from 'node:test'
-import { chromium, type Browser } from 'patchright'
+import { chromium, type Browser, type Response } from 'patchright'
 import { ComixClient, getComixStatus } from './comix.js'
 
 const originalAccessBlock = process.env.COMIX_ACCESS_BLOCKED
@@ -10,20 +10,26 @@ after(() => {
   else process.env.COMIX_ACCESS_BLOCKED = originalAccessBlock
 })
 
-function browserStub(options: { bootstrap?: () => Promise<void>; close?: () => Promise<void>; status?: number; body?: string } = {}) {
+function browserStub(options: { bootstrap?: () => Promise<void>; close?: () => Promise<void>; status?: number; body?: string; chapterStatus?: number } = {}) {
   let closed = false
   let closeCalls = 0
   let mounted = 0
   const result = { items: [], meta: { page:1, lastPage:1, total:0, hasNext:false } }
+  let response: ((r: Response) => void) | undefined
   const page = {
     isClosed: () => closed,
     goto: async () => ({ status: () => options.status ?? 200, ok: () => true }),
     url: () => 'https://comix.ws/browse',
-    on: () => {},
+    on: (event:string,cb:(r:Response)=>void) => { if(event==='response')response=cb },
+    off: (event:string,cb:(r:Response)=>void) => { if(event==='response'&&response===cb)response=undefined },
     close: async () => { closed = true },
     waitForResponse: async () => ({ ok:()=>true, status:()=>200, json:async()=>({result}) }),
     locator: () => ({ innerText: async () => options.body ?? '' }),
-    waitForSelector: async () => { mounted += 1; await options.bootstrap?.() },
+    waitForSelector: async () => {
+      mounted += 1
+      if(options.chapterStatus)response?.({status:()=>options.chapterStatus,url:()=>'https://comix.ws/api/v1/manga/ab12/chapters?page=1'} as Response)
+      await options.bootstrap?.()
+    },
     evaluate: async () => undefined,
   }
   const browser = {
@@ -37,6 +43,7 @@ function browserStub(options: { bootstrap?: () => Promise<void>; close?: () => P
     closePage: () => { closed = true },
     closeCalls: () => closeCalls,
     mounted: () => mounted,
+    listening: () => !!response,
   }
 }
 
@@ -169,6 +176,21 @@ test('a verification page fails immediately without permanently blocking a later
   } finally {
     await client.close()
   }
+})
+
+test('a refused chapter list interrupts the DOM wait even when the detail page loaded',async context=>{
+  // Keep the source cooldown local to this test.
+  context.mock.timers.enable({apis:['Date'],now:Date.UTC(2020,0,1)})
+  const stub=browserStub({chapterStatus:429})
+  context.mock.method(chromium,'launch',async()=>stub.browser)
+  const client=new ComixClient()
+  try{
+    await assert.rejects(client.book('ab12',13),/次數已達上限/)
+    assert.equal(stub.mounted(),1)
+    assert.equal(stub.listening(),false)
+    assert.equal(stub.closeCalls(),1)
+    assert.equal(getComixStatus().blocked,true)
+  }finally{await client.close()}
 })
 
 test('a confirmed 403 fails fast and stops queued requests across catalog and image clients', async (context) => {

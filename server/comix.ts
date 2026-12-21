@@ -1,4 +1,4 @@
-import { chromium, type Browser, type BrowserContext, type Page } from 'patchright'
+import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'patchright'
 import { config } from './config.js'
 import { COMIX, allowedCover, browsePath, discoverFrom, parseChapter, parseSeries, parseShelf, preferredChapters, validChapter, validHid, type BookPage, type Discover, type SearchPage } from './catalog.js'
 import type { SourceChapter, SourcePage, SourceSeries } from './types.js'
@@ -206,6 +206,23 @@ export class ComixClient implements ComicSource {
   async book(hid: string, requested = 1, query = ''): Promise<BookPage> {
     if (!validHid(hid) || !Number.isInteger(requested) || requested < 1 || requested > 1000 || (query && !/^\d{1,6}(?:\.\d{1,4})?$/.test(query))) throw new Error('作品或章節編號無效')
     return this.withTab('book', async ({ page }) => {
+      // The detail HTML can succeed while its chapter request is refused.
+      // Stop the pending DOM wait and let the existing cooldown apply.
+      let refuse!: (error:Error) => void
+      const rejection = new Promise<never>((_,reject) => { refuse=reject })
+      const check = (response:Response) => {
+        const status=response.status()
+        if(status!==403&&status!==429)return
+        const url=new URL(response.url())
+        if(url.origin===COMIX&&url.pathname==='/api/v1/manga/'+hid+'/chapters')refuse(denied(status))
+      }
+      page.on('response',check)
+      try { return await Promise.race([rejection,this.readBook(page,hid,requested,query)]) }
+      finally { page.off('response',check) }
+    })
+  }
+
+  private async readBook(page:Page,hid:string,requested:number,query:string):Promise<BookPage>{
       let series = this.series.get(hid)
       const path = new URL(page.url()).pathname
       const chapterRoot = page.locator('.mpage__chapters')
@@ -281,7 +298,6 @@ export class ComixClient implements ComicSource {
       const lastPage = Math.max(Math.ceil(sourceCount / 20), requested + Number(result.hasNext))
       if (!query && (result.hasNext && !result.total || result.links.length !== Math.min(20,sourceCount-(requested-1)*20))) throw new Error('Comix 目錄頁未載入完整，請重試。')
       return { series, chapters: preferredChapters(chapters), page: requested, lastPage, sourceCount, complete: !query && lastPage === 1 && !result.hasNext }
-    })
   }
 
   private async openReader(tab: Tab, path: string, id?: number) {
