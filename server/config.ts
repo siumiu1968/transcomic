@@ -25,7 +25,7 @@ function reasoningEffort(name: string, fallback: ReasoningEffort): ReasoningEffo
 }
 
 export type TranslationBackend = 'openrouter' | 'codex-cli' | 'openai'
-export const defaultFreeModel = 'meta/muse-ember-1.1:free'
+export const defaultFreeModel = 'openrouter/free'
 
 export function isFreeOpenRouterModel(value: string): boolean {
   return value === 'openrouter/free' || /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*:free$/.test(value)
@@ -88,6 +88,7 @@ export const config = {
   ocrWorkerPath: path.resolve(process.env.OCR_WORKER_PATH ?? './server/ocr_worker.py'),
   ocrWorkerTimeoutMs: boundedInteger('OCR_WORKER_TIMEOUT_SECONDS', 45, 5, 180) * 1000,
   translationBackend,
+  localDialogue: process.env.TRANSCOMIC_LOCAL_DIALOGUE === '1',
   openrouterTimeoutMs: boundedInteger('OPENROUTER_TIMEOUT_SECONDS', 180, 15, 600) * 1000,
   codexCliPath: process.env.CODEX_CLI_PATH ?? 'codex',
   codexTimeoutMs: integer('CODEX_TIMEOUT_SECONDS', 300) * 1000,

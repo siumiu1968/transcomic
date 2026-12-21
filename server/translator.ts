@@ -9,6 +9,7 @@ import path from 'node:path'
 import sharp, { type Metadata } from 'sharp'
 import { assertTranslationModelForBackend, assertTranslationReady, config, type ReasoningEffort } from './config.js'
 import { FreeOpenRouterClient, FreeOpenRouterError } from './openrouter.js'
+import { localDialogue } from './local-dialogue.js'
 import { buildOcrHints, detectOcrWords, type OcrHint } from './ocr.js'
 import type {
   SeriesMemoryEntry,
@@ -856,6 +857,19 @@ export class MangaTranslator {
     ])
     const hints = buildOcrHints(ocr[0], ocr[1].width ?? 1, ocr[1].height ?? 1)
     const anchors = groupAnchorHints(reliableAnchorHints(hints))
+    if (config.translationBackend === 'openrouter' && config.localDialogue && effort !== config.effortQuality &&
+        ocr[0].some(w=>w.engine === 'rapidocr' || w.engines?.includes('rapidocr'))) {
+      const texts = await localDialogue(anchors,context)
+      // A complete response still needs the same geometry and OCR coverage checks as the visual path.
+      if (texts) {
+        const regions = anchors.map((a,i)=>({id:i+1,line_ids:[i+1],source:a.text,translation:texts[i],kind:'speech'}))
+        try {
+          const local = parseAnchoredTranslationOutput(JSON.stringify({regions}), anchors)
+          if (local.regions.length === anchors.length && !findUncoveredDialogueHints(hints,local).length &&
+              !local.regions.some(r=>hasUntranslatedEnglish(r.translation))) return local
+        } catch { /* Ambiguous letter placement still needs the vision pass. */ }
+      }
+    }
     const prompt = buildTranslationPrompt(context, hints)
     const primary = config.translationBackend === 'openrouter' && anchors.length > 0
       ? await this.translateAnchored(prepared, model, effort, context, anchors)
