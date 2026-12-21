@@ -37,6 +37,14 @@ test('Japanese and Korean versions reject the wrong language and missing IDs',as
   }
 })
 
+test('a transient empty result can recover once, without accepting missing or wrong-language lines',async()=>{
+  let calls=0
+  const ja=await convert(result,'ja','Comic',async()=>++calls===1?undefined:['待てない。','足音'])
+  assert.equal(ja.regions[0].translation,'待てない。')
+  assert.equal(calls,2)
+  await assert.rejects(convert(result,'ja','Comic',async()=>undefined))
+})
+
 test('short Japanese kanji labels can include ellipses, but prose must contain kana',async()=>{
   const label=structuredClone(result)
   label.regions[0].source='...GOD.'

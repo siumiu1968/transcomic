@@ -352,7 +352,8 @@ async function runTesseract(image: Buffer, psm: number): Promise<OcrWord[]> {
     return await new Promise((resolve, reject) => {
       const child = spawn(config.tesseractPath, ['stdin', 'stdout', '-l', 'eng', '--psm', String(psm), 'tsv'], {
         stdio: ['pipe', 'pipe', 'ignore'],
-        env: { ...process.env, LC_ALL: 'C' },
+        // A page already runs alongside the second OCR engine and other pages.
+        env: { ...process.env, LC_ALL: 'C', OMP_THREAD_LIMIT: process.env.OMP_THREAD_LIMIT || '1' },
       })
       const chunks: Buffer[] = []
       let bytes = 0
@@ -411,7 +412,8 @@ export function detectOcrWordsDetailed(image: Buffer, psm = 11): Promise<OcrDete
       successfulEngines,
       failedEngines: results.filter(({ success }) => !success).map(({ engine }) => engine),
     }
-    if (successfulEngines.length === 0) ocrCache.delete(key)
+    // A partial outage is transient. Never reuse it to decide a later page is blank.
+    if (detection.failedEngines.length && ocrCache.get(key)?.promise===promise) ocrCache.delete(key)
     return detection
   })
   ocrCache.set(key, { expiresAt: now + 10 * 60_000, promise })

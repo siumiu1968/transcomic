@@ -263,6 +263,8 @@ test('explicit free router remains price guarded and is never an automatic repla
 test('translation status reports configuration without exposing keys or contacting providers', () => {
   const settings = { ...config, translationBackend: 'openrouter' as const, modelFast: defaultFreeModel, modelBalanced: defaultFreeModel, modelQuality: defaultFreeModel }
   assert.deepEqual(getTranslationStatus(settings, {}), { provider: 'openrouter', model: defaultFreeModel, freeOnly: true, configured: false, message: '未設定 OpenRouter API key；請由管理員設定免費翻譯服務' })
+  assert.equal(getTranslationStatus(settings,{TRANSCOMIC_VISION_SOCKET:'/private/vision.sock'}).configured,true)
+  assert.equal(getTranslationStatus(settings,{TRANSCOMIC_VISION_SOCKET:'relative.sock'}).configured,false)
   const ready = getTranslationStatus(settings, { OPENROUTER_API_KEY: fixtureKey })
   assert.equal(ready.configured, true)
   assert.doesNotMatch(JSON.stringify(ready), /fixture-key|API_KEY/u)

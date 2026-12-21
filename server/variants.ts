@@ -41,7 +41,9 @@ export async function convert(result:TranslationResult, lang:Language, title:str
     const group=lines.slice(i,i+10)
     const terms=matchingTerms(group,memory)
     const task=(text:string[],matches=terms)=>translate({title:title.slice(0,100)||'Comic',lines:text,language:lang,previous:[],terms:matches})
-    const out=await task(group)
+    // Alternate languages only use the private unmetered connector. A
+    // single incomplete response can be retried without paying for an edit.
+    const out=await task(group)??await task(group)
     const script = lang==='ja'?/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\d]/u:/[\p{Script=Hangul}\d]/u
     const usable=(t:string)=>script.test(t)&&!/[<>{}\n→]|[a-z]{3,}/iu.test(t) && (lang==='ko'
       ? !/\p{Script=Han}/u.test(t)
@@ -53,7 +55,10 @@ export async function convert(result:TranslationResult, lang:Language, title:str
       const accepted=(t:string)=>usable(t)&&required.every(([,value])=>t.includes(value))
       if(!accepted(text)){
         const backup=entries[i+j].translation.slice(0,600).replace(/\s+/gu,' ')
-        const retry=await task([required.length?group[j]:backup],required)
+        let retry=await task([required.length?group[j]:backup],required)
+        if(!retry || retry.length!==1 || !accepted(retry[0])) {
+          retry=await task([group[j]],required)
+        }
         if(!retry || retry.length!==1 || !accepted(retry[0])) throw new Error('翻譯服務暫時未能提供此語言。')
         text=retry[0]
       }

@@ -1,4 +1,5 @@
 import http from 'node:http'
+import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
 import sharp from 'sharp'
 import { Converter } from 'opencc-js'
@@ -32,10 +33,14 @@ let pending = Promise.resolve()
 export async function translateLines(input:VisionInput) {
   const socketPath = process.env.TRANSCOMIC_VISION_SOCKET
   if (!socketPath || !path.isAbsolute(socketPath)) return
-  const run = () => new Promise<string[]|undefined>(resolve => {
+  const run = () => new Promise<string[]|undefined|'busy'>(resolve => {
     const req = http.request({socketPath,method:'POST',path:'/page',agent:false,signal:AbortSignal.timeout(120000),
       headers:{'Content-Type':'application/json'}},res=>{
-      if (res.statusCode!==200) { res.resume(); resolve(undefined); return }
+      if (res.statusCode!==200) {
+        res.resume()
+        resolve(res.statusCode===429||res.statusCode===502?'busy':undefined)
+        return
+      }
       let body=''
       res.setEncoding('utf8')
       res.on('data',chunk=>{body+=chunk; if(body.length>90000) res.destroy()})
@@ -53,7 +58,14 @@ export async function translateLines(input:VisionInput) {
     req.on('error',()=>resolve(undefined))
     req.end(JSON.stringify(input))
   })
-  const task=pending.then(run)
+  const task=pending.then(async()=>{
+    // Only this private, unmetered connector can be retried here.
+    for(const wait of [0,550,1500,3200]){
+      if(wait)await delay(wait)
+      const output=await run()
+      if(output!=='busy')return output
+    }
+  })
   pending=task.then(()=>{},()=>{})
   return task
 }

@@ -109,7 +109,8 @@ export function getTranslationStatus(settings = config, environment: NodeJS.Proc
   } catch {
     return { ...status, message: '翻譯模型同後端設定不符，請更新模型設定' }
   }
-  if (settings.translationBackend === 'openrouter' && !environment.OPENROUTER_API_KEY?.trim()) return { ...status, message: '未設定 OpenRouter API key；請由管理員設定免費翻譯服務' }
+  if (settings.translationBackend === 'openrouter' && !environment.OPENROUTER_API_KEY?.trim() &&
+      !path.isAbsolute(environment.TRANSCOMIC_VISION_SOCKET??'')) return { ...status, message: '未設定 OpenRouter API key；請由管理員設定免費翻譯服務' }
   if (settings.translationBackend === 'openai' && !environment.OPENAI_API_KEY?.trim()) return { ...status, message: '未設定 OpenAI API key' }
   return { ...status, configured: true }
 }

@@ -343,7 +343,15 @@ export class TranslationQueue {
           this.store.updateJob(job.id, { current_page: page.position, skipped_pages:++skippedPages })
           continue
         }
-        const originalDetection = await this.detectOcr(original)
+        let originalDetection = await this.detectOcr(original)
+        // A reliable line already rules out an empty page, so retry only when
+        // detector failure would force an unnecessary image-model request.
+        const uncertain=originalDetection.failedEngines.length && !originalDetection.words.some(
+          word=>word.confidence>=85 && /\p{L}{2}/u.test(word.text))
+        if (uncertain && !this.stopping && this.store.getJob(job.id)?.status!=='cancelled') {
+          const retry=await this.detectOcr(original)
+          if(retry.successfulEngines.length>originalDetection.successfulEngines.length)originalDetection=retry
+        }
         if (this.stopping) {
           this.requeueAfterShutdown(job, chapter.id, activePosition)
           return

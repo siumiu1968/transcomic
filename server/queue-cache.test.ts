@@ -132,3 +132,19 @@ test('incomplete counts, page positions and uncertain source metadata require th
     }
   }
 })
+
+test('retry a transient detector failure before sending an illustration to the translation model', async () => {
+  const data=await fixture()
+  let calls=0
+  const detect=async()=> (++calls===1
+    ? {words:[],successfulEngines:['rapidocr' as const],failedEngines:['tesseract' as const]}
+    : {words:[],successfulEngines:['rapidocr' as const,'tesseract' as const],failedEngines:[]})
+  const queue=new TranslationQueue(data.store,{} as ComixClient,data.translator,1,detect)
+  try {
+    const id=await finish(queue,data.store)
+    assert.equal(data.store.getJob(id)?.status,'completed')
+    assert.equal(data.store.getJob(id)?.skipped_pages,2)
+    assert.equal(data.images.length,0)
+    assert.equal(calls,3)
+  } finally { await queue.stop();await data.cleanup() }
+})

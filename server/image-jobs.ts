@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import sharp from 'sharp'
+import { config } from './config.js'
 import { sourceImageIdentity, type Store } from './db.js'
-import { matchingTerms } from './glossary.js'
+import { editionTerms, matchingTerms } from './glossary.js'
 import { editImage, imageModel, imageSettings } from './image-api.js'
 import { buildOcrHints, detectOcrWordsDetailed, type OcrDetection } from './ocr.js'
 import { findUncoveredDialogueHints } from './translator.js'
@@ -192,7 +193,8 @@ export class ImageJobs {
       if (!this.status(true).remaining) throw new PremiumInputError('本期圖片翻譯次數已用完。')
       const book=this.store.getChapter(chapterId)!
       const lines=pending.map(p=>originals.get(p.position)!.ocr.words.map(w=>w.text).join(' ').slice(0,8000))
-      const terms=matchingTerms(lines,this.store.seriesMemory(book.series_hid,lines.join('\n')))
+      const editorial=await editionTerms(config.dataDir,book.series_hid)
+      const terms=matchingTerms(lines,[...editorial['zh-Hant']??[],...this.store.seriesMemory(book.series_hid,lines.join('\n'))])
       const sheet=await this.sheets.prepareAuto(chapterId,pending,imageModel,terms)
       const png=await this.sheets.image(sheet.id,'source')
       if (this.stopping || settings.end<=Date.now()) throw new PremiumInputError('圖片翻譯額度已到期。')
