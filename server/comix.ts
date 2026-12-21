@@ -252,13 +252,15 @@ export class ComixClient implements ComicSource {
         if(Math.abs(next-requested)>=Math.abs(current-requested)) throw new Error('Comix 未提供此章節分頁。')
         const name = numbers.includes(next) ? String(next) : next===1 ? 'First page' : 'Last page'
         const control = nav.getByRole('button', { name, exact: true })
+        const previous = await chapterRoot.locator('.mchap-row__primary').first().getAttribute('href')
         await control.press('Enter', {timeout:5_000})
-        await page.waitForFunction(n => {
+        await page.waitForFunction(({n,previous}) => {
           const root = document.querySelector('.mpage__chapters')
           const first = Number(root?.textContent?.match(/Showing\s+([\d,]+)/i)?.[1].replace(/,/g,''))
+          const href = root?.querySelector('.mchap-row__primary')?.getAttribute('href')
           return Number(root?.querySelector('[aria-current="page"]')?.textContent) === n &&
-            first === (n-1)*20+1 && !!root?.querySelector('.mchap-row__primary')
-        }, next, { timeout: 22_000 })
+            first === (n-1)*20+1 && !!href && href!==previous
+        }, {n:next,previous}, { timeout: 22_000 })
         current = next
       }
       const result = await chapterRoot.evaluate(root => ({
@@ -278,9 +280,7 @@ export class ComixClient implements ComicSource {
       const sourceCount = Number(result.total) || result.links.length
       const lastPage = Math.max(Math.ceil(sourceCount / 20), requested + Number(result.hasNext))
       if (!query && (result.hasNext && !result.total || result.links.length !== Math.min(20,sourceCount-(requested-1)*20))) throw new Error('Comix 目錄頁未載入完整，請重試。')
-      const boundary: SourceChapter[] = [series.firstChapterUrl, series.latestChapterUrl].flatMap(href => href && !query ? parseChapter(hid, { href }) ?? [] : [])
-      const missing = boundary.filter(c => !chapters.some(r => r.number === c.number))
-      return { series, chapters: preferredChapters([...chapters, ...(requested === 1 ? missing : [])]), page: requested, lastPage, sourceCount, complete: !query && lastPage === 1 && !result.hasNext }
+      return { series, chapters: preferredChapters(chapters), page: requested, lastPage, sourceCount, complete: !query && lastPage === 1 && !result.hasNext }
     })
   }
 
