@@ -91,6 +91,9 @@ test('failed vision can use verified text only for a high-confidence dialogue no
   assert.deepEqual(calls,['zh-Hant','zh-Hant-text'])
   assert.equal(output?.[0].text,'終於結束了。')
   assert.equal(output?.[0].side,true)
+  const cut=await localVision(input,[{...dialogue,text:'THEN WHAT ARE',box:{...box,y:962,height:30}}],
+    undefined,async()=>['那怎麼辦？'])
+  assert.equal(cut?.[0].side,true)
   const marks=await localVision(input,[
     {text:'茶',box,confidence:61},{text:'火',box,confidence:97},
     {text:'火！',box,confidence:68},{text:'あ',box,confidence:61},

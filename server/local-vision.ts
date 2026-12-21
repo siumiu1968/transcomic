@@ -96,7 +96,9 @@ export async function localVision(image:Buffer,anchors:OcrAnchor[],context?:Tran
     const value=t.replace(/[~～]/gu,'').replace(/^[#\s]+|[#\s]+$/gu,'')
     const doubtful = lines[i].length<=3 && !/[!?]/u.test(lines[i]) && (anchors[i].confidence??100)<96
     const spoken=narrative(lines[i])
-    const side = fallback || (/^[~～]/u.test(t) && !spoken) || anchors[i].box.y<=1 || anchors[i].box.y+anchors[i].box.height>=999
+    const box=anchors[i].box
+    const clipped = box.y+box.height>=982 && /\b(?:am|are|is|was|were|a|the|to|my|of|from|into|your|any|you|will|like|this|them|should|just|in|what|why|how|going|but|and)\s*$/iu.test(lines[i])
+    const side = fallback || clipped || (/^[~～]/u.test(t) && !spoken) || box.y<=1 || box.y+box.height>=999
     const required = !doubtful && spoken && !/^(?:SS[ S]*|(?:by\s*)?eiichiro oda|(?:\w+\.)+\w+|[a-z]+(?:studio|scans))$/iu.test(lines[i])
     // Copied isolated OCR noise on screentones must not become a new label.
     // Retain single kana, cries, meaningful punctuation and reliable single characters.

@@ -42,8 +42,13 @@ test('unprinted fragments become one note, without duplicate translations or ima
 })
 
 test('preserve complete sentences, unrelated notes, artwork and unverified translations',async()=>{
-  const complete={regions:[],notes:[{...top.notes![0],source:'WHERE DID ALL THE'}]}
+  const complete={regions:[],notes:[{...top.notes![0],source:'WHERE DID ALL THE',translation:'這裏所有的……'}]}
   assert.equal(missingLine(line,complete,bottom),undefined)
+  const broken={regions:[],notes:[{source:'WHAT ARE',position:'左下方',translation:'這是甚麼？'}]}
+  const tail={regions:[],notes:[{source:'YOU GOING TO DO?',position:'左上方',translation:'你打算怎麼辦？'}]}
+  const rejoined=await repairJoint([{...line,text:'WHAT ARE YOU GOING TO DO?'}],broken,tail,'Comic',[],async()=>['你打算怎麼辦？'])
+  assert.equal(rejoined?.upper.notes?.length,1)
+  assert.equal(rejoined?.lower.notes?.length,0)
   const printed:TranslationResult={regions:[{id:1,kind:'speech',bubble:box,safe:{...box,y:920,height:60},
     source:'WHERE DID ALL THE',translation:'全部去了'}]}
   assert.equal(missingLine(line,printed,bottom),undefined)

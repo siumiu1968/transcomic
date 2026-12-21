@@ -86,7 +86,10 @@ export function missingLine(anchor:OcrAnchor,upper:TranslationResult,lower:Trans
       if (full.includes(part) || part.length<=full.length) repairable.add(note)
     }
   }
-  if(printed || pieces.some(p=>p.includes(full)) || pieces.join('')===full ||
+  const brokenClause=fragments.some(n=>n.position.includes('下') &&
+    /\b(?:are|were|a|the|of|from|to|my|your|will|can|should|and|but)\s*$/iu.test(n.source) &&
+    /[。！？?!]$/u.test(n.translation))
+  if(printed || pieces.some(p=>p.includes(full)) || (pieces.join('')===full && !brokenClause) ||
     fragments.some(n=>!repairable.has(n)))return
   return fragments
 }
