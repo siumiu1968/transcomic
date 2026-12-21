@@ -8,7 +8,8 @@ import { lostNegation } from './local-dialogue.js'
 import { localVision, narrative } from './local-vision.js'
 import { mangaRequest } from './vision-connector.js'
 import { sheetPrompt } from './premium.js'
-import type { OcrDetection, OcrWord } from './ocr.js'
+import { buildOcrHints, type OcrDetection, type OcrWord } from './ocr.js'
+import { bubbleLaugh, groupAnchorHints } from './translator.js'
 import type { TranslationResult } from './types.js'
 
 const box={x:200,y:250,width:300,height:100}
@@ -16,6 +17,22 @@ const word=(text:string,confidence=96,engine:OcrWord['engine']='rapidocr'):OcrWo
   ...box,confidence,text,engine,line:'1',
 })
 const detection=(...words:OcrWord[]):OcrDetection=>({words,successfulEngines:['rapidocr','tesseract'],failedEngines:[]})
+
+test('a confident laugh belongs to its bubble, never to the entire illustration', () => {
+  const laugh = {...word('HAHA...'), line:'rapidocr:bubble:5'}
+  const anchors = (words:OcrWord[]) => groupAnchorHints(distinctRows(buildOcrHints(words,1000,1000)))
+  const result = bubbleLaugh(anchors([laugh]))
+  assert.equal(result?.regions[0].translation,'哈哈……')
+  assert.deepEqual(result?.regions[0].lines,[box])
+  assert.equal(result?.engine,'ocr')
+  assert.equal(bubbleLaugh(anchors([{...laugh,text:'HAHAHA!!'}]))?.regions[0].translation,'哈哈哈！！')
+  for (const extra of [{line:'rapidocr:0'}, {confidence:71}, {text:'HAZARD'}, {text:'!!'}, {text:'GO!'}]) {
+    assert.equal(bubbleLaugh(anchors([{...laugh,...extra}])),undefined)
+  }
+  for (const y of [358,780]) {
+    assert.equal(bubbleLaugh(anchors([laugh,{...word('HELP!'),y}])),undefined)
+  }
+})
 
 test('only two active engines may skip art. Dialogue, cropped words, non-Latin text and numbers remain',()=>{
   assert.equal(noStoryText(detection()),true)
@@ -94,6 +111,9 @@ test('failed vision can use verified text only for a high-confidence dialogue no
   const cut=await localVision(input,[{...dialogue,text:'THEN WHAT ARE',box:{...box,y:962,height:30}}],
     undefined,async()=>['那怎麼辦？'])
   assert.equal(cut?.[0].side,true)
+  const short = await localVision(input, [{text:'OOPS!', box, inBubble:true},{text:'OOPS!', box}],
+    undefined,async()=>['~哎呀！','~哎呀！'])
+  assert.deepEqual(short?.map(r=>r.side),[false,true])
   const marks=await localVision(input,[
     {text:'茶',box,confidence:61},{text:'火',box,confidence:97},
     {text:'火！',box,confidence:68},{text:'あ',box,confidence:61},

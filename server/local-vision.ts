@@ -95,7 +95,7 @@ export async function localVision(image:Buffer,anchors:OcrAnchor[],context?:Tran
   const entries=raw.map((t,i)=>{
     const value=t.replace(/[~～]/gu,'').replace(/^[#\s]+|[#\s]+$/gu,'')
     const doubtful = lines[i].length<=3 && !/[!?]/u.test(lines[i]) && (anchors[i].confidence??100)<96
-    const spoken=narrative(lines[i])
+    const spoken=anchors[i].inBubble || narrative(lines[i])
     const box=anchors[i].box
     const clipped = box.y+box.height>=982 && /\b(?:am|are|is|was|were|a|the|to|my|of|from|into|your|any|you|will|like|this|them|should|just|in|what|why|how|going|but|and)\s*$/iu.test(lines[i])
     const side = fallback || clipped || (/^[~～]/u.test(t) && !spoken) || box.y<=1 || box.y+box.height>=999

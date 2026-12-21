@@ -35,12 +35,16 @@ export async function protectArtwork(original: Buffer, result: TranslationResult
       if (least>=219) paper++
       if (Math.max(r,g,blue)-least>30) color++
     }
-    if (total && color/total > .12 && words.length) {
+    // A very short coloured word can occupy only a small part of a large
+    // white OCR row. It still needs the same exact-row and clear-rim checks.
+    const smallInk = color >= 30 && words.some(w => w.line.startsWith('rapidocr:bubble:') && w.text === region.source)
+    if (total && (color/total > .12 || smallInk) && words.length) {
       const style = colouredBubble(data,width,height,region,words)
       if (style) {
         colours.set(region.id,style)
         return false
       }
+      if (smallInk) return true
     }
     return !total || paper/total < .51 || color/total > .12
   }

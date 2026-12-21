@@ -76,6 +76,19 @@ test('no colour cleanup without exact OCR rows, a complete transcript and unique
   }
 })
 
+test('short lettering keeps its faint colour only in a verified clear bubble',async()=>{
+  const input=Buffer.from(page('#49507f').toString().replaceAll('width="22"','width="4"'))
+  const marked={...word,text:'HELLO!',line:'rapidocr:bubble:4'}
+  const result=copy()
+  assert.equal((await protectArtwork(input,result,[marked])).get(7)?.ink,'#49507f')
+  assert.equal(result.regions.length,1)
+  const interrupted=copy()
+  const rule=Buffer.from(input.toString().replace('</svg>','<rect x="310" y="350" width="230" height="6" fill="black"/></svg>'))
+  assert.equal((await protectArtwork(rule,interrupted,[marked])).size,0)
+  assert.equal(interrupted.regions.length,0)
+  assert.equal(interrupted.notes?.length,1)
+})
+
 test('monochrome bubbles keep the existing renderer without adding a colour plate', async () => {
   const result=copy()
   const colours=await protectArtwork(page('#111111'),result,[word])
