@@ -37,7 +37,7 @@ export function Jobs({ items,active,go,status,refresh }: { items:Job[];active:nu
         {busy(job)&&!!job.total_pages&&<progress value={job.current_page} max={job.total_pages}/>}
       </div>
       <div className="job-actions">
-        {job.engine==='image'?null:busy(job)?<IconButton label="取消翻譯" disabled={!!pending} onClick={()=>void update(job)}><X/></IconButton>:job.status!=='completed'&&<IconButton label="重新翻譯" disabled={!!pending||!status?.configured||items.some(j=>j.chapter_id===job.chapter_id&&busy(j))} onClick={()=>void update(job)}><RotateCw/></IconButton>}
+        {job.engine==='image'||(busy(job)&&job.canCancel===false)?null:busy(job)?<IconButton label="取消翻譯" disabled={!!pending} onClick={()=>void update(job)}><X/></IconButton>:job.status!=='completed'&&<IconButton label="重新翻譯" disabled={!!pending||!status?.configured||items.some(j=>j.chapter_id===job.chapter_id&&busy(j))} onClick={()=>void update(job)}><RotateCw/></IconButton>}
         <IconButton label={'閱讀第 '+job.chapter_number+' 話'} onClick={()=>go({area:'jobs',book:job.series_hid,read:job.chapter_id,imagePage:job.positions?.[0]})}><ChevronRight/></IconButton>
       </div>
       {(job.status==='failed'||job.status==='review')&&job.error&&<div className="job-error">{job.error}</div>}

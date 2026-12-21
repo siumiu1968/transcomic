@@ -169,7 +169,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   }
   const submit=async()=>{
     setSubmitting(true)
-    try{await api('/translate',{method:'POST',body:JSON.stringify({chapterIds:[chapterId],language:'zh-Hant',engine:'standard'})});setModal('');refresh();setNotice('已加入翻譯佇列。')}
+    try{const result=await api<{reused:number[]}>('/translate',{method:'POST',body:JSON.stringify({chapterIds:[chapterId],language:'zh-Hant',engine:'standard'})});setModal('');refresh();if(result.reused.length){setReload(n=>n+1);setTranslated(true);setNotice('已載入共用譯文。')}else setNotice('已加入翻譯佇列。')}
     catch(e){setNotice(errorText(e));setModal('')}
     finally{setSubmitting(false)}
   }

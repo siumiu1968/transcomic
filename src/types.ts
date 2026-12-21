@@ -53,6 +53,7 @@ export interface Book {
   refreshed: number
 }
 export interface Job {
+  canCancel?: boolean
   engine?: 'standard' | 'image'
   positions?: number[]
   id: string

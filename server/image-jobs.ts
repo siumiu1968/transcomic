@@ -87,6 +87,12 @@ export class ImageJobs {
     return this.store.db.prepare('SELECT * FROM premium_edits WHERE chapter_id=? ORDER BY rowid DESC').all(chapterId) as unknown as Edit[]
   }
 
+  published(id:string) {
+    const row=this.store.db.prepare("SELECT chapter_id FROM premium_edits WHERE id=? AND status='completed'").get(id) as {chapter_id:number}|undefined
+    if(!row)return false
+    return [...this.pageUrls(row.chapter_id,this.store.listPages(row.chapter_id)).values()].some(url=>url.includes('/'+id+'/'))
+  }
+
   history(chapterId:number) { return this.records(chapterId).map(display) }
 
   async results(chapterId:number) {

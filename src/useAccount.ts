@@ -20,7 +20,8 @@ export function useAccount() {
         location.replace('/translate/')
         return
       }
-      if (previous && membership()?.sameAccount(previous,me) === false) {
+      const key=(value:AulamaUser)=>value.uid||value.account_id||value.email?.trim().toLowerCase()
+      if (previous && (membership()?.sameAccount(previous,me) === false || key(previous)!==key(me))) {
         document.documentElement.style.visibility = 'hidden'
         location.reload()
         return

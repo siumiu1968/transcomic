@@ -69,7 +69,7 @@ export const config = {
   dataDir: path.resolve(process.env.DATA_DIR ?? './data'),
   authMode: process.env.AUTH_MODE ?? (process.env.NODE_ENV === 'production' ? 'proxy' : 'off'),
   trustedHeader: (process.env.TRUSTED_PROXY_HEADER ?? 'x-transcomic-admin').toLowerCase(),
-  trustedValue: process.env.TRUSTED_PROXY_VALUE ?? '1',
+  trustedValue: process.env.TRUSTED_PROXY_VALUE ?? '',
   comixProxyUrl: process.env.COMIX_PROXY_URL,
   browserExecutablePath: process.env.PATCHRIGHT_EXECUTABLE_PATH || undefined,
   browserHeadless: process.env.BROWSER_HEADLESS !== '0',
