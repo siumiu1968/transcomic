@@ -3,7 +3,7 @@ import { useChinese } from './useChinese'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { ArrowLeft, BookOpen, ChevronLeft, ChevronRight, Columns2, Expand, GalleryVerticalEnd, ImageIcon, ImageOff, Languages, LayoutGrid, LoaderCircle, Minimize2, Settings2, ZoomIn, ZoomOut } from 'lucide-react'
 import { api, errorText, readingMarks, readLocal, saveMark, writeLocal } from './api'
-import { Back, Dialog, IconButton, Loading, Message } from './Shared'
+import { Segments, Back, Dialog, IconButton, Loading, Message } from './Shared'
 import { labels, preferredLanguage } from './languages'
 import { LanguageSelect } from './LanguageSelect'
 import { Studio } from './Studio'
@@ -205,7 +205,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   if(!data)return <div className="reader waiting"><Back go={exit} label="返回"/>{error?<Message retry={()=>setReload(n=>n+1)}>{error}</Message>:<Loading>正在載入漫畫頁面…</Loading>}</div>
   const visible=(layout==='long'?data.pages:data.pages.slice(current,current+step))
     .map(p=>useImages&&p.premiumUrl?{...p,translatedUrl:p.premiumUrl,notes:[]}:p)
-  const switcher=<div className="seg mode-choices" role="group" aria-label="閱讀模式">{modes.map(([id,label,Icon])=><button key={id} title={label} aria-label={label} aria-pressed={layout===id} onClick={()=>changeMode(id)}><Icon/><span>{label}</span></button>)}</div>
+  const switcher=<Segments label="閱讀模式" className="mode-choices">{modes.map(([id,label,Icon])=><button key={id} title={label} aria-label={label} aria-pressed={layout===id} onClick={()=>changeMode(id)}><Icon/><span>{label}</span></button>)}</Segments>
   const zoomer=<div className="zoom"><IconButton label="縮小" disabled={zoom<=.6} onClick={()=>setZoom(z=>Math.max(.6,z-.15))}><ZoomOut/></IconButton><button className="zoom-value" aria-label="重設縮放" onClick={()=>setZoom(1)}>{Math.round(zoom*100)}%</button><IconButton label="放大" disabled={zoom>=2} onClick={()=>setZoom(z=>Math.min(2,z+.15))}><ZoomIn/></IconButton></div>
   return <div ref={root} className={'reader'+(clean?' immersive':'')}>
     {!clean&&<header className="reader-header">
