@@ -161,22 +161,24 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     const viewport=view.current
     if(!viewport||!pageCount)return
     const restore=()=>{
-      if(lock.current)return
+      if(lock.current||document.hidden||!viewport.clientHeight)return
       if(anchor.current)restoreAnchor(viewport,anchor.current)
       anchor.current=captureAnchor(viewport,position.current)
     }
     restore()
     const observer=new ResizeObserver(restore)
     observer.observe(viewport)
-    return()=>observer.disconnect()
-  },[zoom,clean,layout,showTranslation,useImages,data,pageCount,rtl])
+    document.addEventListener('visibilitychange',restore)
+    return()=>{observer.disconnect();document.removeEventListener('visibilitychange',restore)}
+  },[zoom,clean,layout,showTranslation,useImages,data,pageCount,rtl,modal])
   useEffect(()=>{
     const viewport=view.current
-    if(!viewport||!pageCount)return
+    // Scroll and focus restoration behind a dialog must not overwrite a saved place.
+    if(!viewport||!pageCount||modal)return
     let frame=0
     const find=()=>{
       frame=0
-      if(lock.current)return
+      if(lock.current||document.hidden||!viewport.clientHeight)return
       let n=position.current
       if(layout==='long'){
         const line=viewport.getBoundingClientRect().top+Math.min(180,viewport.clientHeight*.27)
@@ -191,7 +193,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     const schedule=()=>{if(!frame)frame=requestAnimationFrame(find)}
     viewport.addEventListener('scroll',schedule,{passive:true})
     return()=>{cancelAnimationFrame(frame);viewport.removeEventListener('scroll',schedule)}
-  },[layout,pageCount])
+  },[layout,pageCount,modal])
   const translateToggle=useCallback(()=>{
     if(!any&&watch){setNotice('翻譯中，完成後會自動顯示。');setTranslated(true);return}
     if(!any){setTarget(language);setGpt(false);setModal('translation');return}

@@ -18,7 +18,10 @@ export function PageDirectory({id,pages,current,jump,close}:Props) {
   useEffect(()=>{
     const list=grid.current!
     const selected=list.querySelector('[aria-current="page"]')
-    selected?.scrollIntoView({block:'center',behavior:'instant'})
+    if(selected){
+      const item=selected.getBoundingClientRect()
+      list.scrollTop+=item.top-list.getBoundingClientRect().top-(list.clientHeight-item.height)/2
+    }
     const controller=new AbortController()
     const pending=new Set<HTMLImageElement>()
     let loading=false
