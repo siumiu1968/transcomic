@@ -1,5 +1,5 @@
 /* Aulama controls share one material. Artwork stays behind the controls. */
-:where(.nav,.seg,.translate-link,.profile,.account-panel,.selection-bar,
+:where(.seg,.translate-link,.profile,.account-panel,.selection-bar,
   .back,.source-link,.ico,.secondary,.ink,.more,.sort,.see-all,.filter,
   .glass-select-trigger,.language,.zoom,.page-counter,.sheet-choose button){
   -webkit-backdrop-filter:saturate(145%) blur(8px);
@@ -20,8 +20,8 @@
 }
 .detail-actions .secondary[aria-pressed=true]{background:color-mix(in srgb,var(--pink) 12%,var(--rail));color:var(--pink);border-color:color-mix(in srgb,var(--pink) 36%,transparent)}
 .detail-actions .secondary[aria-pressed=true] svg{fill:currentColor;stroke:var(--surface)}
-.tc :is(.primary,.secondary,.ink,.nav a,.seg button,.language,.sort,.back,.submit,.sheet-choose button,.quick button,.glass-select-trigger){font-weight:900}
-.tc :is(.primary,.back,.secondary,.ink,.sort,.nav,.seg,.language) svg{stroke-width:2.15}
+.tc :is(.primary,.secondary,.ink,.seg button,.language,.sort,.back,.submit,.sheet-choose button,.quick button,.glass-select-trigger){font-weight:900}
+.tc :is(.primary,.back,.secondary,.ink,.sort,.seg,.language) svg{stroke-width:2.15}
 .tc :is(.source-link,.back,.see-all,.sort,.translate-link){padding-inline:16px;min-height:40px}
 .tc .source-link,.tc .back{font-size:14px;gap:8px}
 .tc .mast-end>.ico,.tc .mast-end>.translate-link{height:44px}
@@ -58,7 +58,7 @@
 .tc .dialog .glass-select-trigger{min-height:44px}
 
 /* The moving thumb has a separate gutter so its ends never touch the track. */
-.nav,.seg{
+.seg{
   --count:3;--slot:0;--pad:4px;
   display:grid;grid-auto-flow:column;grid-auto-columns:1fr;align-items:stretch;
   gap:0;background:var(--rail);padding:var(--pad);border-radius:999px;
@@ -68,22 +68,21 @@
 .seg:has(>:nth-child(5)){--count:5}
 .seg button{position:relative}
 .seg button b{position:absolute;right:0;top:-5px;font-size:11px;line-height:18px;min-width:18px;padding-inline:5px;background:var(--accent);color:white;border-radius:999px}
-:is(.seg,.nav):has(>:nth-child(2):is([aria-pressed=true],[aria-current])){--slot:1}
-:is(.seg,.nav):has(>:nth-child(3):is([aria-pressed=true],[aria-current])){--slot:2}
+.seg:has(>:nth-child(2)[aria-pressed=true]){--slot:1}
+.seg:has(>:nth-child(3)[aria-pressed=true]){--slot:2}
 .seg:has(>:nth-child(4)[aria-pressed=true]){--slot:3}
 .seg:has(>:nth-child(5)[aria-pressed=true]){--slot:4}
-:is(.nav,.seg)::before{
+.seg::before{
   content:"";position:absolute;z-index:-1;top:var(--pad);bottom:var(--pad);left:var(--pad);
   width:calc((100% - var(--pad) * 2) / var(--count));border-radius:999px;
   background:var(--thumb);box-shadow:var(--glint),inset 0 0 0 1px color-mix(in srgb,var(--rim) 33%,transparent);
   transform:translateX(calc(var(--slot) * 100%));transition:transform .34s cubic-bezier(.2,.82,.22,1);
   pointer-events:none
 }
-.tc .nav a,.tc .seg button{border-radius:999px;background:none;min-width:0;box-shadow:none;color:var(--ink)}
-.tc .nav a{padding:0 clamp(12px,1.25vw,24px);height:42px}
+.tc .seg button{border-radius:999px;background:none;min-width:0;box-shadow:none;color:var(--ink)}
 .tc .seg button{min-height:36px;padding-inline:14px;font-size:14px}
-.tc .nav a[aria-current],.tc .seg button[aria-pressed=true]{color:var(--active)}
-.tc[data-keyboard=true] :is(.nav a,.seg button,.account-panel [role=menuitem]):focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+.tc .seg button[aria-pressed=true]{color:var(--active)}
+.tc[data-keyboard=true] :is(.seg button,.account-panel [role=menuitem]):focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
 .tc[data-keyboard=true] .chapter:focus-visible{outline-offset:2px}
 .tc[data-keyboard=true] .sheet-choose button:focus-visible{outline-offset:-3px}
 .tc .sheet-choose button{border-radius:14px}
@@ -117,7 +116,7 @@
 .tc .chapter>svg{opacity:.85}
 .chapter b{font-size:16px}
 @media(hover:hover) and (pointer:fine){
-  .tc :is(.back,.source-link,.ico,.secondary,.ink,.sort,.language,.see-all,.more,.page-counter,.translate-link,.glass-select-trigger,.seg button,.nav a,.zoom-value):hover:not(:disabled){
+  .tc :is(.back,.source-link,.ico,.secondary,.ink,.sort,.language,.see-all,.more,.page-counter,.translate-link,.glass-select-trigger,.seg button,.zoom-value):hover:not(:disabled){
     background-color:color-mix(in srgb,var(--ink) 11%,transparent)
   }
   .tc :is(.primary,.searchbox .submit,.pager button[type=submit]):hover:not(:disabled){background:#075fc3}
@@ -131,7 +130,7 @@
   .synopsis{max-width:78ch;font-size:16px}
 }
 @media(max-width:1180px){
-  .tc .nav a{padding-inline:10px;font-size:15px}
+  .nav a{font-size:15px}
   .mast,.mast-end{gap:8px}
 }
 @media(max-width:1100px){
@@ -141,14 +140,12 @@
   .detail-actions>*{padding-inline:18px}
 }
 @media(max-width:890px){
-  .tc .nav a{gap:6px;font-size:14px;padding-inline:9px}
   .tc .seg button{padding-inline:10px}
   .tc .mast-end>:is(.translate-link,.ico){height:38px;width:38px}
   .quick span{display:none}.quick button{padding:3px 6px}
   .detail-actions>*{flex:1}
 }
 @media(max-width:740px){
-  .nav{margin:0}.tc .nav a{height:40px}
   .tc .seg:not(.mode-choices){width:100%}
   .tc .seg button{padding-inline:5px}
   .tc .reader .seg button{padding-inline:9px;font-size:13px}
@@ -162,7 +159,6 @@
   .tc .chapter .status{padding-inline:6px}
 }
 @media(max-width:680px){
-  .tc .nav a{gap:5px;padding-inline:3px}
   .detail-actions>*{padding-inline:10px}
   .detail>.cover{border-radius:15px}
   .tc .chapter-heading .secondary{padding-inline:13px}
