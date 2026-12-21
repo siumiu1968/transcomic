@@ -6,6 +6,7 @@ import path from 'node:path'
 import sharp from 'sharp'
 import { Store } from './db.js'
 import { Books } from './books.js'
+import { ChineseBooks } from './chinese-books.js'
 import { LibraryMedia } from './media.js'
 import { parseChapter, type BookPage } from './catalog.js'
 import { type ComicSource } from './comix.js'
@@ -191,4 +192,105 @@ test('search jump goes straight to the required source pages and maintains a com
   }
   assert.deepEqual(all,titles)
   assert.equal(seen.length,10)
+})
+
+const catalogueOptions={key:'test',until:'period',end:Infinity,limit:null,edits:0,imageKey:'test'}
+test('page one alone translates all 12 result screens, including the source overflow, and reuses work across keywords and restarts',async t=>{
+  const requests:string[]=[],translated:string[]=[]
+  const titles=Array.from({length:267},(_,i)=>({...series,hid:'id'+i,title:'ABC '+i,synopsis:i?'A traveller.':''}))
+  const {books,store}=setup(t,{search:async(q,n=1)=>{
+    requests.push(q+n)
+    const hits=q==='C'?titles:titles.slice(112,124)
+    return {items:hits.slice((n-1)*28,n*28),meta:{page:n,total:hits.length,lastPage:Math.ceil(hits.length/28)}}
+  }})
+  const create=()=>new ChineseBooks(store,catalogueOptions,async tasks=>{
+    translated.push(...tasks.map(t=>t.hid))
+    return {books:tasks.map(t=>({title:'海港'+t.hid,synopsis:t.synopsis?'旅人。':''})),input:10,output:20}
+  })
+  const c=create()
+  const first=await books.results('C',1)
+  assert.equal(first.meta.lastPage,12)
+  c.pretranslate('C',first,books)
+  c.pretranslate('C',first,books)
+  assert.deepEqual(requests,['C1'])
+  assert.equal(translated.length,0)
+  c.pretranslate('A',await books.results('A',1),books)
+  await c.idle()
+  assert.deepEqual(requests,['C1','A1',...Array.from({length:9},(_,i)=>'C'+(i+2))])
+  assert.deepEqual(translated.slice(0,20),titles.slice(0,20).map(x=>x.hid))
+  assert.equal(translated.length,267)
+  assert.equal(new Set(translated).size,267)
+  const restarted=create()
+  const last=await books.results('C',12)
+  assert.deepEqual(last.items.map(x=>restarted.card(x).title),['海港id264','海港id265','海港id266'])
+  assert.equal(restarted.card(last.items[2],true).synopsis,'旅人。')
+  restarted.pretranslate('B',await books.results('B',1),books)
+  restarted.pretranslate('C',first,books)
+  await restarted.idle()
+  assert.equal(translated.length,267)
+})
+test('overlapping searches, a live poll and a detail view share one pending work, then only a changed synopsis needs translation',async t=>{
+  const original={...series,title:'ABC',synopsis:'Moonlight.'}
+  const {books,store}=setup(t,{search:async()=>({items:[original],meta:{total:1}})})
+  const first=await books.results('C',1)
+  const calls:string[][]=[]
+  let finish!:()=>void
+  const blocked=new Promise<void>(resolve=>{finish=resolve})
+  const c=new ChineseBooks(store,catalogueOptions,async tasks=>{
+    calls.push(tasks.map(t=>t.existing+'|'+t.synopsis))
+    await blocked
+    return {books:tasks.map(t=>({title:t.existing||'海港',synopsis:'夜色。'})),input:10,output:20}
+  })
+  c.pretranslate('C',first,books)
+  c.pretranslate('B',await books.results('B',1),books)
+  c.card(original,true);c.request([original.hid],true);c.request([original.hid])
+  assert.equal(c.poll([original.hid])[0].pending,true)
+  finish()
+  await c.idle()
+  assert.deepEqual(calls,[['|Moonlight.']])
+  c.pretranslate('A',{...first,items:[{...original,synopsis:'At night.'}]},books)
+  await c.idle()
+  assert.deepEqual(calls,[['|Moonlight.'],['海港|At night.']])
+})
+test('long searches respect backpressure, skip a failed page, and stop at the source access gate',async t=>{
+  const fetched:number[]=[],translated:string[]=[]
+  const {books,store}=setup(t,{search:async(_q,n=1)=>{
+    fetched.push(n)
+    if(n===4)throw Error('temporary missing page')
+    if(n===22)throw Error('Comix 暫時拒絕連線（403）')
+    return {items:Array.from({length:28},(_,i)=>({...series,hid:'x'+n+'b'+i})),meta:{total:700,page:n,lastPage:25}}
+  }})
+  const first=await books.results('long',1)
+  const c=new ChineseBooks(store,catalogueOptions,async tasks=>{
+    await new Promise<void>(resolve=>setImmediate(resolve))
+    translated.push(...tasks.map(t=>t.hid))
+    return {books:tasks.map(()=>({title:'海港',synopsis:''})),input:1,output:2}
+  })
+  c.pretranslate('long',first,books)
+  await c.idle()
+  assert.equal(fetched.at(-1),22)
+  assert.equal(new Set(translated).size,560)
+  assert.equal(translated.length,560)
+  assert.equal(c.card({...series,hid:'x21b27'}).title,'海港')
+})
+test('no background source work after stop, on stale snapshots, expired settings or quota exhaustion',async t=>{
+  const fetched:number[]=[]
+  const {books,store}=setup(t,{search:async(_q,n=1)=>{
+    fetched.push(n)
+    return {items:[{...series,hid:'ab'+n}],meta:{page:n,total:100}}
+  }})
+  const first=await books.results('C',1)
+  const disabled=new ChineseBooks(store,{...catalogueOptions,end:0})
+  disabled.pretranslate('C',first,books)
+  const stopped=new ChineseBooks(store,catalogueOptions)
+  stopped.pretranslate('C',{...first,stale:true},books)
+  assert.equal(stopped.pending('ab1'),false)
+  stopped.pretranslate('C',first,books)
+  await stopped.stop()
+  const exhausted=new ChineseBooks(store,{...catalogueOptions,limit:0})
+  exhausted.pretranslate('C',first,books)
+  await exhausted.idle()
+  assert.deepEqual(fetched,[1])
+  assert.equal(exhausted.pending('ab1'),false)
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM catalogue_usage').get()?.n,0)
 })

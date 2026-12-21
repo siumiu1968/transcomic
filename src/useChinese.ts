@@ -57,7 +57,7 @@ function subscribe(id:string,details:boolean,show:Listener){
   }
 }
 
-// One observer per card keeps the cost tied to what the reader actually sees.
+// Only visible cards need live updates. Search pages also translate on the server.
 export function useChinese<T extends Localizable|undefined>(item:T,ref?:RefObject<Element|null>,details=false):T {
   const [label,setLabel]=useState<Label>()
   const hid=item?.hid, title=item?.originalTitle, digest=item?.sourceDigest, active=item?.localizing

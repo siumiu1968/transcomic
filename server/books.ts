@@ -98,6 +98,25 @@ export class Books {
       cached:left.cached||right?.cached,stale:'stale' in left||!!right&&'stale' in right}
   }
 
+  // Walk the source pages, including the four titles beyond the first
+  // 24-card screen. search() shares both cached and in-flight user requests.
+  async *searchPages(query:string,total:number) {
+    let last=Math.min(1000,Math.ceil(total/28))
+    for(let n=1;n<=last;n++){
+      let page:Search
+      try { page=await this.search(query,n) }
+      catch(error){
+        if(error instanceof Error&&/拒絕|已達上限|暫停|離線|驗證|403|429/.test(error.message))return
+        continue
+      }
+      yield page.items
+      if(page.cached)return
+      if(page.meta.total || page.meta.lastPage || page.meta.hasNext){
+        last=Math.min(1000,Math.max(Math.ceil((page.meta.total??0)/28),page.meta.lastPage??0,n+Number(!!page.meta.hasNext)))
+      }
+    }
+  }
+
   search(query: string, page: number, fresh = false): Promise<Search> {
     const key = searchKey(query,page)
     return this.once(key, async () => {

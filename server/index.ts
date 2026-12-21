@@ -126,6 +126,9 @@ app.get('/transcomic/api/search', asyncRoute(async (request, response) => {
   const refresh = request.query.refresh === '1'
   const results=await books.results(query,searchPage,refresh,request.query.snapshot==='1')
   response.json({...results,items:results.items.map(s=>chinese.card(s))})
+  if(request.method==='GET'&&isPremiumAdmin(request)&&!['cross-site','same-site'].includes(request.get('Sec-Fetch-Site')??'')){
+    chinese.pretranslate(query,results,books)
+  }
 }))
 
 app.post('/transcomic/api/catalogue/chinese',(request,response)=>{
