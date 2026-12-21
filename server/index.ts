@@ -317,6 +317,16 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
   response.json({ chapter:{...chapter,premiumBusy:!!translated&&batch.busy(chapterId)}, series: chinese.card(store.getSeries(chapter.series_hid)!), pages })
 }))
 
+app.get('/transcomic/api/chapters/:id/previews', asyncRoute(async (request,response)=>{
+  const raw=request.query.pages
+  if(typeof raw!=='string'||!/^\d{1,6}(,\d{1,6}){0,19}$/u.test(raw)||raw.split(',').some(n=>Number(n)<1)){
+    response.status(422).json({error:'請選擇 1 至 20 個有效頁碼。'})
+    return
+  }
+  const positions=[...new Set(raw.split(',').map(Number))]
+  response.json({images:await media.previews(parseId(request.params.id),positions)})
+}))
+
 app.get('/transcomic/api/chapters/:id/preview/:position', asyncRoute(async (request,response)=>{
   const preview=await media.preview(parseId(request.params.id),parseId(request.params.position))
   if(!preview){response.sendStatus(404);return}

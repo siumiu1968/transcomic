@@ -43,8 +43,20 @@ export class LibraryMedia {
   }
 
   // A directory must never trigger a download of the whole chapter.
-  async preview(chapterId:number,position:number) {
-    const page=this.store.listPages(chapterId).find(p=>p.position===position)
+  async previews(chapterId:number,positions:number[]) {
+    const rows=this.store.listPages(chapterId)
+    const images:Record<number,string>={}
+    for(let i=0;i<positions.length;i+=3){
+      await Promise.all(positions.slice(i,i+3).map(async n=>{
+        const image=await this.preview(chapterId,n,rows).catch(()=>undefined)
+        if(image)images[n]=image.toString('base64')
+      }))
+    }
+    return images
+  }
+
+  async preview(chapterId:number,position:number,rows=this.store.listPages(chapterId)) {
+    const page=rows.find(p=>p.position===position)
     const file=page&&cachedOriginalPath(this.root,page.original_path)
     if(!file)return
     const stat=await fs.stat(file).catch(()=>undefined)

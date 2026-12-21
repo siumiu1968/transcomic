@@ -68,6 +68,24 @@ test('catalogue GET recovers from a gateway restart without replaying changes or
   assert.equal(calls,4)
 })
 
+test('a temporary identity gateway error can recover on a preview GET but never resubmits a job',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  let calls=0
+  t.mock.method(globalThis,'fetch',async ()=>{
+    calls++
+    if(calls===2)return Response.json({images:{}})
+    if(calls===4)return Response.json({error:'已處理'},{status:500})
+    return new Response('gateway',{status:500,headers:{'Content-Type':'text/html'}})
+  })
+  const result=api('/chapters/42/previews?pages=1,2')
+  await new Promise<void>(resolve=>setImmediate(resolve))
+  t.mock.timers.tick(600)
+  assert.deepEqual(await result,{images:{}})
+  await assert.rejects(api('/premium/batch',{method:'POST'}),/連接漫畫服務/)
+  await assert.rejects(api('/library'),/已處理/)
+  assert.equal(calls,4)
+})
+
 test('an unmounted card stops retrying while offline',async()=>{
   const controller=new AbortController()
   let count=0

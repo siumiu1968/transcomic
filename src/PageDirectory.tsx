@@ -1,5 +1,6 @@
 import {useEffect, useRef, useState} from 'react'
 import {ChevronsLeft, ChevronsRight} from 'lucide-react'
+import {api} from './api'
 import {Dialog, IconButton} from './Shared'
 import type {ReaderPage} from './types'
 
@@ -18,17 +19,40 @@ export function PageDirectory({id,pages,current,jump,close}:Props) {
     const list=grid.current!
     const selected=list.querySelector('[aria-current="page"]')
     selected?.scrollIntoView({block:'center',behavior:'instant'})
+    const controller=new AbortController()
+    const pending=new Set<HTMLImageElement>()
+    let loading=false
+    // One authenticated request per visible group, even on a high-density screen.
+    const load=async()=>{
+      if(loading)return
+      loading=true
+      try{
+        while(pending.size&&!controller.signal.aborted){
+          const batch=Array.from(pending).slice(0,20)
+          const pages=batch.map(img=>img.dataset.page).join(',')
+          batch.forEach(img=>{pending.delete(img);lazy.unobserve(img)})
+          const result=await api<{images:Record<string,string>}>('/chapters/'+id+'/previews?pages='+pages,
+            {signal:controller.signal}).catch(()=>undefined)
+          if(controller.signal.aborted)return
+          for(const img of batch){
+            const data=result?.images[img.dataset.page!]
+            if(data)img.src='data:image/webp;base64,'+data
+            else img.hidden=true
+          }
+        }
+      }finally{loading=false}
+    }
     const lazy=new IntersectionObserver(items=>{
       for(const item of items){
-        if(!item.isIntersecting)continue
         const image=item.target as HTMLImageElement
-        image.src=image.dataset.src!
-        lazy.unobserve(image)
+        if(item.isIntersecting)pending.add(image)
+        else pending.delete(image)
       }
+      void load()
     },{root:list,rootMargin:'64px'})
-    list.querySelectorAll('img[data-src]').forEach(img=>lazy.observe(img))
-    return()=>lazy.disconnect()
-  },[])
+    list.querySelectorAll('img[data-page]').forEach(img=>lazy.observe(img))
+    return()=>{controller.abort();lazy.disconnect()}
+  },[id])
   const valid=/^\d+$/u.test(page)&&Number(page)>=1&&Number(page)<=pages.length
   return <Dialog title="跳到指定頁" className="reader-directory" close={close}>
     <form className="jump-form" onSubmit={e=>{e.preventDefault();if(valid)jump(Number(page)-1)}}>
@@ -41,7 +65,7 @@ export function PageDirectory({id,pages,current,jump,close}:Props) {
     <div className="page-list" ref={grid}>
       {pages.map(p=><button key={p.position} aria-label={'第 '+p.position+' 頁'} aria-current={p.position===current+1?'page':undefined} onClick={()=>jump(p.position-1)}>
         {p.originalUrl.startsWith('/transcomic/api/media/original/')&&
-          <img alt="" decoding="async" data-src={'/transcomic/api/chapters/'+id+'/preview/'+p.position}
+          <img alt="" decoding="async" data-page={p.position}
             onLoad={e=>e.currentTarget.classList.add('loaded')} onError={e=>{e.currentTarget.hidden=true}}/>}
         <span>{p.position}</span>
       </button>)}
