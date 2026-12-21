@@ -11,6 +11,8 @@ import { LibraryMedia } from './media.js'
 import { hasTranslationOutput, Store } from './db.js'
 import { shutdownOcrWorkers } from './ocr.js'
 import { presentJobError, TranslationQueue } from './queue.js'
+import { validLanguage, notesOf, isVariantReady, savedVariant } from './variants.js'
+import { visionAvailable } from './local-vision.js'
 import { MangaTranslator } from './translator.js'
 import { cachedOriginalPath, canUsePremium, PremiumInputError, PremiumStore } from './premium.js'
 import { ImageJobs } from './image-jobs.js'
@@ -99,7 +101,7 @@ app.get('/transcomic/api/search', asyncRoute(async (request, response) => {
 }))
 
 app.get('/transcomic/api/translation-status', (request, response) => {
-  response.json({ ...getTranslationStatus(), source: getComixStatus(), premium: imageJobs.status(isPremiumAdmin(request)) })
+  response.json({ ...getTranslationStatus(), languages:visionAvailable()?['zh-Hant','zh-Hans','ja','ko']:['zh-Hant','zh-Hans'], source: getComixStatus(), premium: imageJobs.status(isPremiumAdmin(request)) })
 })
 
 // Premium always requires the trusted highest-admin assertion, including local auth-off mode.
@@ -223,7 +225,12 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
   }
   const rows = store.listPages(chapterId)
   const translated = isPremiumAdmin(request) ? imageJobs.pageUrls(chapterId,rows) : undefined
-  const pages = rows.map((page) => ({
+  const lang=request.query.lang
+  if (lang!==undefined && lang!=='zh-Hant' && !validLanguage(lang)) { response.status(422).json({error:'不支援這個語言。'}); return }
+  const pages = await Promise.all(rows.map(async(page) => {
+    const standard=hasTranslationOutput(page)&&fs.existsSync(cachedOriginalPath(config.dataDir,page.translated_path)??'')
+    const other=standard&&validLanguage(lang)?await savedVariant(config.dataDir,page,lang):undefined
+    return {
     position: page.position,
     width: page.width,
     height: page.height,
@@ -231,12 +238,13 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
     originalUrl: page.original_path && fs.existsSync(cachedOriginalPath(config.dataDir,page.original_path) ?? '')
       ? `/transcomic/api/media/original/${chapterId}/${page.position}`
       : `/transcomic/api/source-image?chapterId=${chapterId}&position=${page.position}`,
-    translatedUrl: hasTranslationOutput(page) && fs.existsSync(cachedOriginalPath(config.dataDir,page.translated_path) ?? '')
-      ? `/transcomic/api/media/translated/${chapterId}/${page.position}`
+    translatedUrl: standard && (!validLanguage(lang)||other)
+      ? `/transcomic/api/media/translated/${chapterId}/${page.position}`+(validLanguage(lang)?'?lang='+lang:'')
       : null,
-    premiumUrl: translated?.get(page.position),
+    notes: !standard ? [] : validLanguage(lang) ? other?.notes??[] : notesOf(page.translation_json),
+    premiumUrl: validLanguage(lang)?undefined:translated?.get(page.position),
     needsRetranslation: page.status === 'needs_retranslation',
-  }))
+  }}))
   response.json({ chapter, series: store.getSeries(chapter.series_hid), pages })
 }))
 
@@ -248,7 +256,7 @@ app.get('/transcomic/api/source-image', asyncRoute(async (request, response) => 
   response.type('image/webp').send(data)
 }))
 
-app.get('/transcomic/api/media/:kind/:chapterId/:position', (request, response) => {
+app.get('/transcomic/api/media/:kind/:chapterId/:position', asyncRoute(async (request, response) => {
   const chapterId = parseId(request.params.chapterId)
   const position = parseId(request.params.position)
   const page = store.listPages(chapterId).find((item) => item.position === position)
@@ -257,6 +265,15 @@ app.get('/transcomic/api/media/:kind/:chapterId/:position', (request, response) 
     : request.params.kind === 'original' ? page?.original_path : ''
   if (!stored) {
     response.status(404).end()
+    return
+  }
+  const lang=request.query.lang
+  if(request.params.kind==='translated' && lang!==undefined && lang!=='zh-Hant'){
+    if(!page||!validLanguage(lang)){response.status(422).end();return}
+    const item=await savedVariant(config.dataDir,page,lang)
+    if(!item || !fs.existsSync(item.file)){response.status(404).end();return}
+    response.setHeader('Cache-Control','private, max-age=0, must-revalidate')
+    response.sendFile(path.relative(config.dataDir,item.file),{root:config.dataDir,dotfiles:'deny'})
     return
   }
   const target = path.resolve(config.dataDir, stored)
@@ -269,11 +286,12 @@ app.get('/transcomic/api/media/:kind/:chapterId/:position', (request, response) 
     ? 'private, max-age=0, must-revalidate'
     : 'private, max-age=31536000, immutable')
   response.sendFile(stored, { root: config.dataDir, dotfiles: 'deny' })
-})
+}))
 
 app.post('/transcomic/api/translate', (request, response) => {
-  if ((request.body?.engine && request.body.engine !== 'standard') || (request.body?.language && request.body.language !== 'zh-Hant')) {
-    response.status(422).json({ error:'整話翻譯只支援標準繁體中文。圖片翻譯請在閱讀器選頁。' })
+  const lang=request.body?.language??'zh-Hant'
+  if ((request.body?.engine && request.body.engine !== 'standard') || (lang!=='zh-Hant' && !validLanguage(lang))) {
+    response.status(422).json({ error:'不支援這個翻譯方式或語言。' })
     return
   }
   const full = typeof request.body?.wholeSeries === 'string' ? books.info(request.body.wholeSeries) : undefined
@@ -281,7 +299,7 @@ app.post('/transcomic/api/translate', (request, response) => {
     response.status(409).json({ error:'請先載入完整目錄。' })
     return
   }
-  const rawIds = full ? full.chapters.filter(c => !['completed','queued','translating'].includes(c.status)).map(c => c.id)
+  const rawIds = full ? full.chapters.map(c=>c.id)
     : Array.isArray(request.body?.chapterIds) ? request.body.chapterIds : []
   if (rawIds.length > 5000) {
     response.status(413).json({ error:'一次最多翻譯 5,000 話，請分批選擇。' })
@@ -302,8 +320,12 @@ app.post('/transcomic/api/translate', (request, response) => {
   const reused:number[]=[], joined:number[]=[], pending:number[]=[]
   for(const id of chapterIds) {
     if(store.activeJobForChapter(id))joined.push(id)
-    else if(store.isComplete(id,config.dataDir)) { reused.push(id); continue }
+    else if(store.isComplete(id,config.dataDir) && (!validLanguage(lang) ||
+      store.listPages(id).every(p=>isVariantReady(config.dataDir,p,lang)))) { reused.push(id); continue }
     pending.push(id)
+  }
+  if(pending.length && (lang==='ja'||lang==='ko') && !visionAvailable()){
+    response.status(503).json({error:'這個語言暫時無法翻譯。'});return
   }
   if(pending.length>joined.length) {
     try { assertTranslationReady() }
@@ -314,7 +336,10 @@ app.post('/transcomic/api/translate', (request, response) => {
   }
   const jobs=pending.length?queue.enqueue(pending,mode):[]
   const mine=shelf(response)
-  for(const job of jobs)mine.follow(job.id,!joined.includes(job.chapter_id))
+  for(const job of jobs){
+    if(validLanguage(lang))store.addLanguage(job.id,lang)
+    mine.follow(job.id,!joined.includes(job.chapter_id))
+  }
   response.status(jobs.length?202:200).json({jobs,reused,joined})
 })
 

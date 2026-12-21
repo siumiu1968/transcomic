@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises'
+import path from 'node:path'
 import type { SeriesMemoryEntry } from './types.js'
 import type { TranslationContext } from './translator.js'
 
@@ -34,4 +36,27 @@ export function pageContext(context: TranslationContext, lines: string[]) {
     seriesMemory: matchingTerms(lines, context.seriesMemory),
     ...(voices.length && { voices }),
   }
+}
+
+
+// Glossaries belong to one edition. Keep them outside the public bundle.
+type Glossaries = Partial<Record<'zh-Hant'|'ja'|'ko',SeriesMemoryEntry[]>>
+export async function editionTerms(root:string,hid:string):Promise<Glossaries> {
+  if(!/^[a-z0-9_-]{1,100}$/iu.test(hid))return {}
+  let data
+  try { data=JSON.parse(await readFile(path.join(root,'glossaries',hid+'.json'),'utf8')) }
+  catch { return {} }
+  const result:Glossaries={}
+  for (const code of ['zh-Hant','ja','ko'] as const) {
+    const dictionary=data?.[code]
+    if(!dictionary||typeof dictionary!=='object'||Array.isArray(dictionary))continue
+    const terms:SeriesMemoryEntry[]=[]
+    for(const [source,translation] of Object.entries(dictionary).slice(0,300)) {
+      if(typeof translation!=='string'||!translation.trim()||!source.trim()||
+        translation.length>60||source.length>60||/[\p{Cc}<>]/u.test(source+translation))continue
+      terms.push({category:'term',source,translation,source_key:normalize(source),note:'',series_hid:hid,created_at:''})
+    }
+    result[code]=terms
+  }
+  return result
 }

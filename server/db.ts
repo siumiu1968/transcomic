@@ -25,6 +25,17 @@ export function hasTranslationOutput(page: Pick<PageRow, 'translated_path' | 'tr
   return page.status === 'completed' && Boolean(page.translated_path && page.translation_json.trim())
 }
 
+// Old empty responses were sometimes missed dialogue. Check those once when
+// a reader requests the chapter, leaving the stored output available until then.
+export function reusablePage(page: Pick<PageRow, 'translated_path' | 'translation_json' | 'status'>) {
+  if (!hasTranslationOutput(page)) return false
+  try {
+    const saved = JSON.parse(page.translation_json)
+    return Array.isArray(saved.regions) && (saved.regions.length > 0 || saved.verified === true ||
+      saved.skipped === 'solid' || saved.skipped === 'no-text' || !!saved.notes?.length)
+  } catch { return false }
+}
+
 export function sourceImageIdentity(value: string): string {
   try {
     const url = new URL(value)
@@ -139,6 +150,10 @@ export class Store {
       this.db.exec('ALTER TABLE pages ADD COLUMN scramble INTEGER')
     }
     const jobColumns = this.db.prepare('PRAGMA table_info(jobs)').all() as unknown as Array<{ name: string }>
+    for (const column of ['skipped_pages','reused_pages','variant_pages']) {
+      if (!jobColumns.some(c=>c.name===column)) this.db.exec(`ALTER TABLE jobs ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`)
+    }
+    if (!jobColumns.some(c=>c.name==='languages')) this.db.exec("ALTER TABLE jobs ADD COLUMN languages TEXT NOT NULL DEFAULT '[]'")
     if (!jobColumns.some((column) => column.name === 'reasoning_effort')) {
       this.db.exec("ALTER TABLE jobs ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'max'")
     }
@@ -486,7 +501,7 @@ export class Store {
     const pages=this.listPages(id)
     return count.n===pages.length && pages.length===chapter.page_count && pages.every((p,i)=>{
       const target=path.resolve(root,p.translated_path)
-      return p.position===i+1 && hasTranslationOutput(p) && target.startsWith(path.resolve(root)+path.sep)
+      return p.position===i+1 && reusablePage(p) && target.startsWith(path.resolve(root)+path.sep)
         && !!fs.statSync(target,{throwIfNoEntry:false})?.isFile()
     })
   }
@@ -524,7 +539,15 @@ export class Store {
     `).get(id) as unknown as JobRow | undefined
   }
 
-  updateJob(id: string, values: Partial<Pick<JobRow, 'status' | 'current_page' | 'total_pages' | 'error' | 'started_at' | 'finished_at'>>): void {
+  addLanguage(id:string, language:string) {
+    const job=this.getJob(id)
+    if(!job) return
+    const languages=new Set<string>(JSON.parse(job.languages??'[]'))
+    languages.add(language)
+    this.db.prepare('UPDATE jobs SET languages=? WHERE id=?').run(JSON.stringify([...languages]),id)
+  }
+
+  updateJob(id: string, values: Partial<Pick<JobRow, 'skipped_pages'|'reused_pages'|'variant_pages'|'status' | 'current_page' | 'total_pages' | 'error' | 'started_at' | 'finished_at'>>): void {
     const entries = Object.entries(values)
     if (entries.length === 0) return
     const fields = entries.map(([key]) => `${key}=?`).join(', ')

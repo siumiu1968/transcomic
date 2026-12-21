@@ -55,7 +55,15 @@ export interface TranslationBox {
   height: number
 }
 
+export interface PageNote {
+  source: string
+  translation: string
+  position: string
+}
+
 export interface TranslationResult {
+  notes?: PageNote[]
+  engine?: string
   regions: TranslationRegion[]
   /** Optional only for reading translation JSON written before series memory existed. */
   memory_delta?: TranslationMemoryDelta[]
@@ -122,6 +130,10 @@ export interface PageRow {
 }
 
 export interface JobRow {
+  languages?: string
+  skipped_pages?: number
+  reused_pages?: number
+  variant_pages?: number
   id: string
   chapter_id: number
   series_hid: string

@@ -42,7 +42,8 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
   const automatic=history?.premium.automatic
   const usage=history?.jobs.find(j=>j.id===active?.id)
   const remaining=history?.premium.remaining??0
-  const done=history?.jobs.find(j=>j.status==='failed' && j.id===latest.current)
+  const [failedId,setFailedId]=useState('')
+  const done=history?.jobs.find(j=>j.status==='failed' && j.id===failedId)
   const initial=useRef(true)
 
   useEffect(()=>{
@@ -61,6 +62,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
           const cached=result.sheets.find(s=>s.state==='review'&&s.pages.some(p=>p.position===current+1))
           if(cached)setActiveId(cached.id)
         }
+        setFailedId(latest.current)
         if(running) {
           latest.current=running.id
           timer=window.setTimeout(()=>void load(),3000)
@@ -83,7 +85,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
       if(kind==='auto'){
         const result=await api<Submission>('/premium/translate',{method:'POST',body:JSON.stringify({chapterId:id,positions,includeUncertain:!!uncertain.length,combine:!!alternative})})
         const messages=[]
-        if(result.skipped.length)messages.push('第 '+numbers(result.skipped)+' 頁為空白，已保留原圖。')
+        if(result.skipped.length)messages.push('第 '+numbers(result.skipped)+' 頁未偵測到文字，已保留原圖。')
         if(result.reused.length)messages.push('第 '+numbers(result.reused)+' 頁已有紀錄，未重複提交。')
         setNotice(messages.join(''))
         if (!result.job) setHistory(h=>h&&({...h,premium:result.premium}))
@@ -125,7 +127,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
     <div role="group" aria-label="選擇頁面" className="sheet-choose" onKeyDown={move}>
       {data.pages.map(p=><button key={p.position} disabled={busy||!!pending||(!chosen.includes(p.position)&&chosen.length>=2)}
         aria-label={'第 '+p.position+' 頁'} aria-pressed={chosen.includes(p.position)} onClick={()=>{
-          latest.current='';setUncertain([]);setAlternative(undefined);setError('');setNotice('');setActiveId('')
+          latest.current='';setFailedId('');setUncertain([]);setAlternative(undefined);setError('');setNotice('');setActiveId('')
           setChosen(v=>v.includes(p.position)?v.filter(n=>n!==p.position):[...v,p.position])
         }}>{p.position}</button>)}
     </div>
@@ -149,7 +151,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
           setActiveId(e.target.value);setCopied(false);setError('');setNotice('');setUncertain([]);setAlternative(undefined)
         }}><option value="">查看紀錄</option>{history.sheets.map(s=><option value={s.id} key={s.id}>{description(s)}</option>)}</select>}
       </div>
-      {automatic&&!alternative&&<p className="edit-note">每次只向 OpenAI 提交一張圖。已譯過的頁面會重用，空白頁會略過。</p>}
+      {automatic&&!alternative&&<p className="edit-note">每次只向 OpenAI 提交一張圖。已譯過的頁面會重用，空白或未偵測到文字的頁面會略過。</p>}
     </>}
     {error&&<Message retry={checkAgain}>{error}</Message>}
     {active&&<section className="sheet-result">

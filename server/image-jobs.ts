@@ -7,6 +7,7 @@ import { buildOcrHints, detectOcrWordsDetailed, type OcrDetection } from './ocr.
 import { findUncoveredDialogueHints } from './translator.js'
 import { separateEstimate } from './image-layout.js'
 import { findResidualSourceText } from './renderer.js'
+import { noStoryText } from './story.js'
 import { pagePlan, solidPage } from './page-plan.js'
 import { PremiumInputError, type PageInput, type PremiumSheet, type PremiumStore } from './premium.js'
 import type { PageRow } from './types.js'
@@ -26,13 +27,34 @@ async function checkPage(original:Buffer, translated:Buffer, before:OcrDetection
     .flatten({background:'#fff'}).toColourspace('srgb').removeAlpha().raw().toBuffer({resolveWithObject:true})
   const source=await pixels(original)
   const {width:imageWidth,height:imageHeight}=source.info
-  if (source.data.equals((await pixels(translated)).data) || await solidPage(translated)) return '未見有效改動'
+  const edited=await pixels(translated)
+  if(edited.info.width!==imageWidth || edited.info.height!==imageHeight)return '譯圖尺寸不符'
+  if (source.data.equals(edited.data) || await solidPage(translated)) return '未見有效改動'
   if (!before.successfulEngines.length) return '無法核對原文'
   const hints=buildOcrHints(before.words,imageWidth,imageHeight)
   const regions=findUncoveredDialogueHints(hints,{regions:[]}).map((h,i)=>({
     id:i+1,source:h.text,safe:h.box,bubble:h.box,translation:'',kind:'speech' as const,
   }))
   if (!regions.length) return '需手動核對文字'
+  // Do not publish a generative edit that has substantially altered the art
+  // outside the original lettering. Ignore minor re-encoding differences.
+  const mask=new Uint8Array(imageWidth*imageHeight)
+  for(const {box} of hints) {
+    const x0=Math.max(0,Math.floor((box.x-12)*imageWidth/1000))
+    const x1=Math.min(imageWidth,Math.ceil((box.x+box.width+12)*imageWidth/1000))
+    const y0=Math.max(0,Math.floor((box.y-10)*imageHeight/1000))
+    const y1=Math.min(imageHeight,Math.ceil((box.y+box.height+10)*imageHeight/1000))
+    for(let y=y0;y<y1;y++)mask.fill(1,y*imageWidth+x0,y*imageWidth+x1)
+  }
+  let outside=0,changed=0
+  for(let i=0;i<mask.length;i++){
+    if(mask[i])continue
+    outside++
+    const p=i*3
+    if (Math.abs(source.data[p]-edited.data[p])+Math.abs(source.data[p+1]-edited.data[p+1])+
+      Math.abs(source.data[p+2]-edited.data[p+2])>150) changed++
+  }
+  if (!outside || changed>Math.max(160,outside*.004)) return '文字外的畫面有改動，請先核對'
   const after=await detect(translated)
   if (!after.successfulEngines.length) return '無法核對譯圖'
   const left=findResidualSourceText(before.words,after.words,regions,
@@ -154,6 +176,7 @@ export class ImageJobs {
         const plan=await pagePlan(item.image)
         if (!plan.fragments.length) { skipped.push(item.position); continue }
         const ocr=await this.detect(item.image)
+        if (!includeUncertain && noStoryText(ocr)) { skipped.push(item.position); continue }
         originals.set(item.position,{image:item.image,ocr})
         if (!includeUncertain && !dialogueFound(ocr,plan.width,plan.height)) {
           uncertain.push(item.position)

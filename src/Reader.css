@@ -23,7 +23,7 @@
 .reader .reader-body:focus-visible{outline-offset:-4px!important}
 .paper{position:relative;width:100%;margin-inline:auto}
 .long .paper{width:calc(min(900px,100%) * var(--zoom))}
-.page{position:relative;margin:0 auto;background:var(--soft);display:flex;align-items:center;justify-content:center;overflow:hidden}
+.page{position:relative;aspect-ratio:var(--ratio);margin:0 auto;background:var(--soft);display:flex;align-items:center;justify-content:center;overflow:hidden}
 .page>img{user-select:none;display:block;width:100%;height:auto;max-width:none;object-fit:contain;touch-action:pan-y pinch-zoom}
 .long .page>img{touch-action:auto}
 .long .page{width:100%}
@@ -37,7 +37,16 @@
 .page-state{position:absolute;inset:0;justify-content:center;flex-direction:column;gap:12px;color:var(--muted);font-size:14px;pointer-events:none}
 .page-state button{pointer-events:auto}
 .page.error img{display:none}
-.page figcaption{position:absolute;top:10px;left:12px;font-size:12px;padding:4px 9px;border-radius:7px;color:white;background:#141516dd}
+.page.annotated{flex-direction:column}
+.long .page.annotated{aspect-ratio:auto}
+.long .page.annotated::before{content:"";flex:none;width:100%;aspect-ratio:var(--ratio)}
+.long .page.annotated>img{position:absolute;inset:0 0 auto;aspect-ratio:var(--ratio)}
+.single .page.annotated>img,.double .page.annotated>img{flex:1;min-height:0}
+.page-notes{flex:none;display:grid;gap:6px;width:100%;padding:12px clamp(12px,3vw,24px);font-size:clamp(14px,1.2vw,17px);line-height:1.6;text-align:left;background:#1d1e22;color:#fafafa;user-select:text;overflow-wrap:anywhere}
+.page-notes>span{display:grid;grid-template-columns:3em 1fr;gap:8px}
+.page-notes b{color:#ffd655;font-size:.88em;font-weight:600;align-self:baseline}
+:is(.single,.double) .page-notes{max-height:28%;overflow:auto;overscroll-behavior:contain}
+@media(max-width:560px){.double .page-notes>span{display:block}.double .page-notes b{margin-right:5px}.double .page-notes{padding:8px}}
 .reader .end{display:flex;align-items:center;gap:18px;justify-content:center;padding:32px 14px;color:var(--muted)}
 .reader-footer{flex:none;gap:14px;justify-content:center;padding:8px 18px;min-height:57px;background:#17181b;border-top:1px solid var(--line)}
 .reader-footer input{flex:1 1 auto;max-width:550px;min-width:0;height:32px;margin:0;accent-color:var(--accent);cursor:pointer}

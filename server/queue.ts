@@ -3,7 +3,11 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import sharp from 'sharp'
 import { config } from './config.js'
-import { hasTranslationOutput, type Store } from './db.js'
+import { editionTerms } from './glossary.js'
+import { validLanguage, variant } from './variants.js'
+import { protectArtwork, annotate } from './lettering.js'
+import { noStoryText } from './story.js'
+import { reusablePage, type Store } from './db.js'
 import type { ComicSource } from './comix.js'
 import { isTranslationCompletenessError, parseTranslationOutput, type MangaTranslator, type TranslationContext } from './translator.js'
 import type { JobRow, SourcePage, TranslationMode, TranslationResult } from './types.js'
@@ -252,9 +256,11 @@ export class TranslationQueue {
     if (!chapter) return
     let activePosition = 0
     let needsRetranslation = false
+    let providerFailures=0, pageFailure='', skippedPages=0, reusedPages=0
     this.store.updateJob(job.id, { status: 'running', started_at: new Date().toISOString(), error: '' })
     this.store.setChapterStatus(chapter.id, 'translating')
     try {
+      const glossary=await editionTerms(config.dataDir,chapter.series_hid)
       const cachedPages = await this.cachedSourcePages(chapter.id)
       const sourcePages = cachedPages ?? await this.comix.getChapterPages({ id: chapter.id, url: chapter.source_url })
       if (sourcePages.length === 0) throw new Error('章節未有可用圖片')
@@ -271,7 +277,7 @@ export class TranslationQueue {
           return
         }
         if (this.store.getJob(job.id)?.status === 'cancelled') return
-        if (hasTranslationOutput(page)) {
+        if (reusablePage(page)) {
           try {
             await fs.access(path.join(config.dataDir, page.translated_path))
             if (this.stopping) {
@@ -280,7 +286,7 @@ export class TranslationQueue {
             }
             if (this.store.getJob(job.id)?.status === 'cancelled') return
             currentChapterContext.push(page.translation_json)
-            this.store.updateJob(job.id, { current_page: page.position })
+            this.store.updateJob(job.id, { current_page: page.position, reused_pages:++reusedPages })
             continue
           } catch {
             if (this.stopping) {
@@ -334,7 +340,7 @@ export class TranslationQueue {
           }
           if (this.store.getJob(job.id)?.status === 'cancelled') return
           this.store.completePageTranslation(chapter.id, page.position, originalRelative, JSON.stringify({ regions: [], skipped: 'solid' }))
-          this.store.updateJob(job.id, { current_page: page.position })
+          this.store.updateJob(job.id, { current_page: page.position, skipped_pages:++skippedPages })
           continue
         }
         const originalDetection = await this.detectOcr(original)
@@ -357,6 +363,11 @@ export class TranslationQueue {
           this.store.updateJob(job.id, { current_page: page.position })
           continue
         }
+        if (noStoryText(originalDetection)) {
+          this.store.completePageTranslation(chapter.id, page.position, originalRelative, JSON.stringify({ regions: [], skipped: 'no-text' }))
+          this.store.updateJob(job.id, { current_page: page.position, skipped_pages:++skippedPages })
+          continue
+        }
         const originalOcr = originalDetection.words
         const contextValues = [...priorChapterContext, ...currentChapterContext.slice(-2)]
         const context = translationContext(
@@ -370,11 +381,21 @@ export class TranslationQueue {
           ...context.previousRegions.flatMap(({ source, translation }) => [source, translation]),
           originalOcr.map(({ text }) => text).join(' ').slice(0, 4_000),
         ].join('\n'), 24)
+        if(glossary['zh-Hant'])context.seriesMemory=[...glossary['zh-Hant'],...context.seriesMemory]
         let translation: TranslationResult
         try {
           translation = await this.translator.translate(original, job.model, job.reasoning_effort, context)
         } catch (error) {
-          if (!isTranslationCompletenessError(error)) throw error
+          // A failed page must not discard later pages. Permanent provider
+          // outages still stop after a pair of consecutive failures.
+          if (!isTranslationCompletenessError(error)) {
+            if (this.stopping || this.store.getJob(job.id)?.status==='cancelled' || ++providerFailures>=2) throw error
+            pageFailure=presentJobError(error instanceof Error?error.message:'翻譯服務未能處理這一頁')
+            this.store.updatePage(chapter.id, page.position, {status:'failed',error:pageFailure.slice(0,500)})
+            this.store.updateJob(job.id,{current_page:page.position})
+            needsRetranslation=true
+            continue
+          }
           if (this.stopping) {
             this.requeueAfterShutdown(job, chapter.id, activePosition)
             return
@@ -395,7 +416,9 @@ export class TranslationQueue {
           this.store.updateJob(job.id, { current_page: page.position })
           continue
         }
-        const translationJson = JSON.stringify(translation)
+        providerFailures=0
+        await protectArtwork(original,translation)
+        const translationJson = () => JSON.stringify({...translation,verified:true})
         const aggressiveRegionIds = new Set<number>()
         let rendered = await renderTranslationDetailed(original, translation, { ocrWordsOverride: originalOcr })
         if (this.stopping) {
@@ -413,17 +436,9 @@ export class TranslationQueue {
             aggressiveRegionIds,
           })
         }
-        if (rendered.renderedRegions !== rendered.expectedRegions) {
-          needsRetranslation = true
-          this.store.updatePage(chapter.id, page.position, {
-            translated_path: '',
-            translation_json: translationJson,
-            status: 'needs_retranslation',
-            error: `有 ${rendered.expectedRegions - rendered.renderedRegions} 個對白未能安全嵌字，請重譯`,
-          })
-          currentChapterContext.push(translationJson)
-          this.store.updateJob(job.id, { current_page: page.position })
-          continue
+        if (rendered.skippedRegionIds.length) {
+          annotate(translation,rendered.skippedRegionIds)
+          rendered = await renderTranslationDetailed(original,translation,{ocrWordsOverride:originalOcr,aggressiveRegionIds})
         }
         if (rendered.expectedRegions > 0) {
           const dimensions = {
@@ -449,12 +464,23 @@ export class TranslationQueue {
                 : findResidualSourceText(originalOcr, renderedDetection.words, translation.regions, dimensions)
             }
           }
+          if (!ocrUnavailable && (rendered.skippedRegionIds.length || residual.length)) {
+            // Rebuild from the original. Do not leave an erased speech box
+            // behind when a translation has been moved out of the artwork.
+            annotate(translation,[...rendered.skippedRegionIds,...residual.map(r=>r.regionId)])
+            rendered = await renderTranslationDetailed(original,translation,{ocrWordsOverride:originalOcr,aggressiveRegionIds})
+            if (rendered.expectedRegions) {
+              renderedDetection = await this.detectOcr(rendered.image)
+              ocrUnavailable = !renderedDetection.successfulEngines.length
+              residual = findResidualSourceText(originalOcr,renderedDetection.words,translation.regions,dimensions)
+            } else residual=[]
+          }
           if (ocrUnavailable || rendered.renderedRegions !== rendered.expectedRegions || residual.length > 0) {
             needsRetranslation = true
             const detail = residual.slice(0, 3).map(({ residualText }) => residualText).join('／')
             this.store.updatePage(chapter.id, page.position, {
               translated_path: '',
-              translation_json: translationJson,
+              translation_json: translationJson(),
               status: 'needs_retranslation',
               error: ocrUnavailable
                 ? 'OCR 引擎全部不可用，未能安全檢查嵌字結果，請重譯'
@@ -462,7 +488,7 @@ export class TranslationQueue {
                 ? `嵌字後仍檢測到英文殘留${detail ? `：${detail}` : ''}，請重譯`
                 : `有 ${rendered.expectedRegions - rendered.renderedRegions} 個對白未能安全清除原文，請重譯`,
             })
-            currentChapterContext.push(translationJson)
+            currentChapterContext.push(translationJson())
             this.store.updateJob(job.id, { current_page: page.position })
             continue
           }
@@ -475,7 +501,8 @@ export class TranslationQueue {
           this.store.updatePage(chapter.id, page.position, { status: 'pending', error: '' })
           return
         }
-        await atomicWrite(path.join(config.dataDir, translatedRelative), rendered.image)
+        const output = translation.regions.length ? translatedRelative : originalRelative
+        if (output !== originalRelative) await atomicWrite(path.join(config.dataDir, output), rendered.image)
         if (this.stopping) {
           this.requeueAfterShutdown(job, chapter.id, activePosition)
           return
@@ -487,11 +514,11 @@ export class TranslationQueue {
         this.store.completePageTranslation(
           chapter.id,
           page.position,
-          translatedRelative,
-          translationJson,
+          output,
+          translationJson(),
           translation.memory_delta ?? [],
         )
-        currentChapterContext.push(translationJson)
+        currentChapterContext.push(translationJson())
         this.store.updateJob(job.id, { current_page: page.position })
       }
       if (this.stopping) {
@@ -499,8 +526,28 @@ export class TranslationQueue {
         return
       }
       if (this.store.getJob(job.id)?.status === 'cancelled') return
+      const renderedLanguages = new Set<string>()
+      let variantProblem=''
+      while (!needsRetranslation) {
+        const requested:string[]=JSON.parse(this.store.getJob(job.id)?.languages??'[]')
+        const lang=requested.find(l=>!renderedLanguages.has(l) && validLanguage(l))
+        if (!validLanguage(lang)) break
+        renderedLanguages.add(lang)
+        this.store.updateJob(job.id,{variant_pages:0})
+        for(const p of this.store.listPages(chapter.id)) {
+          if(this.stopping) { this.requeueAfterShutdown(job,chapter.id,0); return }
+          if(this.store.getJob(job.id)?.status==='cancelled')return
+          try {
+            await variant(config.dataDir,p,lang,series?.title??'Comic',lang==='zh-Hans'?[]:glossary[lang])
+            this.store.updateJob(job.id,{variant_pages:p.position})
+          } catch { variantProblem='繁中已完成，其他語言尚未完成，請重試。'; break }
+        }
+      }
+      if(this.store.getJob(job.id)?.status==='cancelled')return
       this.store.updateJob(job.id, {
         ...completionStatus(needsRetranslation),
+        ...(variantProblem && {status:'failed',error:variantProblem}),
+        ...(pageFailure && {error:pageFailure.slice(0,500)}),
         current_page: sourcePages.length,
         finished_at: new Date().toISOString(),
       })

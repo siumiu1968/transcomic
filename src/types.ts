@@ -53,6 +53,10 @@ export interface Book {
   refreshed: number
 }
 export interface Job {
+  languages?: string
+  skipped_pages?: number
+  reused_pages?: number
+  variant_pages?: number
   canCancel?: boolean
   engine?: 'standard' | 'image'
   positions?: number[]
@@ -75,12 +79,15 @@ export interface ReaderPage {
   status: string
   originalUrl: string
   translatedUrl: string | null
+  notes?: {position:string; source:string; translation:string}[]
   premiumUrl?: string
   needsRetranslation?: boolean
 }
 export interface ChapterData { chapter: Chapter; series: Series; pages: ReaderPage[] }
 export interface Mark { hid: string; id: number; number: number; page: number; total: number; time: number; title: string; cover: string }
+export type Language = 'zh-Hant'|'zh-Hans'|'ja'|'ko'
 export interface Status {
+  languages?: Language[]
   provider: string
   configured: boolean
   freeOnly: boolean

@@ -38,7 +38,7 @@ export function normalizeDisplayText(value: string): string {
     .replace(/\.{3,}/g, '……')
     .replace(/…{3,}/g, '……')
     .trim()
-  if (!CJK_PATTERN.test(compact)) return compact
+  if (!CJK_PATTERN.test(compact) || /\p{Script=Hangul}/u.test(compact)) return compact
   return compact
     .replace(/[ \t]*([，。！？、：；）》」』】])/gu, '$1')
     .replace(/([（《「『【])[ \t]*/gu, '$1')
@@ -81,10 +81,14 @@ function balanceParagraph(paragraph: string, maximumWidth: number, fontSize: num
     }
     while (end < characters.length && CLOSING_PUNCTUATION.has(characters[end])) end += 1
     while (end > start + 1 && OPENING_PUNCTUATION.has(characters[end - 1])) end -= 1
-    lines.push(characters.slice(start, end).join(''))
+    if (/\p{Script=Hangul}/u.test(paragraph)) {
+      const wordBreak=characters.lastIndexOf(' ',end)
+      if (wordBreak>start+(end-start)*.6)end=wordBreak+1
+    }
+    lines.push(characters.slice(start, end).join('').trim())
     start = end
   }
-  if (start < characters.length) lines.push(characters.slice(start).join(''))
+  if (start < characters.length) lines.push(characters.slice(start).join('').trim())
   return lines
 }
 
@@ -134,7 +138,7 @@ async function createTextLayer(region: PixelRegion, imageWidth: number): Promise
     const lines = balanceTranslationLines(region.text, width, fontSize)
     return sharp({
       text: {
-        text: `<span foreground="${region.captionPlate ? '#ffffff' : '#111111'}" weight="700">${escapeMarkup(lines.join('\n'))}</span>`,
+        text: `<span foreground="${region.captionPlate ? '#ffffff' : '#111111'}" weight="${/[!！]{2,}/u.test(region.source) ? 900 : region.kind==='narration' ? 500 : 700}">${escapeMarkup(lines.join('\n'))}</span>`,
         font: `Noto Sans CJK HK ${fontSize}`,
         align: 'centre',
         rgba: true,

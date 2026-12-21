@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDownUp, BookOpen, Bookmark, BookmarkCheck, Check, ChevronDown, ChevronRight, ExternalLink, Languages, LoaderCircle, RefreshCw, Search, X } from 'lucide-react'
-import { api, errorText, resumeMarks } from './api'
+import { LanguageSelect } from './LanguageSelect'
+import { preferredLanguage } from './languages'
+import { api, errorText, resumeMarks, writeLocal } from './api'
 import { Back, Cover, Dialog, IconButton, Loading, Message } from './Shared'
 import { eligibleSelection, filterChapters, isBusy, seriesStatusLabel, statusLabel, synopsisText, type ChapterFilter, type TranslationMode } from './workbench'
 import type { Book, Chapter, Go, Job, Route, Status } from './types'
@@ -86,7 +88,6 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   const read=(id:number)=>go({...route,read:id})
   const fallback=chapters.at(-1)
   const isLong=(s?.synopsis?.length??0)>180
-  const chaptersReady=chapters.filter(c=>!isBusy(c)&&c.status!=='completed')
   const queryNumber=/^\d{1,6}(?:\.\d{1,4})?$/.test(query.trim()) ? query.trim() : ''
   const fetchNumber=queryNumber && !chapters.some(c=>c.number===Number(queryNumber)) && !book?.complete
   const toggle=(c:Chapter)=>{
@@ -106,7 +107,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
           <div className="detail-actions">
             <button className="primary" disabled={!fallback&&!mark} onClick={()=>read(mark?.id??fallback!.id)}><BookOpen/>{mark?'繼續第 '+mark.number+' 話':'開始閱讀'}</button>
             <button className="secondary" aria-pressed={book.saved} disabled={saving} onClick={()=>void toggleSaved()}>{saving?<LoaderCircle className="spin"/>:book.saved?<BookmarkCheck/>:<Bookmark/>}{book.saved?'已加入書庫':'加入書庫'}</button>
-            <button className="ink" disabled={(!chaptersReady.length&&book.complete)||!chapters.length} onClick={()=>setBatch({whole:true,ids:[]})}><Languages/>{!chaptersReady.length&&book.complete?'已全部處理':'翻譯全套'}</button>
+            <button className="ink" disabled={!chapters.length} onClick={()=>setBatch({whole:true,ids:[]})}><Languages/>翻譯全套</button>
           </div>
         </>}
       </div>
@@ -147,6 +148,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
 }
 
 function TranslateDialog({batch,book,status,close,done,update,openImages}:{openImages:(id:number)=>void;batch:Batch;book:Book;status?:Status;close:()=>void;done:(message:string)=>void;update:(book:Book)=>void}) {
+  const [target,setTarget]=useState(preferredLanguage)
   const [mode,setMode]=useState<TranslationMode>('balanced')
   const [images,setImages]=useState(false)
   const [busy,setBusy]=useState(false)
@@ -154,8 +156,8 @@ function TranslateDialog({batch,book,status,close,done,update,openImages}:{openI
   const [error,setError]=useState('')
   const ref=useRef<AbortController | null>(null)
   useEffect(()=>()=>ref.current?.abort(),[])
-  const selected=batch.whole?book.chapters.filter(c=>!isBusy(c)&&c.status!=='completed'):eligibleSelection(book.chapters,new Set(batch.ids))
-  const reusable=selected.filter(c=>c.status==='completed')
+  const selected=batch.whole?book.chapters:eligibleSelection(book.chapters,new Set(batch.ids))
+  const reusable=target==='zh-Hant'?selected.filter(c=>c.status==='completed'):[]
   const missing=batch.whole && !book.complete
   const canOpenImages=!batch.whole && selected.length===1 && status?.premium.allowed
   const imageMode=images && canOpenImages
@@ -182,8 +184,11 @@ function TranslateDialog({batch,book,status,close,done,update,openImages}:{openI
       }
       if(ctrl.signal.aborted)return
       setBusy(true)
-      const request={ engine:'standard', language:'zh-Hant', mode, ...(batch.whole?{wholeSeries:book.series.hid}:{chapterIds:selected.map(c=>c.id)}) }
+      const request={ engine:'standard', language:target, mode, ...(batch.whole?{wholeSeries:book.series.hid}:{chapterIds:selected.map(c=>c.id)}) }
       const {jobs,reused,joined}=await api<{jobs:Job[];reused:number[];joined:number[]}>('/translate',{method:'POST',body:JSON.stringify(request)})
+      writeLocal('language',target)
+      writeLocal('edition','standard')
+      writeLocal('translated',true)
       const count=jobs.length-joined.length
       done([count&&('已加入 '+count+' 話'),joined.length&&('正在處理 '+joined.length+' 話'),reused.length&&('沿用 '+reused.length+' 話現成譯文')].filter(Boolean).join('，')+'。')
     }catch(e){if(!ctrl.signal.aborted)setError(errorText(e))}
@@ -191,9 +196,10 @@ function TranslateDialog({batch,book,status,close,done,update,openImages}:{openI
   }
   return <Dialog title={batch.whole?'翻譯全套':'翻譯所選章節'} close={close} busy={busy}>
     <h3>{book.series.title}</h3>
-    <p>{missing?'會先讀取完整目錄，再翻譯未完成的章節。':'已選 '+selected.length+' 話'}{batch.whole && !missing?'，略過已完成及處理中的章節。':''}</p>
+    <p>{missing?'會先讀取完整目錄，再翻譯未完成的章節。':'已選 '+selected.length+' 話'}{batch.whole && !missing?'，沿用現成譯文。':''}</p>
     {!imageMode && !!reusable.length && <p>已有 {reusable.length} 話譯文，會直接沿用。</p>}
-    <label className="form-row">目標語言<select aria-label="目標語言" value="zh-Hant" disabled><option value="zh-Hant">繁體中文</option></select></label>
+    <LanguageSelect value={imageMode?'zh-Hant':target} change={setTarget} status={status} disabled={busy||loading||!!imageMode}/>
+    {!imageMode&&target==='zh-Hans'&&<p>沿用繁中譯文轉換字形，不會重複翻譯。</p>}
     <label className="form-row">翻譯方式<select aria-label="翻譯方式" value={imageMode?'image':'standard'} onChange={e=>setImages(e.target.value==='image')} disabled={busy||loading}><option value="standard">{status?.freeOnly?'標準翻譯（免費）':'標準翻譯'}</option>{canOpenImages&&<option value="image">{status?.premium.automatic?'圖片翻譯（Premium）':'手動合圖'}</option>}</select></label>
     {!imageMode&&<label className="form-row">翻譯品質<select value={mode} onChange={e=>setMode(e.target.value as TranslationMode)} disabled={busy||loading}><option value="fast">快速</option><option value="balanced">標準</option><option value="quality">細緻</option></select></label>}
     {!imageMode&&!status?.configured && <Message>翻譯服務暫未開放，仍可閱讀原文。</Message>}
