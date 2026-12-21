@@ -294,3 +294,48 @@ test('no background source work after stop, on stale snapshots, expired settings
   assert.equal(exhausted.pending('ab1'),false)
   assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM catalogue_usage').get()?.n,0)
 })
+
+test('track the actual source pages separately from the start shortcut, lookups and other editions',async t=>{
+  const pages:number[]=[]
+  const firstChapterUrl='/title/ab12-harbour/900-chapter-0'
+  const {books,store}=setup(t,{book:async(_hid,page=1,q)=>{
+    pages.push(page)
+    const numbers=q?[Number(q)]:page===1?[256,255,255]:page===43?[1,0]:[255,254.5,254]
+    return {...makePage(page,847),series:{...series,firstChapterUrl},
+      chapters:numbers.map((n,i)=>parseChapter(series.hid,{href:'/title/ab12-harbour/'+(page*1000+100+i+(q?90:0))+'-chapter-'+n})!)}
+  }})
+  const first=await books.load(series.hid)
+  assert.deepEqual(first.chapters.map(c=>c.number),[256,255,0])
+  assert.deepEqual(first.chapterPages,{1:[256,255]})
+  assert.equal(first.lastPage,43)
+  const early=await books.load(series.hid,43)
+  assert.equal(early.nextPage,2)
+  assert.deepEqual(early.chapterPages,{1:[256,255],43:[1,0]})
+  assert.deepEqual((await books.load(series.hid,1,'117')).chapterPages,early.chapterPages)
+  await books.load(series.hid,43)
+  assert.deepEqual(pages,[1,43,1])
+  const next=await books.load(series.hid,2)
+  assert.deepEqual(next.chapterPages?.[2],[255,254.5,254])
+  assert.equal(next.chapters.filter(c=>c.number===255).length,1)
+  assert.equal(next.complete,false)
+  assert.equal(next.nextPage,3)
+  assert.equal(books.info(series.hid)?.chapters.find(c=>c.number===117)?.id,1190)
+  assert.equal(store.getChapter(900)?.number,0)
+})
+test('legacy partial state is rebuilt without deleting pages and changed totals invalidate both ends',async t=>{
+  const {books,store}=setup(t)
+  books.record(makePage(1))
+  books.record(makePage(3))
+  store.upsertPages(203,[{width:40,height:40,url:'https://comix.ws/title/ab12/203-chapter-1#page=1'}])
+  store.db.prepare("UPDATE book_state SET catalogue=json_remove(catalogue,'$.chapterPages') WHERE hid=?").run(series.hid)
+  const legacy=books.info(series.hid)!
+  assert.equal(legacy.refreshed,0)
+  assert.equal(legacy.nextPage,1)
+  assert.equal(legacy.complete,false)
+  assert.deepEqual((await books.load(series.hid)).chapterPages,{1:[3]})
+  books.record(makePage(3))
+  const changed=books.record(makePage(1,52))
+  assert.deepEqual(changed.chapterPages,{1:[3]})
+  assert.equal(changed.loadedPages,1)
+  assert.equal(store.listPages(203).length,1)
+})

@@ -1,4 +1,4 @@
-import type { Chapter, Job } from './types'
+import type { Book, Chapter, Job } from './types'
 
 export type ChapterFilter = 'all' | 'pending' | 'completed' | 'failed'
 export function gptReady(c: Chapter): boolean {
@@ -23,6 +23,44 @@ export function filterChapters(chapters: Chapter[], filter: ChapterFilter, query
         translatedChapter(chapter))
     return matchesStatus && (!term || `${chapter.number} ${chapter.name}`.toLocaleLowerCase().includes(term))
   })
+}
+
+// A title can have several releases of one chapter, plus isolated rows from
+// searches and Start reading. Only reveal pages contiguous with the chosen end.
+export function chapterList(book:Book,ascending:boolean,filter:ChapterFilter,query:string){
+  let nextPage:number|null=null
+  let rows=book.chapters
+  if(!book.complete&&!query.trim()&&(filter==='all'||filter==='pending')){
+    const included=new Set<number>()
+    let page=ascending&&book.lastPage?book.lastPage:1
+    while(page>=1&&page<=book.lastPage&&book.chapterPages?.[page]){
+      for(const n of book.chapterPages[page])included.add(n)
+      page+=ascending?-1:1
+    }
+    nextPage=page>=1&&page<=Math.max(book.lastPage,1)?page:null
+    rows=rows.filter(c=>included.has(c.number))
+  }
+  const matching=filterChapters(rows,filter,query)
+  matching.sort((a,b)=>ascending?a.number-b.number:b.number-a.number)
+  return {matching,nextPage}
+}
+
+export async function moreChapters(initial:Book,ascending:boolean,filter:ChapterFilter,load:(page:number)=>Promise<Book>){
+  let book=initial
+  let list=chapterList(book,ascending,filter,'')
+  const count=list.matching.length
+  const visited=new Set<number>()
+  // A source page can consist entirely of alternate releases of the same
+  // chapter. On a first visit, avoid stopping on an isolated chapter 0.
+  const goal=count===0&&ascending&&filter==='all'?2:count+1
+  while(list.nextPage!==null&&list.matching.length<goal){
+    const page=list.nextPage
+    if(page<1||page>1000||visited.has(page))throw new Error('目錄未有更新，請再試。')
+    visited.add(page)
+    book=await load(page)
+    list=chapterList(book,ascending,filter,'')
+  }
+  return book
 }
 export function statusLabel(status: Chapter['status'] | Job['status']): string {
   return ({ ready: '未翻譯', queued: '等候中', translating: '翻譯中', running: '翻譯中', review: '待核對', completed: '已完成', failed: '失敗', cancelled: '已取消', needs_retranslation: '需要重譯' })[status] ?? status
