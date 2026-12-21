@@ -25,7 +25,7 @@ export function hasTranslationOutput(page: Pick<PageRow, 'translated_path' | 'tr
   return page.status === 'completed' && Boolean(page.translated_path && page.translation_json.trim())
 }
 
-function sourceImageIdentity(value: string): string {
+export function sourceImageIdentity(value: string): string {
   try {
     const url = new URL(value)
     url.hash = ''

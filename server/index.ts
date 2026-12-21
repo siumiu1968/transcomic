@@ -12,6 +12,7 @@ import { shutdownOcrWorkers } from './ocr.js'
 import { presentJobError, TranslationQueue } from './queue.js'
 import { MangaTranslator } from './translator.js'
 import { cachedOriginalPath, canUsePremium, PremiumInputError, PremiumStore } from './premium.js'
+import { ImageJobs } from './image-jobs.js'
 import type { TranslationMode } from './types.js'
 
 const app = express()
@@ -22,6 +23,7 @@ const media = new LibraryMedia(config.dataDir, store, comix)
 const translator = new MangaTranslator()
 const queue = new TranslationQueue(store, comix, translator)
 const premium = new PremiumStore(config.dataDir)
+const imageJobs = new ImageJobs(store,premium)
 const isPremiumAdmin = (request: Request) => config.authMode === 'proxy' && canUsePremium(request.headers, config.trustedHeader, config.trustedValue)
 
 app.disable('x-powered-by')
@@ -83,7 +85,7 @@ app.get('/transcomic/api/search', asyncRoute(async (request, response) => {
 }))
 
 app.get('/transcomic/api/translation-status', (request, response) => {
-  response.json({ ...getTranslationStatus(), source: getComixStatus(), premium: { allowed: isPremiumAdmin(request), mode: 'assisted', automatic: false } })
+  response.json({ ...getTranslationStatus(), source: getComixStatus(), premium: imageJobs.status(isPremiumAdmin(request)) })
 })
 
 // Premium always requires the trusted highest-admin assertion, including local auth-off mode.
@@ -94,11 +96,15 @@ app.use('/transcomic/api/premium', (request, response, next) => {
   next()
 })
 app.get('/transcomic/api/premium/chapters/:id', asyncRoute(async (request, response) => {
-  response.json({ sheets: await premium.list(parseId(request.params.id)) })
+  const chapterId = parseId(request.params.id)
+  response.json({ sheets: (await premium.list(chapterId)).filter(s=>s.provider!=='openai' || s.state==='review'),
+    jobs:imageJobs.history(chapterId), premium:imageJobs.status(true) })
 }))
-app.post('/transcomic/api/premium/prepare', asyncRoute(async (request, response) => {
-  const chapterId = Number(request.body.chapterId)
-  const positions: unknown = request.body.positions
+app.post(['/transcomic/api/premium/prepare','/transcomic/api/premium/translate'], asyncRoute(async (request, response) => {
+  const automatic = /\/translate\/?$/iu.test(request.path)
+  if (automatic && !imageJobs.status(true).automatic) { response.status(503).json({error:'未啟用自動圖片翻譯或額度已到期。'}); return }
+  const chapterId = request.body?.chapterId
+  const positions: unknown = request.body?.positions
   if (!Number.isSafeInteger(chapterId) || chapterId < 1 || !Array.isArray(positions) || positions.length < 1 || positions.length > 2 || positions.some(p => !Number.isSafeInteger(p) || p < 1) || new Set(positions).size !== positions.length) {
     response.status(400).json({ error: '每次請選擇 1 至 2 頁' }); return
   }
@@ -111,6 +117,11 @@ app.post('/transcomic/api/premium/prepare', asyncRoute(async (request, response)
     if (!page) { response.status(404).json({ error: '找不到頁面' }); return }
     const image = await media.original(chapter.id, position)
     inputs.push({ position, image })
+  }
+  if (automatic) {
+    const result = await imageJobs.start(chapterId, inputs, request.body.includeUncertain===true)
+    response.status(result.job?.status==='running'?202:200).json({...result,premium:imageJobs.status(true)})
+    return
   }
   response.status(201).json({ sheet: await premium.prepare(chapterId, inputs) })
 }))
@@ -176,7 +187,9 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
     response.status(404).json({ error: '找不到章節' })
     return
   }
-  const pages = store.listPages(chapterId).map((page) => ({
+  const rows = store.listPages(chapterId)
+  const translated = isPremiumAdmin(request) ? imageJobs.pageUrls(chapterId,rows) : undefined
+  const pages = rows.map((page) => ({
     position: page.position,
     width: page.width,
     height: page.height,
@@ -187,6 +200,7 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
     translatedUrl: hasTranslationOutput(page) && fs.existsSync(cachedOriginalPath(config.dataDir,page.translated_path) ?? '')
       ? `/transcomic/api/media/translated/${chapterId}/${page.position}`
       : null,
+    premiumUrl: translated?.get(page.position),
     needsRetranslation: page.status === 'needs_retranslation',
   }))
   response.json({ chapter, series: store.getSeries(chapter.series_hid), pages })
@@ -225,7 +239,7 @@ app.get('/transcomic/api/media/:kind/:chapterId/:position', (request, response) 
 
 app.post('/transcomic/api/translate', (request, response) => {
   if ((request.body?.engine && request.body.engine !== 'standard') || (request.body?.language && request.body.language !== 'zh-Hant')) {
-    response.status(422).json({ error:'圖片生成翻譯及其他語言暫未開放。' })
+    response.status(422).json({ error:'整話翻譯只支援標準繁體中文。圖片翻譯請在閱讀器選頁。' })
     return
   }
   const full = typeof request.body?.wholeSeries === 'string' ? books.info(request.body.wholeSeries) : undefined
@@ -264,14 +278,14 @@ app.post('/transcomic/api/translate', (request, response) => {
   response.status(202).json({ jobs })
 })
 
-app.get('/transcomic/api/jobs', (_request, response) => {
-  response.json({
-    active: (store.db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued','running')").get() as {n:number}).n,
-    items: store.listJobs(160).map((job) => ({
-      ...job,
-      error: presentJobError(job.error),
-    })),
-  })
+app.get('/transcomic/api/jobs', (request, response) => {
+  const images = isPremiumAdmin(request) ? imageJobs.recent() : []
+  const standard = store.listJobs(160).map(j=>({...j,error:presentJobError(j.error)}))
+  const busy = (s:string) => s==='running' || s==='queued'
+  const items = [...images,...standard].sort((a,b)=>Number(busy(b.status))-Number(busy(a.status)) ||
+    (busy(a.status) ? a.created_at.localeCompare(b.created_at) : b.created_at.localeCompare(a.created_at)))
+  const active = (store.db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued','running')").get() as {n:number}).n
+  response.json({ active:active+images.filter(j=>busy(j.status)).length,items:items.slice(0,160) })
 })
 
 app.post('/transcomic/api/jobs/:id/cancel', (request, response) => {
@@ -318,7 +332,7 @@ function shutdown(): Promise<void> {
     const closeServer = new Promise<void>((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve())
     })
-    await Promise.all([closeServer, queue.stop()])
+    await Promise.all([closeServer, queue.stop(), imageJobs.stop()])
     await shutdownOcrWorkers()
     await comix.close()
     store.db.close()

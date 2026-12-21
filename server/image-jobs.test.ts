@@ -1,0 +1,144 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test, {type TestContext} from 'node:test'
+import sharp from 'sharp'
+import { Store } from './db.js'
+import { editImage, imageSettings, imageModel } from './image-api.js'
+import { ImageJobs } from './image-jobs.js'
+import { type OcrDetection } from './ocr.js'
+import { PremiumStore } from './premium.js'
+
+const fake = { TRANSCOMIC_IMAGE_API_KEY:'unit-test-only', TRANSCOMIC_IMAGE_UNTIL:'2099-03-01T00:00:00Z',TRANSCOMIC_IMAGE_MAX_REQUESTS:'1' }
+const opts = imageSettings(fake)!
+const none = async ():Promise<OcrDetection> => ({words:[],successfulEngines:['tesseract'],failedEngines:[]})
+const text = async ():Promise<OcrDetection> => ({...await none(),words:[{
+  line:'1',x:200,y:190,width:225,height:40,engine:'rapidocr',text:'Where is the station?',confidence:97,
+}]})
+const source = (position:number) => ({width:920,height:1210,url:'https://example.org/'+position+'.webp'})
+async function fixture(t:TestContext) {
+  const dir = mkdtempSync(path.join(os.tmpdir(),'tc-image-test-'))
+  const store=new Store(dir), sheets=new PremiumStore(dir)
+  t.after(()=>{store.db.close();rmSync(dir,{recursive:true,force:true})})
+  store.upsertSeries({hid:'test',title:'Test',altTitles:[],url:'/title/test',type:'manga',originalLanguage:'en',status:'releasing',poster:{},latestChapter:1})
+  store.upsertChapters('test',[{id:101,number:1,mangaId:10,volume:1,name:'',language:'en',url:'/test/1'}])
+  store.upsertPages(101,[source(1),source(2),source(3)])
+  store.updatePage(101,1,{translated_path:'kept.webp',translation_json:'{"regions":[]}',status:'completed'})
+  const image=await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="920" height="1210"><rect width="100%" height="100%" fill="#fff"/><text x="200" y="200" font-size="22">Where is the station?</text><circle cx="500" cy="750" r="290" fill="#e33"/></svg>')).png().toBuffer()
+  return {store,sheets,page:{position:1,image},other:{position:2,image}}
+}
+
+test('image credentials require an explicit limit and expiry, never a standard backend key',async t=>{
+  assert.ok(opts)
+  for (const bad of [{TRANSCOMIC_IMAGE_MAX_REQUESTS:'0'},{TRANSCOMIC_IMAGE_MAX_REQUESTS:'bad'},
+    {TRANSCOMIC_IMAGE_API_KEY:'',OPENAI_API_KEY:'test'},{TRANSCOMIC_IMAGE_UNTIL:'2099-02-31T00:00:00Z'},{TRANSCOMIC_IMAGE_UNTIL:''}]) {
+    assert.equal(imageSettings({...fake,...bad}),undefined)
+  }
+  const {store,sheets,page}=await fixture(t)
+  const expired=new ImageJobs(store,sheets,{...opts,end:0})
+  assert.equal(expired.status(true).automatic,false)
+  assert.equal(new ImageJobs(store,sheets,opts).status(false).automatic,false)
+  await assert.rejects(expired.start(101,[page]),/到期/)
+  assert.equal(expired.history(101).length,0)
+})
+
+test('single edit respects the exact API boundary, retains token counts, splits, deduplicates and keeps free output',async t=>{
+  const {store,sheets,page,other}=await fixture(t)
+  let calls=0, release=()=>{}
+  const pause=new Promise<void>(resolve=>{release=resolve})
+  const jobs=new ImageJobs(store,sheets,opts,async(s,src,key)=>editImage(s,src,key,async(url,init)=>{
+    calls++
+    assert.equal(url,'https://api.openai.com/v1/images/edits')
+    assert.equal(init?.redirect,'error')
+    assert.equal(new Headers(init?.headers).get('Authorization'),'Bearer '+fake.TRANSCOMIC_IMAGE_API_KEY)
+    const form=init?.body as FormData
+    assert.equal(form.get('model'),imageModel)
+    assert.equal(form.get('n'),'1')
+    assert.equal(form.get('size'),s.width+'x'+s.height)
+    assert.equal(form.get('quality'),'high')
+    assert.equal(form.get('prompt'),s.prompt)
+    assert.equal((form.get('image') as Blob).size,src.length)
+    await pause
+    return Response.json({data:[{b64_json:src.toString('base64')}],usage:{input_tokens:830,output_tokens:946}})
+  }),text)
+  const r=await jobs.start(101,[other,page])
+  assert.equal(r.job?.status,'running')
+  assert.equal(jobs.status(true).remaining,0)
+  assert.equal(jobs.pageUrls(101,store.listPages(101)).size,0)
+  assert.deepEqual((await jobs.start(101,[page])).reused,[1])
+  release()
+  await jobs.stop()
+  const [job]=jobs.history(101)
+  assert.equal(job.status,'completed')
+  assert.equal(job.inputTokens,830)
+  assert.equal(job.outputTokens,946)
+  assert.equal(jobs.recent()[0].engine,'image')
+  assert.equal(jobs.pageUrls(101,store.listPages(101)).size,2)
+  assert.equal(store.listPages(101)[0].translated_path,'kept.webp')
+  assert.equal(JSON.stringify([jobs.recent(),job,jobs.status(true)]).includes(opts.key),false)
+  const restarted=new ImageJobs(store,sheets,opts,async()=>{calls++;throw Error('no retry')},text)
+  assert.deepEqual((await restarted.start(101,[page,other])).reused,[1,2])
+  assert.equal(calls,1)
+  await assert.rejects(restarted.start(101,[{...other,position:3}]),/次數已用完/)
+  store.upsertPages(101,[source(77),source(2)])
+  assert.equal(restarted.pageUrls(101,store.listPages(101)).has(1),false)
+  assert.equal(restarted.pageUrls(101,store.listPages(101)).has(2),true)
+})
+
+test('blank and ambiguous pages spend nothing. Mixed batches preserve the exact page numbers',async t=>{
+  const {store,sheets,page}=await fixture(t)
+  const blank={position:2,image:await sharp({create:{width:1280,height:23,channels:3,background:'white'}}).png().toBuffer()}
+  let calls=0
+  const jobs=new ImageJobs(store,sheets,opts,async(_s,image)=>{calls++;return {image}},none)
+  const check=await jobs.start(101,[blank,page])
+  assert.deepEqual(check.uncertain,[1])
+  assert.deepEqual(check.skipped,[2])
+  assert.deepEqual((await jobs.start(101,[blank],true)).skipped,[2])
+  assert.equal(jobs.status(true).remaining,1)
+  assert.equal(calls,0)
+  const r=await jobs.start(101,[blank,page],true)
+  await jobs.stop()
+  assert.equal(calls,1)
+  assert.deepEqual(r.job?.positions,[1])
+  assert.deepEqual(r.skipped,[2])
+  assert.equal(jobs.history(101)[0].status,'completed')
+})
+
+test('wrong-size result and upstream failures never overwrite an original, leak details or auto-retry',async t=>{
+  const {store,sheets,page}=await fixture(t)
+  const badImage=await sharp({create:{width:128,height:200,channels:3,background:'red'}}).png().toBuffer()
+  const before=store.listPages(101)
+  let calls=0
+  for (const kind of ['size','quota','redirect','noimage','invalid']) {
+    const jobs=new ImageJobs(store,sheets,{...opts,limit:5},async(s,src,key)=>editImage(s,src,key,async()=>{
+      calls++
+      if (kind==='quota') return Response.json({error:{message:'secret message',code:'insufficient_quota'}},{status:429})
+      if (kind==='redirect') throw Error('secret connection')
+      if (kind==='noimage') return Response.json({data:[{url:'https://example.org/secret'}]})
+      if (kind==='invalid') return Response.json({data:[{b64_json:'iVBORw0KGgoAAA'}]})
+      return Response.json({data:[{b64_json:badImage.toString('base64')}]})
+    }),text)
+    await jobs.start(101,[page])
+    await jobs.stop()
+    const j=jobs.history(101)[0]
+    assert.equal(j.status,'failed')
+    assert.ok(j.error&&!j.error.includes('secret'))
+    if(kind==='quota')assert.match(j.error,/額度不足/)
+    if(kind==='size')assert.match(j.error,/圖片必須維持/)
+    assert.equal(jobs.pageUrls(101,store.listPages(101)).size,0)
+    await assert.rejects(sheets.image(j.id,'result',1))
+  }
+  assert.equal(calls,5)
+  assert.deepEqual(store.listPages(101),before)
+})
+
+test('restart never replays an interrupted operation or releases a possibly billed slot',async t=>{
+  const {store,sheets,page}=await fixture(t)
+  new ImageJobs(store,sheets,opts)
+  store.db.prepare("INSERT INTO premium_edits(id,chapter_id,pages,status,budget_until) VALUES ('lost',101,'[]','running',?)").run(opts.until)
+  const after=new ImageJobs(store,sheets,opts,async()=>{throw Error('no network')},text)
+  assert.equal(after.history(101)[0].status,'failed')
+  assert.equal(after.status(true).remaining,0)
+  await assert.rejects(after.start(101,[page]),/次數已用完/)
+})
