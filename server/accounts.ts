@@ -30,6 +30,7 @@ export class Shelf {
       CREATE TABLE IF NOT EXISTS favorites(hid TEXT PRIMARY KEY,saved_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS reading(hid TEXT PRIMARY KEY,id INTEGER NOT NULL,page INTEGER NOT NULL,time INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,owner INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS reused_chapters(chapter_id INTEGER PRIMARY KEY,used_at TEXT NOT NULL);
     `)
   }
 
@@ -60,6 +61,21 @@ export class Shelf {
   }
   follow(id:string,owner:boolean){
     this.db.prepare('INSERT OR IGNORE INTO history VALUES(?,?)').run(id,Number(owner))
+  }
+  recordBatch(submitted:number[],reused:number[]){
+    if(!submitted.length&&!reused.length)return
+    this.db.exec('BEGIN IMMEDIATE')
+    try{
+      const remove=this.db.prepare('DELETE FROM reused_chapters WHERE chapter_id=?')
+      const use=this.db.prepare('INSERT OR REPLACE INTO reused_chapters VALUES (?,?)')
+      const time=new Date().toISOString()
+      for(const id of submitted)remove.run(id)
+      for(const id of reused)use.run(id,time)
+      this.db.exec('COMMIT')
+    }catch(error){this.db.exec('ROLLBACK');throw error}
+  }
+  reused(){
+    return this.db.prepare('SELECT * FROM reused_chapters ORDER BY used_at DESC').all() as {chapter_id:number;used_at:string}[]
   }
   history(){
     return new Map((this.db.prepare('SELECT id,owner FROM history ORDER BY rowid DESC').all() as {id:string;owner:number}[])

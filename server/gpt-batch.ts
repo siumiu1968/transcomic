@@ -14,7 +14,7 @@ import type { PageNote, PageRow } from './types.js'
 type Status='queued'|'running'|'failed'|'review'|'cancelled'|'completed'
 interface Job {
   id:string;chapter_id:number;status:Status;current_page:number;total_pages:number;error:string
-  created_at:string;reused_pages:number;skipped_pages:number;generated:number;printed:number
+  created_at:string;retranslate:number;reused_pages:number;skipped_pages:number;generated:number;printed:number
 }
 interface Saved {
   chapter_id:number;position:number;source:string;file:string;notes:string;job_id:string
@@ -31,7 +31,8 @@ function notes(lines:string[]):PageNote[]{
     return {source:'',position:body.length?label.slice(0,18):'音效',translation:(body.length?body.join('・'):s).slice(0,360)}
   })
 }
-type Context={job:Job;hid:string;number:number;terms:[string,string][];sources:Map<number,string>;warnings:Set<string>}
+type Context={job:Job;hid:string;number:number;terms:[string,string][];sources:Map<number,string>;warnings:Set<string>;
+  revision?:{pages:Map<number,Saved>;scripts:Map<number,Lettering>}}
 const interrupted='處理中斷，已保留已完成的頁面。'
 
 export class GptBatch {
@@ -67,15 +68,31 @@ export class GptBatch {
         PRIMARY KEY(chapter_id,position));
       UPDATE gpt_jobs SET status='failed',error='${interrupted}' WHERE status IN ('queued','running');
     `)
+    if(!store.db.prepare("SELECT 1 FROM pragma_table_info('gpt_jobs') WHERE name='retranslate'").get())
+      store.db.exec('ALTER TABLE gpt_jobs ADD COLUMN retranslate INTEGER NOT NULL DEFAULT 0')
   }
 
-  recent(ids:Map<string,boolean>){
+  recent(ids:Map<string,boolean>,limit=160){
     if(!ids.size)return []
     const rows=this.store.db.prepare(`SELECT j.*,c.series_hid,s.title AS series_title,c.number AS chapter_number
       FROM gpt_jobs j JOIN chapters c ON j.chapter_id=c.id JOIN series s ON c.series_hid=s.hid
-      WHERE j.id IN (SELECT value FROM json_each(?)) ORDER BY j.rowid DESC LIMIT 160`)
-      .all(JSON.stringify([...ids.keys()])) as unknown as (Job & {series_hid:string;series_title:string;chapter_number:number})[]
+      WHERE j.id IN (SELECT value FROM json_each(?)) ORDER BY j.rowid DESC LIMIT ?`)
+      .all(JSON.stringify([...ids.keys()]),limit) as unknown as (Job & {series_hid:string;series_title:string;chapter_number:number})[]
     return rows.map(j=>({...j,engine:'gpt' as const,model:imageModel,canCancel:ids.get(j.id)}))
+  }
+
+  // Accounts may explicitly adopt a shared edition without running a model.
+  // Keep this distinct from job ownership, charges and another account's history.
+  adopted(rows:{chapter_id:number;used_at:string}[]){
+    return rows.flatMap(({chapter_id,used_at})=>{
+      const chapter=this.store.getChapter(chapter_id)
+      if(!chapter||!this.complete(chapter_id))return []
+      return [{id:'shared-'+chapter_id,chapter_id,series_hid:chapter.series_hid,
+        series_title:this.store.getSeries(chapter.series_hid)!.title,chapter_number:chapter.number,
+        status:'completed' as const,engine:'gpt' as const,model:imageModel,canCancel:false,
+        current_page:chapter.page_count,total_pages:chapter.page_count,reused_pages:chapter.page_count,
+        created_at:used_at,error:''}]
+    })
   }
 
   private records(id:number,rows:PageRow[]) {
@@ -112,13 +129,13 @@ export class GptBatch {
     for(const {chapter_id:id} of ids)out.set(id,this.records(id,this.store.listPages(id)).size)
     return out
   }
-  private complete(id:number) {
+  complete(id:number) {
     const count=this.store.db.prepare('SELECT page_count AS n FROM chapters WHERE id=?').get(id) as {n:number}
     const pages=this.store.listPages(id)
-    return count.n>0&&pages.length===count.n&&pages.every((p,i)=>p.position===i+1)&&this.records(id,pages).size===count.n
+    return !!count&&count.n>0&&pages.length===count.n&&pages.every((p,i)=>p.position===i+1)&&this.records(id,pages).size===count.n
   }
 
-  enqueue(ids:number[]) {
+  enqueue(ids:number[],retranslate=false) {
     const unique=[...new Set(ids)]
     if(this.closed||!unique.length||unique.length>5000||unique.some(n=>!Number.isSafeInteger(n)||n<1||!this.store.getChapter(n)))
       throw new PremiumInputError('請核對章節後再試。')
@@ -126,17 +143,18 @@ export class GptBatch {
     for(const chapter of unique){
       const current=this.store.db.prepare("SELECT * FROM gpt_jobs WHERE chapter_id=? AND status IN ('queued','running')").get(chapter) as unknown as Job|undefined
       if(current){jobs.push(current);joined.push(chapter);continue}
-      if(this.complete(chapter)){reused.push(chapter);continue}
+      if(!retranslate&&this.complete(chapter)){reused.push(chapter);continue}
+      const replace=retranslate&&this.records(chapter,this.store.listPages(chapter)).size>0
       const quota=this.images.status(true)
       if(!this.settings||!quota.automatic||quota.remaining===0||(quota.editsRemaining===0&&
-        !this.store.db.prepare('SELECT 1 FROM gpt_drafts WHERE chapter_id=?').get(chapter)))throw new PremiumInputError('GPT 本期額度已用完或尚未啟用。')
+        (replace||!this.store.db.prepare('SELECT 1 FROM gpt_drafts WHERE chapter_id=?').get(chapter))))throw new PremiumInputError('GPT 本期額度已用完或尚未啟用。')
       fresh.push({id:randomUUID(),chapter_id:chapter,status:'queued',created_at:new Date().toISOString(),error:'',
-        total_pages:0,current_page:0,skipped_pages:0,reused_pages:0,generated:0,printed:0})
+        total_pages:this.store.getChapter(chapter)!.page_count,retranslate:Number(replace),current_page:0,skipped_pages:0,reused_pages:0,generated:0,printed:0})
     }
-    const insert=this.store.db.prepare("INSERT INTO gpt_jobs(id,chapter_id,status) VALUES(?,?,'queued')")
+    const insert=this.store.db.prepare("INSERT INTO gpt_jobs(id,chapter_id,status,retranslate,total_pages,created_at) VALUES(?,?,'queued',?,?,?)")
     this.store.db.exec('BEGIN IMMEDIATE')
     try{
-      for(const j of fresh)insert.run(j.id,j.chapter_id)
+      for(const j of fresh)insert.run(j.id,j.chapter_id,j.retranslate,j.total_pages,j.created_at)
       this.store.db.exec('COMMIT')
     }catch(e){this.store.db.exec('ROLLBACK');throw e}
     fresh.sort((a,b)=>this.store.getChapter(a.chapter_id)!.number-this.store.getChapter(b.chapter_id)!.number)
@@ -189,6 +207,7 @@ export class GptBatch {
   }
   private async save(c:Context,p:DirectPage,notes:PageNote[],image?:Buffer){
     const j=c.job,id=j.chapter_id,n=p.position
+    this.check(j)
     const file=image?'premium-books/'+id+'/'+j.id+'-'+n+'.png':''
     if(image){
       const dest=path.join(this.root,file)
@@ -199,15 +218,53 @@ export class GptBatch {
     const source=c.sources.get(n)!
     const row=this.store.listPages(id).find(r=>r.position===n)
     if(!row||source!==identity(row))throw new PremiumInputError('原圖已變更，請重新載入。')
-    this.store.db.prepare('INSERT OR REPLACE INTO gpt_pages(chapter_id,position,source,file,notes,job_id) VALUES(?,?,?,?,?,?)')
-      .run(id,n,source,file,JSON.stringify(notes),j.id)
+    this.check(j)
+    if(c.revision&&!image&&this.store.db.prepare("SELECT 1 FROM gpt_pages WHERE chapter_id=? AND position=? AND source=? AND file<>''").get(id,n,source)){
+      c.warnings.add('第 '+n+' 頁')
+      return
+    }
+    const record={chapter_id:id,position:n,source,file,notes:JSON.stringify(notes),job_id:j.id}
+    if(c.revision)c.revision.pages.set(n,record)
+    else this.publishPage(record)
     j.current_page++;if(p.blank)j.skipped_pages++
-    this.store.db.prepare('DELETE FROM gpt_review WHERE chapter_id=? AND position=?').run(id,n)
     if(image)j.generated++
     else if(notes.length)j.printed++
     else if(!p.blank)j.skipped_pages++
     this.update(j)
   }
+  private publishPage(r:Saved){
+    this.store.db.prepare('INSERT OR REPLACE INTO gpt_pages(chapter_id,position,source,file,notes,job_id) VALUES(?,?,?,?,?,?)')
+      .run(r.chapter_id,r.position,r.source,r.file,r.notes,r.job_id)
+    this.store.db.prepare('DELETE FROM gpt_review WHERE chapter_id=? AND position=?').run(r.chapter_id,r.position)
+  }
+
+  // An explicit redo has its own files. Publish pages and their dialogue together
+  // only after the entire chapter passes review and still matches the originals.
+  private publishRevision(c:Context) {
+    const {revision,job}=c
+    if(!revision)return
+    this.check(job)
+    const rows=this.store.listPages(job.chapter_id)
+    if(rows.length!==job.total_pages||rows.some(p=>revision.pages.get(p.position)?.source!==identity(p)))
+      throw new PremiumInputError('原圖已變更，已保留原有譯文。')
+    const db=this.store.db
+    db.exec('BEGIN IMMEDIATE')
+    try{
+      db.prepare('DELETE FROM gpt_scripts WHERE chapter_id=?').run(job.chapter_id)
+      const write=db.prepare('INSERT INTO gpt_scripts(chapter_id,position,source,content) VALUES(?,?,?,?)')
+      for(const page of revision.pages.values()){
+        this.publishPage(page)
+        const script=revision.scripts.get(page.position)
+        if(script)write.run(job.chapter_id,page.position,page.source,JSON.stringify(script))
+      }
+      db.prepare('DELETE FROM gpt_drafts WHERE chapter_id=?').run(job.chapter_id)
+      if(!this.complete(job.chapter_id))throw new PremiumInputError('未能核對新譯文，已保留原有譯文。')
+      job.status='completed'
+      this.update(job)
+      db.exec('COMMIT')
+    }catch(error){db.exec('ROLLBACK');throw error}
+  }
+
   private async guide(c:Context):Promise<Story>{
     const saved=this.store.db.prepare('SELECT content FROM gpt_story WHERE hid=?').get(c.hid) as {content:string}|undefined
     if(saved)return JSON.parse(saved.content)
@@ -224,15 +281,18 @@ export class GptBatch {
 
   private async createGuide(c:Context){
     const book=this.store.getSeries(c.hid)!
-    const available=await this.source.opening?.(c.hid)??this.store.listChapters(c.hid)
-    const chapters=[...new Map(available.map(ch=>[ch.number,ch])).values()]
-      .sort((a,b)=>a.number-b.number).slice(0,3)
+    const available=await this.source.opening?.(c.hid).catch(()=>{
+      this.check(c.job)
+      return this.store.listChapters(c.hid)
+    })??this.store.listChapters(c.hid)
+    const ordered=[...new Map(available.map(ch=>[ch.number,ch])).values()].sort((a,b)=>a.number-b.number)
+    const chapters=(ordered.some(ch=>ch.number===1)?ordered.filter(ch=>ch.number>=1):ordered).slice(0,3)
     const previews:ChapterPreview[]=[]
-    for(const chapter of chapters){
+    const read=async(chapter:{id:number;number:number})=>{
       this.check(c.job)
       await this.source.prepare(chapter.id)
       const pages=this.store.listPages(chapter.id)
-      if(!pages.length)continue
+      if(!pages.length)return
       // Sample exceptionally long chapters across the entire story rather than
       // sending hundreds of vertical strip fragments to the context model.
       const positions=pages.length<=36?pages.map(p=>p.position)
@@ -243,16 +303,23 @@ export class GptBatch {
       })
       if(preview.images.length)previews.push(preview)
     }
+    // A missing opening chapter must not block a cached chapter. A later
+    // chapter's local context never becomes the book's permanent opening.
+    for(const chapter of chapters){
+      try{await read(chapter)}catch{this.check(c.job)}
+    }
+    const opening=previews.length>0&&previews[0].number===chapters[0].number&&chapters[0].number<=1
+    if(!previews.length)await read({id:c.job.chapter_id,number:c.number})
     if(!previews.length)return {summary:'',terms:[],chapters:[]}
     const guide=await this.call(c.job,dialogueModel,key=>this.model.readStory(book.title,book.synopsis??'',previews,c.terms,key))
     this.check(c.job)
-    this.store.db.prepare('INSERT OR IGNORE INTO gpt_story(hid,content) VALUES (?,?)').run(c.hid,JSON.stringify(guide.story))
+    if(opening)this.store.db.prepare('INSERT OR IGNORE INTO gpt_story(hid,content) VALUES (?,?)').run(c.hid,JSON.stringify(guide.story))
     return guide.story
   }
 
   // Only already translated, still current source pages can supply earlier choices.
   private before(c:Context,story:Story,position:number):StoryContext{
-    const prior=`SELECT s.content,s.source,p.source_url,p.scramble,p.width,p.height
+    const prior=`SELECT s.content,s.source,s.chapter_id,s.position,p.source_url,p.scramble,p.width,p.height
       FROM gpt_scripts s JOIN chapters ch ON ch.id=s.chapter_id
       JOIN pages p ON p.chapter_id=s.chapter_id AND p.position=s.position
       WHERE ch.series_hid=? AND (ch.number<? OR (ch.id=? AND s.position<?))
@@ -260,7 +327,8 @@ export class GptBatch {
     const select=(order:string)=>{
       const rows=this.store.db.prepare(prior+order)
         .all(c.hid,c.number,c.job.chapter_id,position) as unknown as (PageRow & {content:string;source:string})[]
-      return rows.filter(p=>p.source===identity(p)).map(p=>JSON.parse(p.content) as Lettering)
+      return rows.filter(p=>p.source===identity(p)).map(p=>
+        (p.chapter_id===c.job.chapter_id&&c.revision?.scripts.get(p.position))||JSON.parse(p.content) as Lettering)
     }
     const history=select('ORDER BY ch.number DESC,s.position DESC LIMIT 96').reverse()
     // Retain foundational choices when the current volume has moved beyond the recent window.
@@ -282,7 +350,7 @@ export class GptBatch {
     const story=await this.guide(c)
     const context=this.before(c,story,panels[0].position)
     const scripts=new Map<number,Lettering>()
-    for(const p of panels){
+    if(!c.revision)for(const p of panels){
       const saved=this.store.db.prepare('SELECT content FROM gpt_scripts WHERE chapter_id=? AND position=? AND source=?')
         .get(job.chapter_id,p.position,c.sources.get(p.position)!) as {content:string}|undefined
       if(saved)scripts.set(p.position,JSON.parse(saved.content))
@@ -304,7 +372,10 @@ export class GptBatch {
           if(row.position!==page.position)throw new PremiumInputError('校對頁碼不符。')
         }
         scripts.set(row.position,row)
-        if(row.kind!=='unclear')save.run(job.chapter_id,row.position,c.sources.get(row.position)!,JSON.stringify(row))
+        if(row.kind!=='unclear'){
+          if(c.revision)c.revision.scripts.set(row.position,row)
+          else save.run(job.chapter_id,row.position,c.sources.get(row.position)!,JSON.stringify(row))
+        }
       }
     }
     const rows=panels.map(p=>scripts.get(p.position)!)
@@ -337,6 +408,7 @@ export class GptBatch {
     const file=(key:string,n:number)=>path.join(drafts,key+'-'+n+'.png')
     const saved=this.store.db.prepare('SELECT job_id FROM gpt_drafts WHERE chapter_id=? AND position=? AND source=?')
     const staged=edit.map(p=>{
+      if(c.revision)return ''
       const key=(saved.get(id,p.position,c.sources.get(p.position)!) as {job_id:string}|undefined)?.job_id
       return key&&/^[a-f0-9-]{36}$/.test(key)&&fs.existsSync(file(key,p.position))?file(key,p.position):''
     })
@@ -357,7 +429,7 @@ export class GptBatch {
         for(const [i,page] of fresh.entries()){
           const name=file(job.id,page.position)
           await fs.promises.writeFile(name,output[i],{mode:0o600})
-          this.store.db.prepare('INSERT OR REPLACE INTO gpt_drafts(chapter_id,position,source,job_id) VALUES(?,?,?,?)')
+          if(!c.revision)this.store.db.prepare('INSERT OR REPLACE INTO gpt_drafts(chapter_id,position,source,job_id) VALUES(?,?,?,?)')
             .run(id,page.position,c.sources.get(page.position)!,job.id)
           staged[edit.indexOf(page)]=name
         }
@@ -379,9 +451,10 @@ export class GptBatch {
         if(row.position!==p.position)throw new PremiumInputError('校對頁碼不符。')
         if(row.kind!=='letter'||!row.lines.length){
           c.warnings.add('第 '+p.position+' 頁')
-          this.store.db.prepare('DELETE FROM gpt_scripts WHERE chapter_id=? AND position=?').run(id,p.position)
+          if(!c.revision)this.store.db.prepare('DELETE FROM gpt_scripts WHERE chapter_id=? AND position=?').run(id,p.position)
         }else{
-          this.store.db.prepare('UPDATE gpt_scripts SET content=? WHERE chapter_id=? AND position=? AND source=?')
+          if(c.revision)c.revision.scripts.set(p.position,row)
+          else this.store.db.prepare('UPDATE gpt_scripts SET content=? WHERE chapter_id=? AND position=? AND source=?')
             .run(JSON.stringify(row),id,p.position,c.sources.get(p.position)!)
           // Retry only a confirmed visual error, once, starting from the untouched page.
           const status=this.images.status(true)
@@ -395,17 +468,20 @@ export class GptBatch {
             issue=review.pages[0].problem.trim().slice(0,350)
             if(!issue){edited[i]=corrected;effects=review.pages[0].notes}
           }
-          if(issue)await this.save(c,p,notes([...row.lines,...row.effects]))
+          if(issue){
+            if(c.revision)c.warnings.add('第 '+p.position+' 頁')
+            else await this.save(c,p,notes([...row.lines,...row.effects]))
+          }
         }
       }
       if(issue){
-        this.store.db.prepare('INSERT OR REPLACE INTO gpt_review(chapter_id,position,source,feedback) VALUES(?,?,?,?)')
+        if(!c.revision)this.store.db.prepare('INSERT OR REPLACE INTO gpt_review(chapter_id,position,source,feedback) VALUES(?,?,?,?)')
           .run(id,p.position,c.sources.get(p.position)!,issue)
       }else{
         await this.save(c,p,notes((row.effects.length?row.effects:effects).slice(0,5)),edited[i])
       }
       await fs.promises.unlink(paths[i]).catch(()=>{})
-      this.store.db.prepare('DELETE FROM gpt_drafts WHERE chapter_id=? AND position=?').run(id,p.position)
+      if(!c.revision)this.store.db.prepare('DELETE FROM gpt_drafts WHERE chapter_id=? AND position=?').run(id,p.position)
     }
   }
 
@@ -423,13 +499,14 @@ export class GptBatch {
       const chapter=this.store.getChapter(id)!
       const rows=this.store.listPages(id)
       if(!rows.length||rows.length!==chapter.page_count||rows.some((p,i)=>p.position!==i+1))throw new PremiumInputError('無法核對章節頁數。')
-      const cache=this.records(id,rows)
+      const cache=job.retranslate?new Map():this.records(id,rows)
       const hid=chapter.series_hid
       const editorial=await editionTerms(this.root,hid)
       const terms:[string,string][]=[...editorial['zh-Hant']??[],...this.store.seriesMemory(hid)]
         .filter(t=>t.category!=='voice'&&!!t.translation).slice(0,30).map(t=>[t.source,t.translation])
       const c:Context={job,hid,number:chapter.number,terms,
-        sources:new Map(rows.map(r=>[r.position,identity(r)])),warnings:new Set()}
+        sources:new Map(rows.map(r=>[r.position,identity(r)])),warnings:new Set(),
+        revision:job.retranslate?{pages:new Map(),scripts:new Map()}:undefined}
       job.total_pages=rows.length;job.reused_pages=job.current_page=cache.size;this.update(job)
       const todo=rows.filter(p=>!cache.has(p.position))
       let group:DirectPage[]=[]
@@ -456,13 +533,26 @@ export class GptBatch {
       await Promise.all(running)
       if(failure)throw failure
       this.check(job)
+      if(c.revision&&!c.warnings.size)this.publishRevision(c)
       job.status=c.warnings.size||!this.complete(id)?'review':'completed'
       job.error=c.warnings.size?[...c.warnings].join('、').slice(0,210)+' 未通過校對，保留原頁。重新翻譯只會處理未完成的頁面。':''
     }catch(e){
       await Promise.all(running)
       job.status=this.cancelled.has(job.id)?'cancelled':'failed'
       job.error=job.status==='cancelled'?'':e instanceof PremiumInputError?e.message:'暫時無法處理這一話，已保留完成的頁面。'
-    }finally{this.update(job)}
+    }finally{
+      if(job.retranslate){
+        if(job.status!=='completed'&&job.status!=='cancelled')job.error=(job.status==='review'?'新譯文未通過校對。':job.error)+' 已保留原有譯文。'
+        const folders=job.status==='completed'?['premium-drafts']:['premium-books','premium-drafts']
+        for(const folder of folders){
+          const dir=path.join(this.root,folder,String(job.chapter_id))
+          for(const f of await fs.promises.readdir(dir).catch(()=>[])){
+            if(f.startsWith(job.id+'-'))await fs.promises.unlink(path.join(dir,f)).catch(()=>{})
+          }
+        }
+      }
+      this.update(job)
+    }
   }
 
   cancel(id:string){

@@ -87,7 +87,7 @@ export default function App() {
     const poll=async()=>{
       let delay=25_000
       try {
-        const data=await api<{items:Job[];active?:number}>('/jobs',{signal:c.signal})
+        const data=await api<{items:Job[];active?:number}>('/jobs'+(route.area==='jobs'&&!route.book?'?full=1':''),{signal:c.signal})
         if(c.signal.aborted)return
         setJobs(data.items)
         const count=data.active??data.items.filter(j=>j.status==='queued'||j.status==='running').length
@@ -98,7 +98,7 @@ export default function App() {
     }
     void poll()
     return()=>{c.abort();clearTimeout(timer)}
-  },[route.area,version])
+  },[route.area,route.book,version])
 
   return <div ref={root} onClickCapture={remember} className={'tc '+(dark?'dark ':'light ')+'standalone'} data-keyboard={keyboard?'true':'false'}>
     {loading&&!error?<div className="empty" role="status">載入書庫中…</div>:route.read?<Reader key={route.read} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:

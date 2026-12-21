@@ -6,8 +6,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProp
 import { ArrowLeft, BookOpen, ChevronLeft, ChevronRight, Columns2, Expand, GalleryVerticalEnd, ImageIcon, ImageOff, Languages, LayoutGrid, LoaderCircle, Minimize2, Settings2, ZoomIn, ZoomOut } from 'lucide-react'
 import { api, errorText, readingMarks, readLocal, saveMark, writeLocal } from './api'
 import { Segments, Back, Dialog, IconButton, Loading, Message } from './Shared'
-import { labels, preferredLanguage } from './languages'
-import { LanguageSelect } from './LanguageSelect'
+import { TranslationDialog } from './TranslationDialog'
 import { Studio } from './Studio'
 import type { Book, ChapterData, Go, ReaderPage, Route, Status } from './types'
 
@@ -44,10 +43,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const [reload,setReload]=useState(0)
   const [layout,setLayout]=useState<Layout>(()=>readLocal<Layout>('layout','long'))
   const [rtl,setRtl]=useState(()=>readLocal('rtl',true))
-  const [language,setLanguage]=useState(()=>route.imagePage?'zh-Hant' as const:preferredLanguage())
-  const [target,setTarget]=useState(preferredLanguage)
-  const [translated,setTranslated]=useState(()=>readLocal('translated',false))
-  const [edition,setEdition]=useState<'standard'|'image'>(()=>route.imagePage?'image':readLocal('edition','standard'))
+  const [translated,setTranslated]=useState(()=>readLocal('translated',true))
   const [zoom,setZoom]=useState(1)
   const [current,setCurrent]=useState(()=>Math.max(0,(route.imagePage??readingMarks().find(m=>m.id===chapterId)?.page??1)-1))
   const [requestedModal,setModal]=useState<Modal>(route.imagePage?'studio':'')
@@ -56,8 +52,6 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const [clean,setClean]=useState(false)
   const [ready,setReady]=useState(new Set<number>())
   const [notice,setNotice]=useState('')
-  const [submitting,setSubmitting]=useState(false)
-  const [gpt,setGpt]=useState(false)
   const root=useRef<HTMLDivElement>(null), view=useRef<HTMLDivElement>(null)
   const pointer=useRef<{x:number;y:number;left:number;top:number;drag:boolean}|null>(null)
   const tap=useRef<{x:number;y:number;timer:number}|null>(null)
@@ -68,15 +62,11 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const pageCount=data?.pages.length??0
   const spread=readingWindow(data?.pages??[],current,layout==='double')
   const atStart=spread.first===0,atEnd=spread.after>=pageCount
-  const standard=!!data?.pages.some(p=>p.translatedUrl)
-  const images=!!status?.premium.allowed&&!!data?.pages.some(p=>p.premiumUrl)
-  const useImages=images&&(edition==='image'||!standard)
-  const any=standard||images
+  const any=!!status?.premium.allowed&&!!data?.pages.some(p=>p.premiumUrl)
   const showTranslation=translated&&any
   const viewImage=(page:number,urls:Record<number,string>)=>{
     setData(d=>d&&({...d,pages:d.pages.map(p=>urls[p.position]?{...p,premiumUrl:urls[p.position]}:p)}))
-    setLanguage('zh-Hant');writeLocal('language','zh-Hant')
-    setEdition('image');setTranslated(true);writeLocal('edition','image');writeLocal('translated',true)
+    setTranslated(true);writeLocal('translated',true)
     jump(page-1)
   }
   const idx=book?.chapters.findIndex(c=>c.id===chapterId)??-1
@@ -93,7 +83,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     if(history.state?.transcomic)history.back()
     else go({...route,read:undefined,book:route.book??data?.series.hid},true)
   },[go,route,data])
-  const watch=!!data?.chapter.premiumBusy||data?.chapter.status==='queued'||data?.chapter.status==='translating'
+  const watch=!!data?.chapter.premiumBusy
   useEffect(()=>{
     if(!watch)return
     const timer=window.setInterval(()=>{
@@ -103,17 +93,16 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   },[chapterId,watch])
   useEffect(()=>{
     const c=new AbortController()
-    void api<ChapterData>('/chapters/'+chapterId+'/pages'+(language==='zh-Hant'?'':'?lang='+language),{signal:c.signal}).then(async d=>{
+    void api<ChapterData>('/chapters/'+chapterId+'/pages',{signal:c.signal}).then(async d=>{
       if(c.signal.aborted)return
       setError('')
       setCurrent(n=>Math.min(n,d.pages.length-1))
       setData(d)
-      if(d.chapter.status==='queued'||d.chapter.status==='translating')return
       const res=await api<{book:Book}>('/books/'+d.series.hid+'?local=1',{signal:c.signal})
       if(!c.signal.aborted)setBook(res.book)
     }).catch(e=>{if(!c.signal.aborted)setError(errorText(e))})
     return()=>c.abort()
-  },[chapterId,reload,language])
+  },[chapterId,reload])
   useEffect(()=>{
     const prev=document.body.style.overflow
     document.body.style.overflow='hidden'
@@ -170,7 +159,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     observer.observe(viewport)
     document.addEventListener('visibilitychange',restore)
     return()=>{observer.disconnect();document.removeEventListener('visibilitychange',restore)}
-  },[zoom,clean,layout,showTranslation,useImages,data,pageCount,rtl,modal])
+  },[zoom,clean,layout,showTranslation,data,pageCount,rtl,modal])
   useEffect(()=>{
     const viewport=view.current
     // Scroll and focus restoration behind a dialog must not overwrite a saved place.
@@ -196,9 +185,9 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   },[layout,pageCount,modal])
   const translateToggle=useCallback(()=>{
     if(!any&&watch){setNotice('翻譯中，完成後會自動顯示。');setTranslated(true);return}
-    if(!any){setTarget(language);setGpt(false);setModal('translation');return}
+    if(!any){if(status?.premium.allowed)setModal('translation');return}
     setTranslated(v=>{writeLocal('translated',!v);return !v})
-  },[any,language,watch])
+  },[any,status?.premium.allowed,watch])
   const openChapter=useCallback((id:number)=>go({...route,book:data?.series.hid??route.book,read:id,imagePage:undefined},true),[go,route,data])
   const move=useCallback((delta:number)=>{
     if(delta>0&&atEnd){if(next)openChapter(next.id);return}
@@ -229,38 +218,18 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     try{if(document.fullscreenElement)await document.exitFullscreen();else await root.current!.requestFullscreen()}
     catch{setNotice('此瀏覽器暫時不支援全螢幕。')}
   }
-  const submit=async()=>{
-    setSubmitting(true)
-    try{
-      const lang=gpt?'zh-Hant':target
-      const kind=gpt?'image':'standard'
-      const result=await api<{reused:number[]}>(gpt?'/premium/batch':'/translate',{method:'POST',body:JSON.stringify({
-        chapterIds:[chapterId],language:lang,engine:gpt?undefined:'standard',
-      })})
-      setLanguage(lang);writeLocal('language',lang)
-      setEdition(kind);writeLocal('edition',kind);setTranslated(true);writeLocal('translated',true)
-      setModal('');refresh();setReload(n=>n+1)
-      if(result.reused.length)setNotice('已載入共用譯文。')
-      else setNotice('已加入翻譯佇列。')
-    }
-    catch(e){setNotice(errorText(e));setModal('')}
-    finally{setSubmitting(false)}
-  }
   if(!data)return <div className="reader waiting"><Back go={exit} label="返回"/>{error?<Message retry={()=>setReload(n=>n+1)}>{error}</Message>:<Loading>正在載入漫畫頁面…</Loading>}</div>
   const visible=(layout==='long'?data.pages:data.pages.slice(spread.first,spread.after))
-    .map(p=>useImages?{...p,translatedUrl:p.premiumUrl??null,notes:p.premiumNotes??[]}:p)
-  const imageDialog=()=>{
-    if(!status?.premium.automatic){setModal('studio');return}
-    setTarget(language);setGpt(true);setModal('translation')
-  }
+    .map(p=>({...p,translatedUrl:p.premiumUrl??null,notes:p.premiumNotes??[]}))
+  const imageDialog=()=>setModal('translation')
   const switcher=<Segments label="閱讀模式" className="mode-choices">{modes.map(([id,label,Icon])=><button key={id} title={label} aria-label={label} aria-pressed={layout===id} onClick={()=>changeMode(id)}><Icon/><span>{label}</span></button>)}</Segments>
   const zoomer=<div className="zoom"><IconButton label="縮小" disabled={zoom<=.6} onClick={()=>setZoom(z=>Math.max(.6,z-.15))}><ZoomOut/></IconButton><button className="zoom-value" aria-label="重設縮放" onClick={()=>setZoom(1)}>{Math.round(zoom*100)}%</button><IconButton label="放大" disabled={zoom>=2} onClick={()=>setZoom(z=>Math.min(2,z+.15))}><ZoomIn/></IconButton></div>
   return <div ref={root} className={'reader'+(clean?' immersive':'')}>
     {!clean&&<header className="reader-header">
       <div className="reader-title"><IconButton label="返回" onClick={exit}><ArrowLeft/></IconButton><button onClick={()=>go({...route,read:undefined,book:data.series.hid})}><b>{name}</b><span>第 {data.chapter.number} 話</span></button></div>
       <div className="wide-tools">{switcher}{zoomer}</div>
-      <div className="read-actions"><button className="language" aria-pressed={showTranslation} onClick={translateToggle}><Languages/>{showTranslation?useImages?data.pages[current]?.premiumUrl===data.pages[current]?.originalUrl&&data.pages[current]?.premiumNotes?.length?'旁譯':'譯圖':language==='zh-Hant'?'譯文':labels[language]:any?'原文':'翻譯'}</button>
-        {status?.premium.allowed&&<IconButton label="圖片翻譯" onClick={imageDialog}><ImageIcon/></IconButton>}
+      <div className="read-actions">{status?.premium.allowed&&<button className="language" aria-pressed={showTranslation} onClick={translateToggle}><Languages/>{showTranslation?data.pages[current]?.premiumNotes?.length&&data.pages[current]?.premiumUrl===data.pages[current]?.originalUrl?'旁譯':'譯圖':any?'原文':'翻譯'}</button>}
+        {status?.premium.allowed&&any&&<IconButton label="圖片翻譯" onClick={imageDialog}><ImageIcon/></IconButton>}
         <IconButton label="閱讀設定" onClick={()=>setModal('settings')}><Settings2/></IconButton>
         {document.fullscreenEnabled&&<IconButton label={fullscreen?'離開全螢幕':'全螢幕'} className="fs" onClick={()=>void full()}>{fullscreen?<Minimize2/>:<Expand/>}</IconButton>}
       </div>
@@ -313,14 +282,6 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     {modal==='settings'&&<Dialog title="閱讀設定" close={()=>setModal('')}>
       <div className="form-row">閱讀模式{switcher}</div>
       <div className="form-row">縮放{zoomer}</div>
-      <LanguageSelect name="譯文語言" status={status} value={language} change={v=>{
-        setLanguage(v);setTarget(v);writeLocal('language',v);setTranslated(true);writeLocal('translated',true)
-        setEdition('standard');writeLocal('edition','standard');setModal('')
-      }}/>
-      {images&&standard&&<div className="form-row">顯示譯文<GlassSelect label="顯示譯文" value={edition} onChange={value=>{
-        const v=value==='image'?'image':'standard'
-        setEdition(v);writeLocal('edition',v);setTranslated(true);writeLocal('translated',true)
-      }}><option value="standard">標準譯文</option><option value="image">優先顯示譯圖</option></GlassSelect></div>}
       {layout!=='long'&&<div className="form-row">翻頁方向<GlassSelect label="翻頁方向" value={rtl?'rtl':'ltr'} onChange={v=>{setRtl(v==='rtl');writeLocal('rtl',v==='rtl')}}><option value="rtl">從右至左</option><option value="ltr">從左至右</option></GlassSelect></div>}
       <div className="sheet-actions"><button className="secondary" onClick={()=>{setReload(v=>v+1);setModal('')}}>更新譯文</button>
         {status?.premium.allowed&&<button className="secondary" onClick={imageDialog}>圖片翻譯</button>}
@@ -328,16 +289,11 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
       <p>輕觸中央可顯示或隱藏工具列，連按兩下可放大或還原。</p>
     </Dialog>}
     {modal==='studio'&&status?.premium.allowed&&<Studio data={data} current={current} refresh={refresh} viewImage={viewImage} close={()=>setModal('')}/>}
-    {modal==='translation'&&<Dialog title="翻譯這一話" busy={submitting} close={()=>setModal('')}>
-      <h3>{name}</h3><p>第 {data.chapter.number} 話 · {pageCount} 頁</p>
-      <LanguageSelect status={status} value={gpt?'zh-Hant':target} change={setTarget} disabled={submitting||gpt}/>
-      {status?.premium.automatic&&<div className="form-row">翻譯方式<GlassSelect label="翻譯方式" value={gpt?'gpt':'standard'} onChange={v=>setGpt(v==='gpt')} disabled={submitting}>
-        <option value="standard">{status.freeOnly?'標準翻譯（免費）':'標準翻譯'}</option><option value="gpt">GPT 圖片翻譯</option>
-      </GlassSelect></div>}
-      {gpt&&<p>{data.pages.every(p=>p.premiumUrl)?'這一話已有譯圖，會直接沿用。':'使用 API 額度。未能安全嵌字時，譯文會顯示在原圖下方。'}</p>}
-      {!gpt&&!status?.configured&&<Message>標準翻譯暫未開放。</Message>}
-      {status?.premium.allowed&&<button className="quiet" disabled={submitting} onClick={()=>setModal('studio')}>{status.premium.automatic?'選頁校訂':'手動合圖'}</button>}
-      <div className="dialog-actions"><button className="secondary" disabled={submitting} onClick={()=>setModal('')}>取消</button><button className="primary" disabled={submitting||(gpt?!status?.premium.automatic:!status?.configured)} onClick={()=>void submit()}>{submitting?'提交中…':gpt&&data.pages.every(p=>p.premiumUrl)?'使用現有譯文':'開始翻譯'}</button></div>
-    </Dialog>}
+    {modal==='translation'&&status?.premium.allowed&&<TranslationDialog title="翻譯這一話" name={name||data.series.title}
+      chapters={[data.chapter]} status={status} close={()=>setModal('')} openImages={()=>setModal('studio')}
+      done={message=>{
+        setTranslated(true);writeLocal('translated',true);setModal('')
+        refresh();setReload(n=>n+1);setNotice(message)
+      }}/>}
   </div>
 }

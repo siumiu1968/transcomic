@@ -85,3 +85,21 @@ test('chapter query narrows the status filter rather than reintroducing other st
   assert.deepEqual(filterChapters(statuses, 'failed', 'new').map((item) => item.id), [5])
   assert.deepEqual(filterChapters(statuses, 'completed', 'return'), [])
 })
+
+test('series progress weights pages, counts the newest retry once, and preserves the scope of a filter',async()=>{
+  const {groupJobs,progressOf}=await import('./workbench')
+  const job=(n:number,current:number,total:number,status:import('./types').Job['status']):import('./types').Job=>({
+    id:n+'-'+status,series_hid:'abc',series_title:'A',engine:'gpt',chapter_number:n,chapter_id:n,
+    current_page:current,total_pages:total,status,model:'gpt',error:'',created_at:'',
+  })
+  const running=job(2,19,28,'running'),done=job(1,34,34,'completed')
+  const groups=groupJobs([running,done,job(3,0,28,'queued'),job(2,18,28,'failed'),
+    {...done,engine:'image',positions:[1]}, {...done,series_hid:'another'}])
+  assert.equal(groups.length,3)
+  assert.deepEqual(groups[0].summary,{completed:1,total:90,done:53,percent:59,unit:'頁'})
+  assert.equal(progressOf([running]).percent,68)
+  assert.equal(progressOf([job(1,28,28,'review')]).percent,99)
+  assert.equal(progressOf([done,job(2,0,0,'queued')]).unit,'話')
+  assert.equal(progressOf([done,job(2,0,0,'queued')]).percent,50)
+  assert.equal(progressOf([done,job(2,28,28,'completed'),job(3,28,28,'completed')]).percent,100)
+})
