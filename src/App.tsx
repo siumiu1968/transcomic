@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { BookMarked, Compass, Languages, ListChecks, Moon, Sun, X } from 'lucide-react'
-import { api, errorText, hrefFor, parseRoute, readLocal, writeLocal } from './api'
+import { AccessCheckError, api, errorText, hrefFor, parseRoute, readLocal, writeLocal } from './api'
 import { Account } from './Account'
 import { useAccount } from './useAccount'
 import { BookView } from './BookView'
@@ -27,7 +27,10 @@ export default function App() {
   const [jobs,setJobs]=useState<Job[]>([])
   const [active,setActive]=useState(0)
   const [status,setStatus]=useState<Status>()
-  const [error,setError]=useState('')
+  const [initialError,setInitialError]=useState<unknown>()
+  const [jobsError,setJobsError]=useState<unknown>()
+  const error=initialError??(route.area==='jobs'&&!route.book?jobsError:undefined)
+  const blocked=error instanceof AccessCheckError
   const [toast,notify]=useState('')
   const [theme,setTheme]=useState(()=>readLocal<'light'|'dark'|'auto'>('theme','auto'))
   const [keyboard,setKeyboard]=useState(false)
@@ -77,8 +80,8 @@ export default function App() {
     const c=new AbortController()
     const signal=c.signal
     void Promise.all([api<{items:Series[]}>('/library',{signal}),api<Status>('/translation-status',{signal})])
-      .then(([response,s])=>{if(!signal.aborted){setLibrary(response.items);setStatus(s);setError('')}})
-      .catch(e=>{if(!signal.aborted)setError(errorText(e))}).finally(()=>{if(!signal.aborted)setLoading(false)})
+      .then(([response,s])=>{if(!signal.aborted){setLibrary(response.items);setStatus(s);setInitialError(undefined)}})
+      .catch(e=>{if(!signal.aborted)setInitialError(e)}).finally(()=>{if(!signal.aborted)setLoading(false)})
     return()=>c.abort()
   },[version])
   useEffect(()=>{
@@ -89,11 +92,12 @@ export default function App() {
       try {
         const data=await api<{items:Job[];active?:number}>('/jobs'+(route.area==='jobs'&&!route.book?'?full=1':''),{signal:c.signal})
         if(c.signal.aborted)return
+        setJobsError(undefined)
         setJobs(data.items)
         const count=data.active??data.items.filter(j=>j.status==='queued'||j.status==='running').length
         setActive(count)
         if(count)delay=3500
-      }catch(e){if(!c.signal.aborted&&route.area==='jobs')setError(errorText(e))}
+      }catch(e){if(!c.signal.aborted&&route.area==='jobs'&&!route.book)setJobsError(e)}
       if(!c.signal.aborted)timer=window.setTimeout(()=>void poll(),document.hidden?60000:delay)
     }
     void poll()
@@ -101,7 +105,7 @@ export default function App() {
   },[route.area,route.book,version])
 
   return <div ref={root} onClickCapture={remember} className={'tc '+(dark?'dark ':'light ')+'standalone'} data-keyboard={keyboard?'true':'false'}>
-    {loading&&!error?<div className="empty" role="status">載入書庫中…</div>:route.read?<Reader key={route.read} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:
+    {loading&&!error?<div className="empty" role="status">載入書庫中…</div>:route.read&&!blocked?<Reader key={route.read} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:
       <div className="inner">
         <header className="mast">
           <a className="brand" href={hrefFor({area:'explore'})} onClick={e=>{if(!e.metaKey&&!e.ctrlKey){e.preventDefault();go({area:'explore'})}}}>
@@ -123,8 +127,8 @@ export default function App() {
             <Account user={user}/></div>
         </header>
         <div ref={main} className="main" role="main" aria-label="漫畫內容" tabIndex={-1}>
-          {error && <Message retry={refresh}>{error}</Message>}
-          {route.book ? <BookView key={route.book} hid={route.book} preview={preview} route={route} go={go} status={status} jobs={jobs} refresh={refresh} notify={notify}/>:
+          {!!error && <Message retry={refresh}>{errorText(error)}</Message>}
+          {blocked ? null : route.book ? <BookView key={route.book} hid={route.book} preview={preview} route={route} go={go} status={status} jobs={jobs} refresh={refresh} notify={notify}/>:
             route.area==='library'?<Library loading={loading} library={library} go={go}/>:
             route.area==='jobs'?<Jobs items={jobs} active={active} go={go} status={status} refresh={refresh}/>:
             <Explore library={library} key={hrefFor(route)} route={route} go={go}/>}

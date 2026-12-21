@@ -23,6 +23,10 @@ function setAccount(value:string) {
   activeScope=value
 }
 
+export class AccessCheckError extends Error {
+  constructor() { super('暫時未能核實漫畫權限，請重試。') }
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const request = () => fetch(base + path, {
     ...init, credentials: 'same-origin',
@@ -42,7 +46,8 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   }
   if (response.status === 401 || response.status === 403 || response.redirected) {
     window.dispatchEvent(new Event('aulama:check-session'))
-    throw new Error('請用有漫畫權限的 Aulama 帳戶登入。')
+    // Only Aulama ID can confirm that the shared session has expired.
+    throw new AccessCheckError()
   }
   if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('未能連接漫畫服務，請稍後再試。')
   setAccount(response.headers.get('X-Transcomic-Scope')??'')
