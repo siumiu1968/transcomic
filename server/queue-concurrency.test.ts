@@ -12,6 +12,9 @@ import { TranslationQueue } from './queue.js'
 import { TranslationCompletenessError, type MangaTranslator } from './translator.js'
 import type { SourcePage, TranslationResult } from './types.js'
 
+// Use an actual mark. A completely solid page intentionally bypasses OCR and translation.
+const markedPage = () => sharp(Buffer.from('<svg width="120" height="180" xmlns="http://www.w3.org/2000/svg"><rect width="120" height="180" fill="white"/><path d="M10 20H50" stroke="black" stroke-width="4"/></svg>')).webp().toBuffer()
+
 const successfulEmptyOcr = async (): Promise<OcrDetection> => ({
   words: [],
   successfulEngines: ['tesseract'],
@@ -96,6 +99,40 @@ function heldComix(requests: HeldRequest[]): ComixClient {
 }
 
 const unusedTranslator = {} as MangaTranslator
+
+test('solid slices keep their page and original bytes without OCR or model calls', async () => {
+  const chapterId = 8_270_000_000 + process.pid
+  const { folder, store } = createStore([chapterId])
+  const mediaFolder = path.join(config.dataDir, 'media', String(chapterId))
+  const page: SourcePage = { url: 'https://static.comix.to/spacer.webp', width: 1280, height: 23 }
+  const jobId = 'spacer-' + process.pid
+  let calls = 0
+  const queue = new TranslationQueue(store, { getChapterPages: async () => [page] } as unknown as ComixClient,
+    { translate: async () => { calls++; throw Error('unexpected model call') } } as unknown as MangaTranslator,
+    1, async () => { calls++; throw Error('unexpected OCR') })
+  try {
+    store.upsertPages(chapterId, [page])
+    const relative = path.join('media', String(chapterId), 'original', '001.webp')
+    fs.mkdirSync(path.dirname(path.join(config.dataDir, relative)), { recursive: true })
+    const bytes = await sharp({create:{width:1280, height:23, channels:3, background:'#fff'}}).webp().toBuffer()
+    fs.writeFileSync(path.join(config.dataDir, relative), bytes)
+    store.updatePage(chapterId, 1, { original_path: relative })
+    store.createJob({ id: jobId, chapter_id: chapterId, model: 'gpt-5.6-luna', reasoning_effort: 'max' })
+    queue.start()
+    await waitFor(() => store.getJob(jobId)?.status === 'completed', '空白頁未完成')
+    const [p] = store.listPages(chapterId)
+    assert.equal(calls, 0)
+    assert.equal(p.translated_path, relative)
+    assert.equal(p.status, 'completed')
+    assert.equal(store.getJob(jobId)?.current_page, 1)
+    assert.deepEqual(fs.readFileSync(path.join(config.dataDir, relative)), bytes)
+  } finally {
+    await queue.stop()
+    store.db.close()
+    fs.rmSync(folder, { recursive: true, force: true })
+    fs.rmSync(mediaFolder, { recursive: true, force: true })
+  }
+})
 
 test('translation queue runs chapters from different series in parallel and then starts the next', async () => {
   const base = 8_100_000_000 + process.pid * 10
@@ -240,7 +277,7 @@ test('cancelling during a failing translation clears the in-progress page for re
     const relative = path.join('media', String(chapterId), 'original', '001.webp')
     const absolute = path.join(config.dataDir, relative)
     fs.mkdirSync(path.dirname(absolute), { recursive: true })
-    fs.writeFileSync(absolute, await sharp({ create: { width: 120, height: 180, channels: 3, background: '#fff' } }).webp().toBuffer())
+    fs.writeFileSync(absolute, await markedPage())
     store.updatePage(chapterId, 1, { original_path: relative })
     const jobId = `cancel-translation-${process.pid}`
     store.createJob({ id: jobId, chapter_id: chapterId, model: 'gpt-5.6-luna', reasoning_effort: 'max' })
@@ -312,7 +349,7 @@ test('an incomplete page fails closed while the queue continues the rest of the 
   }] }
   try {
     store.upsertPages(chapterId, pages)
-    const original = await sharp({ create: { width: 120, height: 180, channels: 3, background: '#fff' } }).webp().toBuffer()
+    const original = await markedPage()
     for (const position of [1, 2]) {
       const relative = path.join('media', String(chapterId), 'original', `${String(position).padStart(3, '0')}.webp`)
       const absolute = path.join(config.dataDir, relative)
@@ -380,7 +417,7 @@ test('queue fails closed before translation when every full-page OCR engine fail
     const relative = path.join('media', String(chapterId), 'original', '001.webp')
     const absolute = path.join(config.dataDir, relative)
     fs.mkdirSync(path.dirname(absolute), { recursive: true })
-    fs.writeFileSync(absolute, await sharp({ create: { width: 120, height: 180, channels: 3, background: '#fff' } }).webp().toBuffer())
+    fs.writeFileSync(absolute, await markedPage())
     store.updatePage(chapterId, 1, { original_path: relative })
     const jobId = `ocr-unavailable-${process.pid}`
     store.createJob({ id: jobId, chapter_id: chapterId, model: 'gpt-5.6-luna', reasoning_effort: 'max' })

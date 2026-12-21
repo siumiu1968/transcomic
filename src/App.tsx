@@ -50,6 +50,8 @@ export default function App() {
     })
   },[keyboard,beforeRoute])
   useEffect(()=>{
+    const failed=()=>notify('閱讀進度未能同步。')
+    window.addEventListener('transcomic:progress-failed',failed)
     const themeQuery=matchMedia('(prefers-color-scheme: dark)')
     const update=()=>setSystemDark(themeQuery.matches)
     const pop=()=>{const next=parseRoute();beforeRoute(next);setRoute(next)}
@@ -59,7 +61,7 @@ export default function App() {
     window.addEventListener('keydown',key,true)
     window.addEventListener('pointerdown',pointer,true)
     themeQuery.addEventListener('change',update)
-    return()=>{window.removeEventListener('popstate',pop);window.removeEventListener('keydown',key,true);window.removeEventListener('pointerdown',pointer,true);themeQuery.removeEventListener('change',update)}
+    return()=>{window.removeEventListener('transcomic:progress-failed',failed);window.removeEventListener('popstate',pop);window.removeEventListener('keydown',key,true);window.removeEventListener('pointerdown',pointer,true);themeQuery.removeEventListener('change',update)}
   },[beforeRoute])
   useEffect(()=>{
     const original=document.documentElement.style.backgroundColor
@@ -99,7 +101,7 @@ export default function App() {
   },[route.area,version])
 
   return <div ref={root} onClickCapture={remember} className={'tc '+(dark?'dark ':'light ')+'standalone'} data-keyboard={keyboard?'true':'false'}>
-    {route.read?<Reader key={route.read} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:
+    {loading&&!error?<div className="empty" role="status">載入書庫中…</div>:route.read?<Reader key={route.read} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:
       <div className="inner">
         <header className="mast">
           <a className="brand" href={hrefFor({area:'explore'})} onClick={e=>{if(!e.metaKey&&!e.ctrlKey){e.preventDefault();go({area:'explore'})}}}>

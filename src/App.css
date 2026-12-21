@@ -230,6 +230,8 @@
   .splash h1{font-size:29px}.searchbox .submit{padding-inline:13px}.quick{font-size:11.5px;gap:11px}
   .searchbox input::placeholder{font-size:12px}.searchbox input{font-size:15px}
   .chapter-toolbar .seg button,.title-line .seg button{padding:5px 8px;font-size:13px}
+  .title-line .seg{flex-wrap:wrap}
+  .title-line .seg button{flex:1 0 auto}
   .chapter{gap:7px}.chapter-progress{max-width:28%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 }
 @media(max-width:350px){

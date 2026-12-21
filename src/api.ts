@@ -10,10 +10,23 @@ export function waitForRetry(delay: number, signal?: AbortSignal | null) {
   })
 }
 
+let activeScope=''
+let marks:Mark[]=[]
+function setAccount(value:string) {
+  if(!value)return
+  if(activeScope && activeScope!==value){
+    marks=[]
+    document.documentElement.style.visibility='hidden'
+    location.reload()
+    throw new Error('帳戶已變更，請重新載入。')
+  }
+  activeScope=value
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const request = () => fetch(base + path, {
     ...init, credentials: 'same-origin',
-    headers: { Accept: 'application/json', ...(init?.body ? { 'Content-Type': 'application/json' } : {}), ...init?.headers },
+    headers: { Accept: 'application/json', ...(activeScope?{'X-Transcomic-Scope':activeScope}:{}), ...(init?.body ? { 'Content-Type': 'application/json' } : {}), ...init?.headers },
   })
   let response = await request()
   // A gateway can briefly lose the upstream. Never replay mutations, an
@@ -32,8 +45,13 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error('請用有漫畫權限的 Aulama 帳戶登入。')
   }
   if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('未能連接漫畫服務，請稍後再試。')
+  setAccount(response.headers.get('X-Transcomic-Scope')??'')
   const body = await response.json() as { error?: string }
   if (!response.ok) throw new Error(body.error ?? '未能完成操作，請再試。')
+  if(path==='/library') {
+    const list=(body as {marks?:Mark[]}).marks
+    if(Array.isArray(list))marks=list.map(m=>marks.find(old=>old.hid===m.hid&&old.time>m.time)??m)
+  }
   return body as T
 }
 
@@ -48,6 +66,7 @@ export function parseRoute(): Route {
     book: /^[a-z0-9]{2,24}$/.test(p.get('book') || '') ? p.get('book')! : undefined,
     read: /^\d{1,14}$/.test(p.get('read') || '') ? Number(p.get('read')) : undefined,
     shelf: p.get('shelf') || undefined,
+    imagePage: p.has('read') && /^\d{1,5}$/.test(p.get('image') || '') ? Number(p.get('image')) : undefined,
   }
 }
 export function hrefFor(route: Route) {
@@ -60,6 +79,7 @@ export function hrefFor(route: Route) {
   if (route.book) p.set('book',route.book)
   if (route.read) p.set('read',String(route.read))
   if (route.shelf) p.set('shelf',route.shelf)
+  if (route.read && route.imagePage) p.set('image',String(route.imagePage))
   return url.pathname + url.search
 }
 export const errorText = (error: unknown) => error instanceof Error && !/fetch failed|Failed to fetch|networkerror|Load failed/i.test(error.message) ? error.message : '暫時連不上漫畫服務，請檢查網絡後再試。'
@@ -69,10 +89,7 @@ export function readLocal<T>(key: string, fallback: T): T {
 export function writeLocal(key: string, value: unknown) {
   try { localStorage.setItem('transcomic:' + key, JSON.stringify(value)) } catch { /* Private browsing can disable storage. */ }
 }
-export function readingMarks() {
-  const marks = readLocal<Mark[]>('marks', [])
-  return Array.isArray(marks) ? marks.filter(m => m?.id && m?.hid && m?.page > 0) : []
-}
+export function readingMarks() { return marks }
 // Old Translate tabs recorded a chapter, never an exact page. Keep the original data intact.
 type SavedTitle = Pick<Series,'hid'|'title'|'poster_url'>
 export function withLegacyMarks(marks: Mark[], library: SavedTitle[], legacy: unknown): Mark[] {
@@ -87,9 +104,15 @@ export function withLegacyMarks(marks: Mark[], library: SavedTitle[], legacy: un
   }
   return [...marks,...previous].sort((a,b)=>b.time-a.time)
 }
-export function resumeMarks(library: SavedTitle[]) {
-  return withLegacyMarks(readingMarks(),library,readLocal('last-read',{}))
-}
+export function resumeMarks(_library: SavedTitle[]) { return readingMarks() }
+let saving=Promise.resolve()
 export function saveMark(mark: Mark) {
-  writeLocal('marks', [mark,...readingMarks().filter(m => m.hid !== mark.hid)].slice(0, 80))
+  const first=marks[0]
+  if(first?.id===mark.id&&first.page===mark.page)return
+  marks = [mark,...marks.filter(m=>m.hid!==mark.hid)].slice(0,80)
+  const scope=activeScope
+  saving=saving.then(async()=>{
+    if(!scope||scope!==activeScope||marks.find(m=>m.hid===mark.hid)!==mark)return
+    await api('/reading',{method:'PUT',keepalive:true,body:JSON.stringify({id:mark.id,page:mark.page})})
+  }).catch(()=>{ window.dispatchEvent(new Event('transcomic:progress-failed')) })
 }

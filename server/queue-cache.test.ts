@@ -15,6 +15,8 @@ const chapterId = 10
 const sources: SourcePage[] = [1, 2].map((position) => ({ url: `https://static.comix.to/cache-${position}.webp`, width: 120, height: 180, scramble: position === 2 }))
 const emptyOcr = async () => ({ words: [], successfulEngines: ['tesseract' as const], failedEngines: [] })
 
+const markedPage = (background: string) => sharp(Buffer.from('<svg width="120" height="180" xmlns="http://www.w3.org/2000/svg"><rect width="120" height="180" fill="' + background + '"/><rect x="5" y="10" width="80" height="15" fill="#777"/></svg>')).webp().toBuffer()
+
 async function fixture() {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'transcomic-local-cache-'))
   const previousDataDir = config.dataDir
@@ -23,7 +25,7 @@ async function fixture() {
   store.upsertSeries({ hid: 'cache', title: '快取測試', altTitles: [], type: 'manga', status: 'releasing', originalLanguage: 'en', poster: {}, latestChapter: 1, url: '/title/cache' })
   store.upsertChapters('cache', [{ id: chapterId, mangaId: 1, number: 1, volume: 1, name: '', language: 'en', url: '/title/cache/chapter-1' }])
   store.upsertPages(chapterId, sources)
-  const original = await sharp({ create: { width: 120, height: 180, channels: 3, background: '#fff' } }).webp().toBuffer()
+  const original = await markedPage('#fff')
   await fs.mkdir(path.join(folder, 'saved'), { recursive: true })
   for (const position of [1, 2]) {
     const relative = `saved/source-${position}.webp`
@@ -77,7 +79,7 @@ test('forced retranslation of a complete saved chapter needs no Comix metadata o
 test('a missing original refreshes metadata and invalidates a changed source before downloading', async () => {
   const data = await fixture()
   await fs.unlink(path.join(data.folder, 'saved/source-2.webp'))
-  const replacement = await sharp({ create: { width: 120, height: 180, channels: 3, background: '#000' } }).webp().toBuffer()
+  const replacement = await markedPage('#000')
   const refreshed = sources.map((page, index) => index === 0 ? { ...page, url: 'https://static.comix.to/replaced.webp', scramble: true } : page)
   let metadataRequests = 0
   const downloads: Array<{ url: string; scramble: boolean }> = []
@@ -129,4 +131,20 @@ test('incomplete counts, page positions and uncertain source metadata require th
       await data.cleanup()
     }
   }
+})
+
+test('retry a transient detector failure before sending an illustration to the translation model', async () => {
+  const data=await fixture()
+  let calls=0
+  const detect=async()=> (++calls===1
+    ? {words:[],successfulEngines:['rapidocr' as const],failedEngines:['tesseract' as const]}
+    : {words:[],successfulEngines:['rapidocr' as const,'tesseract' as const],failedEngines:[]})
+  const queue=new TranslationQueue(data.store,{} as ComixClient,data.translator,1,detect)
+  try {
+    const id=await finish(queue,data.store)
+    assert.equal(data.store.getJob(id)?.status,'completed')
+    assert.equal(data.store.getJob(id)?.skipped_pages,2)
+    assert.equal(data.images.length,0)
+    assert.equal(calls,3)
+  } finally { await queue.stop();await data.cleanup() }
 })

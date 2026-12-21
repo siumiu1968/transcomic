@@ -25,7 +25,7 @@ function reasoningEffort(name: string, fallback: ReasoningEffort): ReasoningEffo
 }
 
 export type TranslationBackend = 'openrouter' | 'codex-cli' | 'openai'
-export const defaultFreeModel = 'meta/muse-ember-1.1:free'
+export const defaultFreeModel = 'openrouter/free'
 
 export function isFreeOpenRouterModel(value: string): boolean {
   return value === 'openrouter/free' || /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*:free$/.test(value)
@@ -69,7 +69,7 @@ export const config = {
   dataDir: path.resolve(process.env.DATA_DIR ?? './data'),
   authMode: process.env.AUTH_MODE ?? (process.env.NODE_ENV === 'production' ? 'proxy' : 'off'),
   trustedHeader: (process.env.TRUSTED_PROXY_HEADER ?? 'x-transcomic-admin').toLowerCase(),
-  trustedValue: process.env.TRUSTED_PROXY_VALUE ?? '1',
+  trustedValue: process.env.TRUSTED_PROXY_VALUE ?? '',
   comixProxyUrl: process.env.COMIX_PROXY_URL,
   browserExecutablePath: process.env.PATCHRIGHT_EXECUTABLE_PATH || undefined,
   browserHeadless: process.env.BROWSER_HEADLESS !== '0',
@@ -88,6 +88,7 @@ export const config = {
   ocrWorkerPath: path.resolve(process.env.OCR_WORKER_PATH ?? './server/ocr_worker.py'),
   ocrWorkerTimeoutMs: boundedInteger('OCR_WORKER_TIMEOUT_SECONDS', 45, 5, 180) * 1000,
   translationBackend,
+  localDialogue: process.env.TRANSCOMIC_LOCAL_DIALOGUE === '1',
   openrouterTimeoutMs: boundedInteger('OPENROUTER_TIMEOUT_SECONDS', 180, 15, 600) * 1000,
   codexCliPath: process.env.CODEX_CLI_PATH ?? 'codex',
   codexTimeoutMs: integer('CODEX_TIMEOUT_SECONDS', 300) * 1000,
@@ -108,7 +109,8 @@ export function getTranslationStatus(settings = config, environment: NodeJS.Proc
   } catch {
     return { ...status, message: '翻譯模型同後端設定不符，請更新模型設定' }
   }
-  if (settings.translationBackend === 'openrouter' && !environment.OPENROUTER_API_KEY?.trim()) return { ...status, message: '未設定 OpenRouter API key；請由管理員設定免費翻譯服務' }
+  if (settings.translationBackend === 'openrouter' && !environment.OPENROUTER_API_KEY?.trim() &&
+      !path.isAbsolute(environment.TRANSCOMIC_VISION_SOCKET??'')) return { ...status, message: '未設定 OpenRouter API key；請由管理員設定免費翻譯服務' }
   if (settings.translationBackend === 'openai' && !environment.OPENAI_API_KEY?.trim()) return { ...status, message: '未設定 OpenAI API key' }
   return { ...status, configured: true }
 }

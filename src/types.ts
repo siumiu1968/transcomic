@@ -53,13 +53,20 @@ export interface Book {
   refreshed: number
 }
 export interface Job {
+  languages?: string
+  skipped_pages?: number
+  reused_pages?: number
+  variant_pages?: number
+  canCancel?: boolean
+  engine?: 'standard' | 'image'
+  positions?: number[]
   id: string
   chapter_id: number
   series_hid: string
   series_title: string
   chapter_number: number
   model: string
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  status: 'queued' | 'running' | 'completed' | 'review' | 'failed' | 'cancelled'
   current_page: number
   total_pages: number
   error: string
@@ -72,20 +79,24 @@ export interface ReaderPage {
   status: string
   originalUrl: string
   translatedUrl: string | null
+  notes?: {position:string; source:string; translation:string}[]
+  premiumUrl?: string
   needsRetranslation?: boolean
 }
 export interface ChapterData { chapter: Chapter; series: Series; pages: ReaderPage[] }
 export interface Mark { hid: string; id: number; number: number; page: number; total: number; time: number; title: string; cover: string }
+export type Language = 'zh-Hant'|'zh-Hans'|'ja'|'ko'
 export interface Status {
+  languages?: Language[]
   provider: string
   configured: boolean
   freeOnly: boolean
   model: string
   message?: string
-  premium: { allowed: boolean; automatic: boolean }
+  premium: { allowed: boolean; automatic: boolean; remaining?: number; model?: string; until?: string }
   source: { blocked: boolean; message?: string }
 }
 export interface Feed { trending: SearchSeries[]; updates: SearchSeries[]; newTitles: SearchSeries[]; updated: number; cached?: boolean }
 export interface Results { items: SearchSeries[]; meta: { page: number; lastPage: number; hasNext: boolean }; cached?: boolean; updated?: number }
-export type Route = { area: 'explore' | 'library' | 'jobs'; q?: string; page?: number; book?: string; read?: number; shelf?: string }
+export type Route = { area: 'explore' | 'library' | 'jobs'; q?: string; page?: number; book?: string; read?: number; shelf?: string; imagePage?: number }
 export type Go = (to: Route, replace?: boolean) => void

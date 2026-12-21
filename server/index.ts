@@ -4,24 +4,31 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { assertTranslationReady, config, getTranslationStatus } from './config.js'
 import { ComixClient, getComixStatus } from './comix.js'
 import { LinkedSource } from './bridge.js'
+import { accountId, Accounts, type Shelf } from './accounts.js'
 import { Books } from './books.js'
 import { validHid } from './catalog.js'
 import { LibraryMedia } from './media.js'
 import { hasTranslationOutput, Store } from './db.js'
 import { shutdownOcrWorkers } from './ocr.js'
 import { presentJobError, TranslationQueue } from './queue.js'
+import { validLanguage, notesOf, isVariantReady, savedVariant } from './variants.js'
+import { visionAvailable } from './local-vision.js'
 import { MangaTranslator } from './translator.js'
 import { cachedOriginalPath, canUsePremium, PremiumInputError, PremiumStore } from './premium.js'
+import { ImageJobs } from './image-jobs.js'
 import type { TranslationMode } from './types.js'
 
 const app = express()
 const store = new Store(config.dataDir)
+const accounts=new Accounts(config.dataDir)
+const shelf=(res:Response):Shelf=>accounts.for(res.locals.accountId)
 const comix = process.env.COMIX_PRIVATE_SOCKET ? new LinkedSource(process.env.COMIX_PRIVATE_SOCKET) : new ComixClient()
 const books = new Books(store, comix, config.dataDir)
 const media = new LibraryMedia(config.dataDir, store, comix)
 const translator = new MangaTranslator()
 const queue = new TranslationQueue(store, comix, translator)
 const premium = new PremiumStore(config.dataDir)
+const imageJobs = new ImageJobs(store,premium)
 const isPremiumAdmin = (request: Request) => config.authMode === 'proxy' && canUsePremium(request.headers, config.trustedHeader, config.trustedValue)
 
 app.disable('x-powered-by')
@@ -37,10 +44,21 @@ app.use((request, response, next) => {
     return
   }
   if (request.path.startsWith('/transcomic/api/')) response.setHeader('Cache-Control','private, no-store')
-  if (config.authMode === 'off') return next()
-  const value = request.headers[config.trustedHeader]
-  if (value === config.trustedValue) return next()
-  response.status(401).json({ error: '需要最高管理員權限' })
+  const id=accountId(request.headers,config,process.env.NODE_ENV==='production')
+  if(!id) {
+    const code=request.headers[config.trustedHeader]===config.trustedValue ? 403 : 401
+    response.status(code).json({error:'需要最高管理員權限'})
+    return
+  }
+  response.locals.accountId=id
+  if (request.path.startsWith('/transcomic/api/')) {
+    if (request.get('X-Transcomic-Scope') && request.get('X-Transcomic-Scope')!==id) {
+      response.status(409).json({error:'帳戶已變更，請重新載入。'})
+      return
+    }
+    response.setHeader('X-Transcomic-Scope',id)
+  }
+  next()
 })
 
 function asyncRoute(handler: (request: Request, response: Response) => Promise<void>) {
@@ -83,7 +101,7 @@ app.get('/transcomic/api/search', asyncRoute(async (request, response) => {
 }))
 
 app.get('/transcomic/api/translation-status', (request, response) => {
-  response.json({ ...getTranslationStatus(), source: getComixStatus(), premium: { allowed: isPremiumAdmin(request), mode: 'assisted', automatic: false } })
+  response.json({ ...getTranslationStatus(), languages:visionAvailable()?['zh-Hant','zh-Hans','ja','ko']:['zh-Hant','zh-Hans'], source: getComixStatus(), premium: imageJobs.status(isPremiumAdmin(request)) })
 })
 
 // Premium always requires the trusted highest-admin assertion, including local auth-off mode.
@@ -94,11 +112,17 @@ app.use('/transcomic/api/premium', (request, response, next) => {
   next()
 })
 app.get('/transcomic/api/premium/chapters/:id', asyncRoute(async (request, response) => {
-  response.json({ sheets: await premium.list(parseId(request.params.id)) })
+  const chapterId = parseId(request.params.id)
+  const mine=shelf(response).history()
+  const jobs=imageJobs.history(chapterId).filter(j=>j.status==='completed'||mine.has(j.id))
+  const sheets=(await imageJobs.results(chapterId)).filter(s=>mine.has(s.id)||jobs.some(j=>j.id===s.id))
+  response.json({sheets,jobs,premium:imageJobs.status(true)})
 }))
-app.post('/transcomic/api/premium/prepare', asyncRoute(async (request, response) => {
-  const chapterId = Number(request.body.chapterId)
-  const positions: unknown = request.body.positions
+app.post(['/transcomic/api/premium/prepare','/transcomic/api/premium/translate'], asyncRoute(async (request, response) => {
+  const automatic = /\/translate\/?$/iu.test(request.path)
+  if (automatic && !imageJobs.status(true).automatic) { response.status(503).json({error:'未啟用自動圖片翻譯或額度已到期。'}); return }
+  const chapterId = request.body?.chapterId
+  const positions: unknown = request.body?.positions
   if (!Number.isSafeInteger(chapterId) || chapterId < 1 || !Array.isArray(positions) || positions.length < 1 || positions.length > 2 || positions.some(p => !Number.isSafeInteger(p) || p < 1) || new Set(positions).size !== positions.length) {
     response.status(400).json({ error: '每次請選擇 1 至 2 頁' }); return
   }
@@ -112,21 +136,42 @@ app.post('/transcomic/api/premium/prepare', asyncRoute(async (request, response)
     const image = await media.original(chapter.id, position)
     inputs.push({ position, image })
   }
-  response.status(201).json({ sheet: await premium.prepare(chapterId, inputs) })
+  if (automatic) {
+    const result = await imageJobs.start(chapterId, inputs, request.body.includeUncertain===true, request.body.combine===true)
+    if(result.job) shelf(response).follow(result.job.id,!result.reused.length)
+    response.status(result.job?.status==='running'?202:200).json({...result,premium:imageJobs.status(true)})
+    return
+  }
+  const sheet=await premium.prepare(chapterId,inputs)
+  shelf(response).follow(sheet.id,true)
+  response.status(201).json({sheet})
 }))
 app.get('/transcomic/api/premium/:id/source', asyncRoute(async (request, response) => {
+  if(!shelf(response).history().has(String(request.params.id))){response.status(404).end();return}
   response.type('png').send(await premium.image(String(request.params.id), 'source'))
 }))
 app.put('/transcomic/api/premium/:id/result', express.raw({ type: ['image/png', 'image/webp', 'image/jpeg'], limit: '32mb' }), asyncRoute(async (request, response) => {
   if (!Buffer.isBuffer(request.body)) { response.status(400).json({ error: '請選擇 PNG、WebP 或 JPEG 圖片' }); return }
+  if(!shelf(response).history().get(String(request.params.id))){response.status(404).end();return}
   response.json({ sheet: await premium.importResult(String(request.params.id), request.body) })
 }))
 app.get('/transcomic/api/premium/:id/pages/:position', asyncRoute(async (request, response) => {
+  if(!shelf(response).history().has(String(request.params.id))&&!imageJobs.published(String(request.params.id))){response.status(404).end();return}
   response.type('png').send(await premium.image(String(request.params.id), 'result', parseId(request.params.position)))
 }))
 
 app.get('/transcomic/api/library', (_request, response) => {
-  response.json({ items: store.listSeries() })
+  const mine=shelf(response)
+  response.json({items:mine.items(store),marks:mine.marks(store)})
+})
+
+app.put('/transcomic/api/reading', (request,response)=>{
+  const {id,page}=request.body??{}
+  if(!Number.isSafeInteger(id) || id<1 || !shelf(response).progress(store,id,page)){
+    response.status(400).json({error:'閱讀頁碼無效。'})
+    return
+  }
+  response.json({ok:true})
 })
 
 app.get('/transcomic/api/books/:hid', asyncRoute(async (request, response) => {
@@ -138,10 +183,12 @@ app.get('/transcomic/api/books/:hid', asyncRoute(async (request, response) => {
     return
   }
   if (request.query.local === '1') {
-    response.json({ book: books.info(hid) ?? null })
+    const book=books.info(hid)
+    response.json({book:book?{...book,saved:shelf(response).saved(hid)}:null})
     return
   }
-  response.json({ book: await books.load(hid, page, query, request.query.refresh === '1') })
+  const book=await books.load(hid,page,query,request.query.refresh==='1')
+  response.json({book:{...book,saved:shelf(response).saved(hid)}})
 }))
 
 app.post('/transcomic/api/library/:hid', asyncRoute(async (request, response) => {
@@ -151,21 +198,21 @@ app.post('/transcomic/api/library/:hid', asyncRoute(async (request, response) =>
     return
   }
   if (!store.getSeries(hid)) await books.load(hid)
-  store.setSaved(hid, true)
-  response.status(201).json(books.info(hid))
+  shelf(response).save(hid,true)
+  response.status(201).json({...books.info(hid),saved:true})
 }))
 
 app.delete('/transcomic/api/library/:hid', (request, response) => {
   const hid = String(request.params.hid)
   if (!store.getSeries(hid)) { response.status(404).json({ error:'找不到作品。' }); return }
-  store.setSaved(hid, false)
+  shelf(response).save(hid,false)
   response.json({ ok:true })
 })
 
 app.get('/transcomic/api/library/:hid', (request, response) => {
   const book = books.info(String(request.params.hid))
-  if (!book?.saved) { response.status(404).json({ error:'書庫未有這套漫畫。' }); return }
-  response.json(book)
+  if (!book || !shelf(response).saved(book.series.hid)) { response.status(404).json({ error:'書庫未有這套漫畫。' }); return }
+  response.json({...book,saved:true})
 })
 
 app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, response) => {
@@ -176,7 +223,14 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
     response.status(404).json({ error: '找不到章節' })
     return
   }
-  const pages = store.listPages(chapterId).map((page) => ({
+  const rows = store.listPages(chapterId)
+  const translated = isPremiumAdmin(request) ? imageJobs.pageUrls(chapterId,rows) : undefined
+  const lang=request.query.lang
+  if (lang!==undefined && lang!=='zh-Hant' && !validLanguage(lang)) { response.status(422).json({error:'不支援這個語言。'}); return }
+  const pages = await Promise.all(rows.map(async(page) => {
+    const standard=hasTranslationOutput(page)&&fs.existsSync(cachedOriginalPath(config.dataDir,page.translated_path)??'')
+    const other=standard&&validLanguage(lang)?await savedVariant(config.dataDir,page,lang):undefined
+    return {
     position: page.position,
     width: page.width,
     height: page.height,
@@ -184,11 +238,13 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
     originalUrl: page.original_path && fs.existsSync(cachedOriginalPath(config.dataDir,page.original_path) ?? '')
       ? `/transcomic/api/media/original/${chapterId}/${page.position}`
       : `/transcomic/api/source-image?chapterId=${chapterId}&position=${page.position}`,
-    translatedUrl: hasTranslationOutput(page) && fs.existsSync(cachedOriginalPath(config.dataDir,page.translated_path) ?? '')
-      ? `/transcomic/api/media/translated/${chapterId}/${page.position}`
+    translatedUrl: standard && (!validLanguage(lang)||other)
+      ? `/transcomic/api/media/translated/${chapterId}/${page.position}`+(validLanguage(lang)?'?lang='+lang:'')
       : null,
+    notes: !standard ? [] : validLanguage(lang) ? other?.notes??[] : notesOf(page.translation_json),
+    premiumUrl: validLanguage(lang)?undefined:translated?.get(page.position),
     needsRetranslation: page.status === 'needs_retranslation',
-  }))
+  }}))
   response.json({ chapter, series: store.getSeries(chapter.series_hid), pages })
 }))
 
@@ -200,7 +256,7 @@ app.get('/transcomic/api/source-image', asyncRoute(async (request, response) => 
   response.type('image/webp').send(data)
 }))
 
-app.get('/transcomic/api/media/:kind/:chapterId/:position', (request, response) => {
+app.get('/transcomic/api/media/:kind/:chapterId/:position', asyncRoute(async (request, response) => {
   const chapterId = parseId(request.params.chapterId)
   const position = parseId(request.params.position)
   const page = store.listPages(chapterId).find((item) => item.position === position)
@@ -209,6 +265,15 @@ app.get('/transcomic/api/media/:kind/:chapterId/:position', (request, response) 
     : request.params.kind === 'original' ? page?.original_path : ''
   if (!stored) {
     response.status(404).end()
+    return
+  }
+  const lang=request.query.lang
+  if(request.params.kind==='translated' && lang!==undefined && lang!=='zh-Hant'){
+    if(!page||!validLanguage(lang)){response.status(422).end();return}
+    const item=await savedVariant(config.dataDir,page,lang)
+    if(!item || !fs.existsSync(item.file)){response.status(404).end();return}
+    response.setHeader('Cache-Control','private, max-age=0, must-revalidate')
+    response.sendFile(path.relative(config.dataDir,item.file),{root:config.dataDir,dotfiles:'deny'})
     return
   }
   const target = path.resolve(config.dataDir, stored)
@@ -221,11 +286,12 @@ app.get('/transcomic/api/media/:kind/:chapterId/:position', (request, response) 
     ? 'private, max-age=0, must-revalidate'
     : 'private, max-age=31536000, immutable')
   response.sendFile(stored, { root: config.dataDir, dotfiles: 'deny' })
-})
+}))
 
 app.post('/transcomic/api/translate', (request, response) => {
-  if ((request.body?.engine && request.body.engine !== 'standard') || (request.body?.language && request.body.language !== 'zh-Hant')) {
-    response.status(422).json({ error:'圖片生成翻譯及其他語言暫未開放。' })
+  const lang=request.body?.language??'zh-Hant'
+  if ((request.body?.engine && request.body.engine !== 'standard') || (lang!=='zh-Hant' && !validLanguage(lang))) {
+    response.status(422).json({ error:'不支援這個翻譯方式或語言。' })
     return
   }
   const full = typeof request.body?.wholeSeries === 'string' ? books.info(request.body.wholeSeries) : undefined
@@ -233,49 +299,63 @@ app.post('/transcomic/api/translate', (request, response) => {
     response.status(409).json({ error:'請先載入完整目錄。' })
     return
   }
-  const rawIds = full ? full.chapters.filter(c => !['completed','queued','translating'].includes(c.status)).map(c => c.id)
+  const rawIds = full ? full.chapters.map(c=>c.id)
     : Array.isArray(request.body?.chapterIds) ? request.body.chapterIds : []
   if (rawIds.length > 5000) {
     response.status(413).json({ error:'一次最多翻譯 5,000 話，請分批選擇。' })
     return
   }
   const chapterIds = [...new Set<number>(rawIds.map((value: unknown) => Number(value)).filter((value: number) => Number.isSafeInteger(value) && value > 0))].slice(0, 5000)
-  const forceIds: unknown[] = Array.isArray(request.body?.forceChapterIds) ? request.body.forceChapterIds : []
-  const forceChapterIds = new Set<number>(forceIds.flatMap((value) => {
-    const id = Number(value)
-    return Number.isSafeInteger(id) && chapterIds.includes(id) ? [id] : []
-  }))
   const mode: TranslationMode = request.body?.mode === 'fast' || request.body?.mode === 'quality' ? request.body.mode : 'balanced'
   if (chapterIds.length === 0) {
     response.status(400).json({ error: '請先選擇章節' })
-    return
-  }
-  try {
-    assertTranslationReady()
-  } catch (error) {
-    response.status(503).json({ error: error instanceof Error ? error.message : '翻譯服務未設定' })
     return
   }
   if (chapterIds.some(id => !store.getChapter(id))) {
     response.status(404).json({error:'找不到指定章節，請更新目錄。'})
     return
   }
-  const jobs = queue.enqueue(chapterIds, mode, forceChapterIds)
-  response.status(202).json({ jobs })
+  // Shared results are immutable from a normal batch, including older clients
+  // that used to submit forceChapterIds for every previously translated chapter.
+  const reused:number[]=[], joined:number[]=[], pending:number[]=[]
+  for(const id of chapterIds) {
+    if(store.activeJobForChapter(id))joined.push(id)
+    else if(store.isComplete(id,config.dataDir) && (!validLanguage(lang) ||
+      store.listPages(id).every(p=>isVariantReady(config.dataDir,p,lang)))) { reused.push(id); continue }
+    pending.push(id)
+  }
+  if(pending.length && (lang==='ja'||lang==='ko') && !visionAvailable()){
+    response.status(503).json({error:'這個語言暫時無法翻譯。'});return
+  }
+  if(pending.length>joined.length) {
+    try { assertTranslationReady() }
+    catch (error) {
+      response.status(503).json({ error: error instanceof Error ? error.message : '翻譯服務未設定' })
+      return
+    }
+  }
+  const jobs=pending.length?queue.enqueue(pending,mode):[]
+  const mine=shelf(response)
+  for(const job of jobs){
+    if(validLanguage(lang))store.addLanguage(job.id,lang)
+    mine.follow(job.id,!joined.includes(job.chapter_id))
+  }
+  response.status(jobs.length?202:200).json({jobs,reused,joined})
 })
 
-app.get('/transcomic/api/jobs', (_request, response) => {
-  response.json({
-    active: (store.db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE status IN ('queued','running')").get() as {n:number}).n,
-    items: store.listJobs(160).map((job) => ({
-      ...job,
-      error: presentJobError(job.error),
-    })),
-  })
+app.get('/transcomic/api/jobs', (request, response) => {
+  const history=shelf(response).history()
+  const images = isPremiumAdmin(request) ? imageJobs.recent().filter(j=>history.has(j.id)) : []
+  const standard = store.listJobs(160,[...history.keys()]).map(j=>({...j,canCancel:history.get(j.id),error:presentJobError(j.error)}))
+  const busy = (s:string) => s==='running' || s==='queued'
+  const items = [...images,...standard].sort((a,b)=>Number(busy(b.status))-Number(busy(a.status)) ||
+    (busy(a.status) ? a.created_at.localeCompare(b.created_at) : b.created_at.localeCompare(a.created_at)))
+  const active=store.activeJobs([...history.keys()])+images.filter(j=>busy(j.status)).length
+  response.json({active,items:items.slice(0,160)})
 })
 
 app.post('/transcomic/api/jobs/:id/cancel', (request, response) => {
-  if (!queue.cancel(String(request.params.id))) {
+  if (!shelf(response).history().get(String(request.params.id)) || !queue.cancel(String(request.params.id))) {
     response.status(409).json({ error: '工作已經完結或不存在' })
     return
   }
@@ -318,9 +398,10 @@ function shutdown(): Promise<void> {
     const closeServer = new Promise<void>((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve())
     })
-    await Promise.all([closeServer, queue.stop()])
+    await Promise.all([closeServer, queue.stop(), imageJobs.stop()])
     await shutdownOcrWorkers()
     await comix.close()
+    accounts.close()
     store.db.close()
   })()
   return shutdownTask

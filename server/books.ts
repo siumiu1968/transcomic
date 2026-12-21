@@ -93,7 +93,8 @@ export class Books {
       } catch (error) {
         if (old) return { ...old, cached: true }
         const shelf = this.read<Shelf>('discover')
-        const library: SourceSeries[] = this.store.listSeries().map(s => ({
+        const catalogue = this.store.db.prepare('SELECT * FROM series ORDER BY updated_at DESC').all() as unknown as ReturnType<Store['listSeries']>
+        const library: SourceSeries[] = catalogue.map(s => ({
           hid: s.hid, title:s.title, altTitles:JSON.parse(s.alt_titles), originalLanguage:s.source_language, poster:{medium:s.poster_url},
           url:'/title/'+s.hid, status:s.status, type:'', synopsis:s.synopsis, latestChapter:this.store.listChapters(s.hid)[0]?.number ?? 0,
         }))

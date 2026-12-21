@@ -1,0 +1,61 @@
+import { PremiumInputError, type PremiumSheet, validImageSize } from './premium.js'
+
+export const imageModel = 'gpt-image-2.5-sunburst'
+export interface ImageResult {
+  image: Buffer
+  inputTokens?: number
+  outputTokens?: number
+}
+
+export function imageSettings(env: NodeJS.ProcessEnv = process.env) {
+  const key = env.TRANSCOMIC_IMAGE_API_KEY?.trim()
+  const limit = Number(env.TRANSCOMIC_IMAGE_MAX_REQUESTS)
+  const until = env.TRANSCOMIC_IMAGE_UNTIL ?? ''
+  const end = Date.parse(until)
+  if (!key || !Number.isSafeInteger(limit) || limit < 1 || limit > 10000 ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/u.test(until) || !Number.isFinite(end) ||
+      new Date(end).toISOString() !== until.replace('Z','.000Z')) return
+  return { key, limit, until, end }
+}
+
+function failed(status: number, code: unknown) {
+  if (status === 402 || code === 'insufficient_quota' || code === 'billing_hard_limit_reached') return '圖片翻譯額度不足。原圖已保留。'
+  if (status === 429) return '圖片服務暫時限流，請稍後再試。'
+  if (status === 401 || status === 403 || status === 404) return '圖片模型未獲授權，請檢查專案權限。'
+  if (code === 'content_policy_violation' || code === 'moderation_blocked') return '圖片服務未能處理這組內容。'
+  return '圖片翻譯失敗，原圖已保留。'
+}
+
+const tokens = (n:unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined
+
+export async function editImage(sheet: PremiumSheet, source: Buffer, key: string, request = fetch): Promise<ImageResult> {
+  if (!key || sheet.model !== imageModel || !validImageSize(sheet.width,sheet.height) || source.length > 32 * 1024 * 1024) {
+    throw new PremiumInputError('圖片或模型設定不符。')
+  }
+  const form = new FormData()
+  form.set('model',imageModel)
+  form.set('image', new Blob([new Uint8Array(source)], {type:'image/png'}),'pages.png')
+  form.set('prompt',sheet.prompt)
+  form.set('size',sheet.width+'x'+sheet.height)
+  form.set('quality','high')
+  form.set('output_format','png')
+  form.set('n','1')
+  // One explicit edit, no redirects, streaming previews, SDK retries, or paid fallback.
+  try {
+    const response = await request('https://api.openai.com/v1/images/edits',{
+      method:'POST', headers:{Authorization:'Bearer '+key}, body:form, redirect:'error', signal:AbortSignal.timeout(300_000),
+    })
+    const result = await response.json().catch(()=>null) as {
+      data?: {b64_json?:string}[]; error?:{ code?:unknown }; usage?:{input_tokens?:unknown;output_tokens?:unknown}
+    } | null
+    if (!response.ok || result?.error) throw new PremiumInputError(failed(response.status,result?.error?.code))
+    const b64 = result?.data?.[0]?.b64_json
+    if (result?.data?.length!==1 || typeof b64!=='string' || !b64.startsWith('iVBORw0KGgo') || b64.length>48*1024*1024) {
+      throw new PremiumInputError('圖片服務未有傳回有效 PNG。')
+    }
+    return { image:Buffer.from(b64,'base64'), inputTokens:tokens(result.usage?.input_tokens),outputTokens:tokens(result.usage?.output_tokens) }
+  } catch (error) {
+    if (error instanceof PremiumInputError) throw error
+    throw new PremiumInputError('圖片服務連線中斷，無法確認扣額，未有自動重送。')
+  }
+}

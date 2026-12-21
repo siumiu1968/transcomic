@@ -609,7 +609,9 @@ test('stopping the queue requeues an interrupted active page', async () => {
     store.upsertChapters('shutdown-test', [{ id: chapterId, mangaId: 1, number: 1, volume: 1, name: '', language: 'en', url: '/title/shutdown-test/chapter-1' }])
     store.upsertPages(chapterId, [sourcePage])
     fs.mkdirSync(originalFolder, { recursive: true })
-    fs.writeFileSync(originalPath, await sharp({ create: { width: 120, height: 180, channels: 3, background: '#fff' } }).webp().toBuffer())
+    // A uniform page now bypasses the translator and cannot exercise an interrupted request.
+    fs.writeFileSync(originalPath, await sharp({ create: { width: 120, height: 180, channels: 3, background: '#fff' } })
+      .composite([{ input: Buffer.from('<svg width="60" height="20"><path d="M5,10H50" stroke="black"/></svg>') }]).webp().toBuffer())
     store.updatePage(chapterId, 1, { original_path: `media/${chapterId}/original/001.webp` })
     store.createJob({ id: 'shutdown-job', chapter_id: chapterId, model: 'gpt-5.6-luna', reasoning_effort: 'max' })
 

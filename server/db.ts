@@ -25,7 +25,18 @@ export function hasTranslationOutput(page: Pick<PageRow, 'translated_path' | 'tr
   return page.status === 'completed' && Boolean(page.translated_path && page.translation_json.trim())
 }
 
-function sourceImageIdentity(value: string): string {
+// Old empty responses were sometimes missed dialogue. Check those once when
+// a reader requests the chapter, leaving the stored output available until then.
+export function reusablePage(page: Pick<PageRow, 'translated_path' | 'translation_json' | 'status'>) {
+  if (!hasTranslationOutput(page)) return false
+  try {
+    const saved = JSON.parse(page.translation_json)
+    return Array.isArray(saved.regions) && (saved.regions.length > 0 || saved.verified === true ||
+      saved.skipped === 'solid' || saved.skipped === 'no-text' || !!saved.notes?.length)
+  } catch { return false }
+}
+
+export function sourceImageIdentity(value: string): string {
   try {
     const url = new URL(value)
     url.hash = ''
@@ -139,6 +150,10 @@ export class Store {
       this.db.exec('ALTER TABLE pages ADD COLUMN scramble INTEGER')
     }
     const jobColumns = this.db.prepare('PRAGMA table_info(jobs)').all() as unknown as Array<{ name: string }>
+    for (const column of ['skipped_pages','reused_pages','variant_pages']) {
+      if (!jobColumns.some(c=>c.name===column)) this.db.exec(`ALTER TABLE jobs ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`)
+    }
+    if (!jobColumns.some(c=>c.name==='languages')) this.db.exec("ALTER TABLE jobs ADD COLUMN languages TEXT NOT NULL DEFAULT '[]'")
     if (!jobColumns.some((column) => column.name === 'reasoning_effort')) {
       this.db.exec("ALTER TABLE jobs ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT 'max'")
     }
@@ -479,14 +494,33 @@ export class Store {
     `).get(chapterId) as unknown as JobRow | undefined
   }
 
-  listJobs(limit = 100): JobRow[] {
+  isComplete(id:number,root:string) {
+    const chapter=this.getChapter(id)
+    if(!chapter || chapter.status!=='completed' || chapter.page_count<1 || chapter.translated_pages!==chapter.page_count)return false
+    const count=this.db.prepare("SELECT page_count n FROM chapters WHERE id=?").get(id) as {n:number}
+    const pages=this.listPages(id)
+    return count.n===pages.length && pages.length===chapter.page_count && pages.every((p,i)=>{
+      const target=path.resolve(root,p.translated_path)
+      return p.position===i+1 && reusablePage(p) && target.startsWith(path.resolve(root)+path.sep)
+        && !!fs.statSync(target,{throwIfNoEntry:false})?.isFile()
+    })
+  }
+
+  activeJobs(ids:string[]) {
+    const row=this.db.prepare(`SELECT COUNT(*) n FROM jobs WHERE status IN ('running','queued')
+      AND id IN (SELECT value FROM json_each(?))`).get(JSON.stringify(ids)) as {n:number}
+    return row.n
+  }
+
+  listJobs(limit = 100, ids?:string[]): JobRow[] {
     return this.db.prepare(`
       SELECT j.*, c.series_hid, s.title AS series_title, c.number AS chapter_number
       FROM jobs j JOIN chapters c ON c.id=j.chapter_id JOIN series s ON s.hid=c.series_hid
+      WHERE ? IS NULL OR j.id IN (SELECT value FROM json_each(?))
       ORDER BY CASE j.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
         CASE WHEN j.status IN ('running','queued') THEN j.created_at END ASC, j.created_at DESC, j.rowid ASC
       LIMIT ?
-    `).all(limit) as unknown as JobRow[]
+    `).all(ids?1:null,JSON.stringify(ids??[]),limit) as unknown as JobRow[]
   }
 
   queuedJobs(): JobRow[] {
@@ -505,7 +539,15 @@ export class Store {
     `).get(id) as unknown as JobRow | undefined
   }
 
-  updateJob(id: string, values: Partial<Pick<JobRow, 'status' | 'current_page' | 'total_pages' | 'error' | 'started_at' | 'finished_at'>>): void {
+  addLanguage(id:string, language:string) {
+    const job=this.getJob(id)
+    if(!job) return
+    const languages=new Set<string>(JSON.parse(job.languages??'[]'))
+    languages.add(language)
+    this.db.prepare('UPDATE jobs SET languages=? WHERE id=?').run(JSON.stringify([...languages]),id)
+  }
+
+  updateJob(id: string, values: Partial<Pick<JobRow, 'skipped_pages'|'reused_pages'|'variant_pages'|'status' | 'current_page' | 'total_pages' | 'error' | 'started_at' | 'finished_at'>>): void {
     const entries = Object.entries(values)
     if (entries.length === 0) return
     const fields = entries.map(([key]) => `${key}=?`).join(', ')

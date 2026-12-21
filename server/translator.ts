@@ -9,6 +9,10 @@ import path from 'node:path'
 import sharp, { type Metadata } from 'sharp'
 import { assertTranslationModelForBackend, assertTranslationReady, config, type ReasoningEffort } from './config.js'
 import { FreeOpenRouterClient, FreeOpenRouterError } from './openrouter.js'
+import { pageContext } from './glossary.js'
+import { localDialogue, localModel } from './local-dialogue.js'
+import { localVision, noteFor, visionAvailable } from './local-vision.js'
+import { distinctRows } from './story.js'
 import { buildOcrHints, detectOcrWords, type OcrHint } from './ocr.js'
 import type {
   SeriesMemoryEntry,
@@ -856,6 +860,51 @@ export class MangaTranslator {
     ])
     const hints = buildOcrHints(ocr[0], ocr[1].width ?? 1, ocr[1].height ?? 1)
     const anchors = groupAnchorHints(reliableAnchorHints(hints))
+    if (config.translationBackend === 'openrouter' && visionAvailable()) {
+      const blocks = groupAnchorHints(distinctRows(hints))
+      if (!blocks.length && ocr[0].length) {
+        const highConfidence=hints.filter(h=>(h.confidence??0)>=(h.engine==='rapidocr'?60:85))
+        if (highConfidence.length && highConfidence.every(h=>/copyright|all rights reserved|read early on|translation:|lettering:|作画|原作|comic .+studio|original novel|https?:|\.org\b/iu.test(h.text))) {
+          return {regions:[],engine:'ocr'}
+        }
+        // A single word can be hidden by a low-confidence OCR row. Give it a
+        // visual pass before accepting an illustration as text-free.
+        const singles = ocr[0].filter(w=>w.confidence>=(w.engine==='tesseract'?70:43))
+          .map((w,i)=>({...w,line:'word:'+i}))
+        const individual = buildOcrHints(singles,ocr[1].width??1,ocr[1].height??1)
+        blocks.push(...groupAnchorHints(individual.filter(h=>/[\p{L}\p{N}]/u.test(h.text)).slice(0,20)))
+      }
+      const values = await localVision(image, blocks, context)
+      if (values) {
+        const result:TranslationResult = {regions:[],notes:[],engine:'qwen3.5:9b'}
+        for (const {text,side,index} of values) {
+          if (text === '#') continue
+          const block = blocks[index]
+          const item = {id:index+1,line_ids:[index+1],source:block.text,translation:text,kind:'speech'}
+          if (!side) {
+            try {
+              const region = parseAnchoredTranslationOutput(JSON.stringify({regions:[item]}),blocks).regions[0]
+              if (region && region.kind!=='sfx') { result.regions.push({...region,id:index+1}); continue }
+            } catch { /* Keep the art if the writing crosses panels. */ }
+          }
+          result.notes!.push(noteFor(block.text,text,block.box))
+        }
+        return result
+      }
+    }
+    if (config.translationBackend === 'openrouter' && config.localDialogue && effort !== config.effortQuality &&
+        ocr[0].some(w=>w.engine === 'rapidocr' || w.engines?.includes('rapidocr'))) {
+      const texts = await localDialogue(anchors,context)
+      // A complete response still needs the same geometry and OCR coverage checks as the visual path.
+      if (texts) {
+        const regions = anchors.map((a,i)=>({id:i+1,line_ids:[i+1],source:a.text,translation:texts[i],kind:'speech'}))
+        try {
+          const local = parseAnchoredTranslationOutput(JSON.stringify({regions}), anchors)
+          if (local.regions.length === anchors.length && !findUncoveredDialogueHints(hints,local).length &&
+              !local.regions.some(r=>hasUntranslatedEnglish(r.translation))) return {...local,engine:localModel}
+        } catch { /* Ambiguous letter placement still needs the vision pass. */ }
+      }
+    }
     const prompt = buildTranslationPrompt(context, hints)
     const primary = config.translationBackend === 'openrouter' && anchors.length > 0
       ? await this.translateAnchored(prepared, model, effort, context, anchors)
@@ -930,7 +979,7 @@ export class MangaTranslator {
       missing ? 'This is the final targeted coverage check. Review MISSING. Add missed dialogue with line_ids from OCR. For genuine sound effects/credits/non-dialogue, ignored_ocr must contain the corresponding OCR GROUP ID, the same IDs used by line_ids. Never ignore actual dialogue.' : 'ignored_ocr must be empty.',
       'memory_delta records only explicitly confirmed names/terms needed later; no guesses. Use empty array when nothing new. Return only the required JSON schema.',
       'OCR GROUPS: ' + JSON.stringify(hints.map((hint, index) => ({ id: index + 1, ...promptOcrHint(hint) }))),
-      context ? 'CONTEXT: ' + JSON.stringify({ series: context.seriesTitle, synopsis: context.synopsis.slice(0, 1200), previousDialogue: context.previousRegions.slice(-24).map(({ source }) => source), seriesMemory: context.seriesMemory.slice(0, 24) }) : '',
+      context ? 'CONTEXT: ' + JSON.stringify(pageContext(context, hints.map(h=>h.text))) : '',
       existing ? 'EXISTING: ' + JSON.stringify(existing.regions.map(({ id, source, translation }) => ({ id, source, translation }))) : '',
       missing ? 'MISSING: ' + JSON.stringify(missing.map(promptOcrHint)) : '',
     ].filter(Boolean).join('\n\n')
