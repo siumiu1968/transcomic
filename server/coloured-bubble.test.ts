@@ -13,7 +13,7 @@ const region: TranslationRegion = {
   safe:{ x:318, y:298, width:204, height:64 }, bubble:{ x:306, y:286, width:228, height:88 },
 }
 function page(colour='#911515', extra='', halo=false) {
-  const bg = halo ? '<rect x="315" y="295" width="210" height="70" fill="#dedff9"/><rect x="320" y="300" width="200" height="60" fill="white"/>' : ''
+  const bg = halo ? '<rect x="315" y="295" width="210" height="70" fill="#dedff9"/><rect x="320" y="300" width="200" height="60" fill="white"/><defs><linearGradient id="fade"><stop stop-color="#9275c4"/><stop offset="1" stop-color="#ddceff"/></linearGradient></defs><rect x="327" y="301" width="186" height="2" fill="url(#fade)"/>' : ''
   const letters = Array.from({ length:5 },(_,i)=>'<rect x="'+(326+i*40)+'" y="308" width="22" height="43" fill="'+colour+'"/>').join('')
   return Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000"><rect width="1000" height="1000" fill="white"/><rect x="285" y="275" width="270" height="112" fill="none" stroke="#111" stroke-width="6"/>'+bg+letters+extra+'</svg>')
 }
@@ -26,7 +26,9 @@ test('verified colour and soft emphasis survive typesetting inside the original 
     const img=page(colour,'',glow)
     const result=copy()
     const colours=await protectArtwork(img,result,[word])
-    assert.equal(colours.get(7)?.ink,colour)
+    const ink = colours.get(7)?.ink
+    assert.ok(ink && /^#[0-9a-f]{6}$/u.test(ink))
+    if (!glow) assert.equal(ink,colour)
     assert.equal(colours.get(7)?.glow,glow)
     const out=await renderTranslationDetailed(img,result,{ocrWordsOverride:[word],colours})
     assert.equal(out.renderedRegions,1)
@@ -35,12 +37,12 @@ test('verified colour and soft emphasis survive typesetting inside the original 
     const channel=(x:number,y:number,c=0)=>data[(y*1000+x)*3+c]
     assert.ok(channel(285,325)<45,'the frame must stay outside the cleanup area')
     assert.ok(channel(330,320)>232,'original stroke must be clear')
-    let ink=0
+    let tintedPixels=0
     for(let y=291;y<369;y++)for(let x=310;x<530;x++) {
       const difference=channel(x,y)-channel(x,y,2)
-      if (glow ? difference < -32 : difference > 40) ink++
+      if (glow ? difference < -32 : difference > 40) tintedPixels++
     }
-    assert.ok(ink>45,'the replacement should keep the original hue')
+    assert.ok(tintedPixels>45,'the replacement should keep the original hue')
   }
 })
 

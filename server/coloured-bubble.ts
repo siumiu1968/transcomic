@@ -56,7 +56,9 @@ export function colouredBubble(data: Buffer, width: number, height: number, regi
         const low = Math.min(r,g,b), high = Math.max(r,g,b)
         if (low < 235) clear = false
         // A solid rule or filled illustration inside the text row is not a glyph.
-        solidRun = high < 178 ? solidRun + 1 : 0
+        const start = i - 3 * solidRun
+        const flat = Math.abs(data[start]-r) + Math.abs(data[start+1]-g) + Math.abs(data[start+2]-b) < 18
+        solidRun = high < 178 && (low < 50 || high-low < 24) && (high < 50 || flat) ? solidRun + 1 : 0
         if (solidRun > Math.max(12,lineHeight * 1.35)) return
         if (low >= 228) { if (!pad) white++; continue }
         // An illustration can have light margins too. Reject contrasting
