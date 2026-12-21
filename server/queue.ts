@@ -8,6 +8,7 @@ import type { ComicSource } from './comix.js'
 import { isTranslationCompletenessError, parseTranslationOutput, type MangaTranslator, type TranslationContext } from './translator.js'
 import type { JobRow, SourcePage, TranslationMode, TranslationResult } from './types.js'
 import { detectOcrWordsDetailed, type OcrDetection } from './ocr.js'
+import { solidPage } from './page-plan.js'
 import { findResidualSourceText, renderTranslationDetailed } from './renderer.js'
 
 async function atomicWrite(target: string, content: Buffer): Promise<void> {
@@ -325,6 +326,16 @@ export class TranslationQueue {
         if (this.stopping) {
           this.requeueAfterShutdown(job, chapter.id, activePosition)
           return
+        }
+        if (await solidPage(original)) {
+          if (this.stopping) {
+            this.requeueAfterShutdown(job, chapter.id, activePosition)
+            return
+          }
+          if (this.store.getJob(job.id)?.status === 'cancelled') return
+          this.store.completePageTranslation(chapter.id, page.position, originalRelative, JSON.stringify({ regions: [], skipped: 'solid' }))
+          this.store.updateJob(job.id, { current_page: page.position })
+          continue
         }
         const originalDetection = await this.detectOcr(original)
         if (this.stopping) {
