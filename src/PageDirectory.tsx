@@ -1,5 +1,5 @@
 import {useEffect, useRef, useState} from 'react'
-import {ChevronsLeft, ChevronsRight} from 'lucide-react'
+import {Check, ChevronsLeft, ChevronsRight} from 'lucide-react'
 import {api} from './api'
 import {Dialog, IconButton} from './Shared'
 import type {ReaderPage} from './types'
@@ -67,7 +67,7 @@ export function PageDirectory({id,pages,current,jump,close}:Props) {
         {p.originalUrl.startsWith('/transcomic/api/media/original/')&&
           <img alt="" decoding="async" data-page={p.position}
             onLoad={e=>e.currentTarget.classList.add('loaded')} onError={e=>{e.currentTarget.hidden=true}}/>}
-        <span>{p.position}</span>
+        <span>{p.position===current+1&&<Check aria-hidden="true"/>}{p.position}</span>
       </button>)}
     </div>
   </Dialog>
