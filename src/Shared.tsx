@@ -1,5 +1,6 @@
+import { useChinese } from './useChinese'
 import { useEffect, useRef, useState, type ReactNode, type ComponentProps } from 'react'
-import { ArrowLeft, ArrowRight, ChevronLeft, ChevronRight, LoaderCircle, Search, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, ChevronsLeft, ChevronsRight, ChevronLeft, ChevronRight, LoaderCircle, Search, X } from 'lucide-react'
 import { sourceImage } from './api'
 import { coverSources, drawCover, loadCover } from './covers'
 import type { SearchSeries, Series } from './types'
@@ -104,12 +105,14 @@ export function Cover({ url, alternate, title, thumbnail, eager=false }: { url?:
     {(!hasThumb && (!primary || failed === primary)) && <span className="cover-fallback">{title}</span>}
   </span>
 }
-export function Card({ item, open, eager=false }: { item: SearchSeries | Series; open: (id: string) => void; eager?:boolean }) {
+export function Card({ item:original, open, eager=false }: { item: SearchSeries | Series; open: (id: string) => void; eager?:boolean }) {
+  const card=useRef<HTMLButtonElement>(null)
+  const item=useChinese(original,card)
   const found = 'poster' in item
   const poster = found ? item.poster.medium : item.poster_url
   const meta = found ? [item.latestChapter > 0 ? '第 ' + item.latestChapter + ' 話' : '', seriesStatusLabel(item.status)].filter(Boolean).join(' · ') :
     item.translated_count ? '已翻譯 ' + item.translated_count + ' 話' : seriesStatusLabel(item.status)
-  return <button className="card" data-hid={item.hid} data-poster={poster || (found ? item.poster.large : undefined)} onClick={()=>open(item.hid)} title={item.title}>
+  return <button ref={card} className="card" data-hid={item.hid} data-poster={poster || (found ? item.poster.large : undefined)} onClick={()=>open(item.hid)} title={item.originalTitle&&item.originalTitle!==item.title?item.title+'\n'+item.originalTitle:item.title}>
     <Cover title={item.title} url={poster} alternate={found ? item.poster.large : undefined} eager={eager}/>
     <span className="card-name">{item.title}</span><span className="card-meta">{meta}</span>
   </button>
@@ -148,8 +151,27 @@ export function Shelf({ title, items, open, all, first=false }: { title: string;
   </section>
 }
 export function Pager({page, last, move}:{page:number;last:number;move:(n:number)=>void}) {
-  if (last<=1) return null
-  return <nav className="pager" aria-label="分頁"><IconButton label="上一頁" disabled={page<=1} onClick={()=>move(page-1)}><ArrowLeft/></IconButton>
-    <span>{page} / {last}</span><IconButton label="下一頁" disabled={page>=last} onClick={()=>move(page+1)}><ArrowRight/></IconButton>
+  const [input,setInput]=useState(String(page))
+  if(last<=1)return null
+  const target=Number(input)
+  const valid=/^\d+$/u.test(input)&&target>=1&&target<=last
+  return <nav className="pager" aria-label="搜尋結果分頁">
+    <IconButton label="第一頁" disabled={page<=1} onClick={()=>move(1)}><ChevronsLeft/></IconButton>
+    <IconButton label="上一頁" disabled={page<=1} onClick={()=>move(page-1)}><ArrowLeft/></IconButton>
+    <form onSubmit={e=>{e.preventDefault();if(valid&&target!==page)move(target)}}>
+      <input inputMode="numeric" enterKeyHint="go" autoComplete="off" maxLength={4} aria-label={'跳至頁碼，現時第 '+page+' 頁，共 '+last+' 頁'}
+        value={input} onChange={e=>setInput(e.target.value.normalize('NFKC'))} onFocus={e=>e.target.select()}
+        aria-invalid={!valid} onKeyDown={e=>{
+          if(e.key==='Escape')setInput(String(page))
+          if(e.key==='ArrowUp'||e.key==='ArrowDown'){
+            e.preventDefault()
+            setInput(String(Math.min(last,Math.max(1,(valid?target:page)+(e.key==='ArrowUp'?1:-1)))))
+          }
+        }}/>
+      <span>/ {last}</span>
+      <button type="submit" disabled={!valid||target===page}>前往</button>
+    </form>
+    <IconButton label="下一頁" disabled={page>=last} onClick={()=>move(page+1)}><ArrowRight/></IconButton>
+    <IconButton label="最後一頁" disabled={page>=last} onClick={()=>move(last)}><ChevronsRight/></IconButton>
   </nav>
 }

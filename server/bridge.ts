@@ -13,7 +13,7 @@ export function allowedOperation(op: Operation) {
   if (!op || typeof op !== 'object') return false
   switch(op.op){
     case 'discover': return true
-    case 'search': return typeof op.query==='string' && op.query.trim().length>0 && op.query.length<=100 && validNumber(op.page,100)
+    case 'search': return typeof op.query==='string' && op.query.trim().length>0 && op.query.length<=100 && validNumber(op.page,1000)
     case 'book': return typeof op.hid==='string' && validHid(op.hid) && validNumber(op.page,1000) && typeof op.query==='string' && (!op.query || /^\d{1,6}(?:\.\d{1,4})?$/.test(op.query))
     case 'pages': return !!op.chapter && typeof op.chapter.url==='string' && validNumber(op.chapter.id,Number.MAX_SAFE_INTEGER) && validChapter(op.chapter.url,op.chapter.id)
     case 'page': return typeof op.chapter==='string' && validChapter(op.chapter) && validNumber(op.position,1000)

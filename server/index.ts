@@ -6,6 +6,7 @@ import { ComixClient, getComixStatus } from './comix.js'
 import { LinkedSource } from './bridge.js'
 import { accountId, Accounts, type Shelf } from './accounts.js'
 import { Books } from './books.js'
+import { ChineseBooks } from './chinese-books.js'
 import { validHid } from './catalog.js'
 import { LibraryMedia } from './media.js'
 import { hasTranslationOutput, Store } from './db.js'
@@ -25,6 +26,10 @@ const accounts=new Accounts(config.dataDir)
 const shelf=(res:Response):Shelf=>accounts.for(res.locals.accountId)
 const comix = process.env.COMIX_PRIVATE_SOCKET ? new LinkedSource(process.env.COMIX_PRIVATE_SOCKET) : new ComixClient()
 const books = new Books(store, comix, config.dataDir)
+const chinese = new ChineseBooks(store)
+function localBook(book:NonNullable<ReturnType<Books['info']>>,saved:boolean){
+  return {...book,series:chinese.card(book.series,true),saved}
+}
 const media = new LibraryMedia(config.dataDir, store, comix)
 const translator = new MangaTranslator()
 const queue = new TranslationQueue(store, comix, translator)
@@ -86,20 +91,31 @@ async function ensurePages(chapterId: number): Promise<void> {
 app.get('/transcomic/api/discover', asyncRoute(async (request, response) => {
   const refresh = request.query.refresh === '1'
   const saved = !refresh && request.query.snapshot === '1' ? books.snapshot('discover') : undefined
-  response.json(saved ?? await books.discover(refresh))
+  const lists=saved&&'trending' in saved?saved:await books.discover(refresh)
+  const cards=(items:typeof lists.trending)=>items.map(s=>chinese.card(s))
+  response.json({...lists,trending:cards(lists.trending),updates:cards(lists.updates),newTitles:cards(lists.newTitles)})
 }))
 
 app.get('/transcomic/api/search', asyncRoute(async (request, response) => {
-  const query = String(request.query.q ?? '').trim().slice(0, 100)
-  const searchPage = Math.max(1, Math.min(100, Number.parseInt(String(request.query.page ?? '1'), 10) || 1))
+  const query = chinese.original(String(request.query.q ?? '').trim().slice(0, 100))
+  const searchPage = Math.max(1, Math.min(1000, Number.parseInt(String(request.query.page ?? '1'), 10) || 1))
   if (query.length < 1) {
     response.json({ items: [] })
     return
   }
   const refresh = request.query.refresh === '1'
-  const saved = !refresh && request.query.snapshot === '1' ? books.snapshot({query,page:searchPage}) : undefined
-  response.json(saved ?? await books.search(query, searchPage, refresh))
+  const results=await books.results(query,searchPage,refresh,request.query.snapshot==='1')
+  response.json({...results,items:results.items.map(s=>chinese.card(s))})
 }))
+
+app.post('/transcomic/api/catalogue/chinese',(request,response)=>{
+  if(!isPremiumAdmin(request)){response.status(403).json({error:'需要最高管理員權限'});return}
+  const {ids,details,poll}=request.body??{}
+  if(!Array.isArray(ids)||!ids.length||ids.length>(details?1:48)||ids.some(id=>typeof id!=='string'||!validHid(id))){
+    response.status(400).json({error:'作品編號無效。'});return
+  }
+  response.json({items:poll===true?chinese.poll(ids,!!details):chinese.request(ids,!!details)})
+})
 
 app.get('/transcomic/api/translation-status', (request, response) => {
   response.json({ ...getTranslationStatus(), languages:visionAvailable()?['zh-Hant','zh-Hans','ja','ko']:['zh-Hant','zh-Hans'], source: getComixStatus(), premium: imageJobs.status(isPremiumAdmin(request)) })
@@ -163,7 +179,7 @@ app.get('/transcomic/api/premium/:id/pages/:position', asyncRoute(async (request
 
 app.get('/transcomic/api/library', (_request, response) => {
   const mine=shelf(response)
-  response.json({items:mine.items(store),marks:mine.marks(store)})
+  response.json({items:mine.items(store).map(s=>chinese.card(s)),marks:mine.marks(store).map(s=>chinese.card(s))})
 })
 
 app.put('/transcomic/api/reading', (request,response)=>{
@@ -185,11 +201,11 @@ app.get('/transcomic/api/books/:hid', asyncRoute(async (request, response) => {
   }
   if (request.query.local === '1') {
     const book=books.info(hid)
-    response.json({book:book?{...book,saved:shelf(response).saved(hid)}:null})
+    response.json({book:book?localBook(book,shelf(response).saved(hid)):null})
     return
   }
   const book=await books.load(hid,page,query,request.query.refresh==='1')
-  response.json({book:{...book,saved:shelf(response).saved(hid)}})
+  response.json({book:localBook(book,shelf(response).saved(hid))})
 }))
 
 app.post('/transcomic/api/library/:hid', asyncRoute(async (request, response) => {
@@ -200,7 +216,7 @@ app.post('/transcomic/api/library/:hid', asyncRoute(async (request, response) =>
   }
   if (!store.getSeries(hid)) await books.load(hid)
   shelf(response).save(hid,true)
-  response.status(201).json({...books.info(hid),saved:true})
+  response.status(201).json(localBook(books.info(hid)!,true))
 }))
 
 app.delete('/transcomic/api/library/:hid', (request, response) => {
@@ -213,7 +229,7 @@ app.delete('/transcomic/api/library/:hid', (request, response) => {
 app.get('/transcomic/api/library/:hid', (request, response) => {
   const book = books.info(String(request.params.hid))
   if (!book || !shelf(response).saved(book.series.hid)) { response.status(404).json({ error:'書庫未有這套漫畫。' }); return }
-  response.json({...book,saved:true})
+  response.json(localBook(book,true))
 })
 
 app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, response) => {
@@ -247,7 +263,7 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
     premiumUrl: validLanguage(lang)?undefined:translated?.get(page.position),
     needsRetranslation: page.status === 'needs_retranslation',
   }}))
-  response.json({ chapter, series: store.getSeries(chapter.series_hid), pages })
+  response.json({ chapter, series: chinese.card(store.getSeries(chapter.series_hid)!), pages })
 }))
 
 app.get('/transcomic/api/source-image', asyncRoute(async (request, response) => {
@@ -353,7 +369,7 @@ app.get('/transcomic/api/jobs', (request, response) => {
   const items = [...images,...standard].sort((a,b)=>Number(busy(b.status))-Number(busy(a.status)) ||
     (busy(a.status) ? a.created_at.localeCompare(b.created_at) : b.created_at.localeCompare(a.created_at)))
   const active=store.activeJobs([...history.keys()])+images.filter(j=>busy(j.status)).length
-  response.json({active,items:items.slice(0,160)})
+  response.json({active,items:items.slice(0,160).map(j=>({...j,series_title:chinese.label(j.series_hid,j.series_title)}))})
 })
 
 app.post('/transcomic/api/jobs/:id/cancel', (request, response) => {
@@ -400,7 +416,7 @@ function shutdown(): Promise<void> {
     const closeServer = new Promise<void>((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve())
     })
-    await Promise.all([closeServer, queue.stop(), imageJobs.stop()])
+    await Promise.all([closeServer, queue.stop(), imageJobs.stop(), chinese.stop()])
     await shutdownOcrWorkers()
     await comix.close()
     accounts.close()

@@ -1,3 +1,4 @@
+import { GlassSelect } from './GlassSelect'
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { Download, Files, Upload } from 'lucide-react'
 import { api, errorText } from './api'
@@ -147,9 +148,9 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
           {busy?'處理中…':pending?'翻譯中…':alternative?'仍要合圖翻譯':uncertain.length?'仍要翻譯':'翻譯所選圖片'}
         </button>}
         <button className={automatic?'secondary':'primary'} disabled={!chosen.length||busy||!!pending} onClick={()=>void run('manual')}><Files/>手動合圖</button>
-        {!!history.sheets.length&&<select aria-label="合圖及譯圖紀錄" value={active?.id??''} disabled={busy} onChange={e=>{
-          setActiveId(e.target.value);setCopied(false);setError('');setNotice('');setUncertain([]);setAlternative(undefined)
-        }}><option value="">查看紀錄</option>{history.sheets.map(s=><option value={s.id} key={s.id}>{description(s)}</option>)}</select>}
+        {!!history.sheets.length&&<GlassSelect label="合圖及譯圖紀錄" value={active?.id??''} disabled={busy} onChange={v=>{
+          setActiveId(v);setCopied(false);setError('');setNotice('');setUncertain([]);setAlternative(undefined)
+        }}><option value="">查看紀錄</option>{history.sheets.map(s=><option value={s.id} key={s.id}>{description(s)}</option>)}</GlassSelect>}
       </div>
       {automatic&&!alternative&&<p className="edit-note">每次只向 OpenAI 提交一張圖。已譯過的頁面會重用，空白或未偵測到文字的頁面會略過。</p>}
     </>}

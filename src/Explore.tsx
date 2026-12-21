@@ -1,3 +1,4 @@
+import { GlassSelect } from './GlassSelect'
 import { useEffect, useState } from 'react'
 import { BookOpen, ChevronRight, Search } from 'lucide-react'
 import { api, errorText, resumeMarks } from './api'
@@ -77,8 +78,8 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
     {q && <h1 className="results-title">「{q}」的搜尋結果</h1>}
     {loading && !offline && <><Loading>{q?'正在搜尋 Comix…':'正在載入漫畫…'}</Loading><div aria-hidden="true" className="book-grid placeholders">{Array.from({length:6},(_,i)=><span key={i}/>)}</div></>}
     {q && results && (!results.items.length ? <div className="empty"><Search/><h2>找不到這套漫畫</h2><p>試試原文書名、英文名，或貼上 Comix 作品連結。</p></div> :
-      <><div className="book-grid">{results.items.map((s,i)=><Card key={s.hid} item={s} open={open} eager={i<6}/>)}</div>
-      <Pager page={page} last={Math.min(results.meta.lastPage||1,100)} move={n=>go({...route,page:n})}/></>)}
+      <><div className="book-grid search-results">{results.items.map((s,i)=><Card key={s.hid} item={s} open={open} eager={i<6}/>)}</div>
+      <Pager page={page} last={Math.min(results.meta.lastPage||1,1000)} move={n=>go({...route,page:n})}/></>)}
     {!q && feed && (key ? <><h1 className="results-title">{shelves[key]}</h1><div className="book-grid">{feed[key].map(s=><Card key={s.hid} item={s} open={open}/>)}</div></> :
       sections.filter(k=>feed[k]?.length).map((k,i)=><Shelf key={k} title={shelves[k]} items={feed[k]} first={i===0} open={open} all={()=>go({area:'explore',shelf:k})}/>))}
     {!q && !key && <footer className="credit">漫畫來源 <a href="https://comix.ws/" target="_blank" rel="noreferrer">Comix</a></footer>}
@@ -87,11 +88,11 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
 export function Library({library,go,loading}:{library:Series[];go:Go;loading:boolean}) {
   const [filter,setFilter]=useState('')
   const match=filter.trim().toLowerCase()
-  const choices=library.filter(s=>(s.title+' '+s.alt_titles).toLowerCase().includes(match))
+  const choices=library.filter(s=>(s.title+' '+(s.originalTitle??'')+' '+s.alt_titles).toLowerCase().includes(match))
   const [sort,setSort]=useState('saved')
   const items=sort==='alpha'?[...choices].sort((a,b)=>a.title.localeCompare(b.title)):choices
   return <>
-    <div className="title-line"><h1>我的書庫</h1>{library.length>0 && <div className="tools"><label className="filter"><Search/><input type="search" aria-label="搜尋書庫" placeholder="搜尋書庫" value={filter} onChange={e=>setFilter(e.target.value)}/></label><select aria-label="書庫排序" value={sort} onChange={e=>setSort(e.target.value)}><option value="saved">最近更新</option><option value="alpha">按書名</option></select></div>}</div>
+    <div className="title-line"><h1>我的書庫</h1>{library.length>0 && <div className="tools"><label className="filter"><Search/><input type="search" aria-label="搜尋書庫" placeholder="搜尋書庫" value={filter} onChange={e=>setFilter(e.target.value)}/></label><GlassSelect label="書庫排序" value={sort} onChange={setSort}><option value="saved">最近更新</option><option value="alpha">按書名</option></GlassSelect></div>}</div>
     {loading && !library.length ? <Loading/> : !library.length ? <div className="empty"><BookOpen/><h2>書庫還未有漫畫</h2><button className="primary" onClick={()=>go({area:'explore'})}>探索漫畫</button></div> :
       !items.length ? <div className="empty"><h2>書庫沒有符合的漫畫</h2><button className="quiet" onClick={()=>go({area:'explore',q:filter})}>搜尋 Comix</button></div> :
       <div className="book-grid">{items.map(s=><Card item={s} key={s.hid} open={hid=>go({area:'library',book:hid})}/>)}</div>}
