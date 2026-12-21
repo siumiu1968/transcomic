@@ -6,7 +6,7 @@ import { LanguageSelect } from './LanguageSelect'
 import { preferredLanguage } from './languages'
 import { api, errorText, resumeMarks, writeLocal } from './api'
 import { Segments, Back, Cover, Dialog, IconButton, Loading, Message } from './Shared'
-import { eligibleSelection, filterChapters, isBusy, seriesStatusLabel, statusLabel, synopsisText, type ChapterFilter, type TranslationMode } from './workbench'
+import { eligibleSelection, filterChapters, gptReady, translatedChapter, isBusy, seriesStatusLabel, statusLabel, synopsisText, type ChapterFilter, type TranslationMode } from './workbench'
 import type { Book, Chapter, Go, Job, Route, Status } from './types'
 
 const filters: [ChapterFilter,string][] = [['all','全部'],['pending','未翻譯'],['completed','已翻譯'],['failed','需處理']]
@@ -61,14 +61,18 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
     return()=>{mounted=false;active.current?.abort()}
   },[fetchBook])
   const live=jobs.filter(j=>j.series_hid===hid && ['running','queued'].includes(j.status)).map(j=>j.id+'-'+j.current_page).join(',')
+  const following=book?.chapters.some(c=>c.premiumBusy)
   const last=useRef(live)
   useEffect(()=>{
-    if (last.current===live) return
-    last.current=live
     const c=new AbortController()
-    void api<Data>('/books/'+hid+'?local=1',{signal:c.signal}).then(({book:b})=>{if(b&&!c.signal.aborted)setBook(b)}).catch(()=>{})
-    return()=>c.abort()
-  },[hid,live])
+    const reload=()=>void api<Data>('/books/'+hid+'?local=1',{signal:c.signal}).then(({book:b})=>{
+      if(b&&!c.signal.aborted)setBook(b)
+    }).catch(()=>{})
+    if(last.current!==live)reload()
+    last.current=live
+    const timer=following?window.setInterval(()=>{if(!document.hidden)reload()},6000):undefined
+    return()=>{c.abort();window.clearInterval(timer)}
+  },[hid,live,following])
   const mark=useMemo(()=>resumeMarks(book?[book.series]:[]).find(m=>m.hid===hid),[hid,book])
   const chapters=book?.chapters??[]
   const chosen=eligibleSelection(chapters,picked)
@@ -88,7 +92,13 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   const s=useChinese(book?.series,undefined,true)
   const d=book?.details
   const back=()=>go({...route,book:undefined,read:undefined})
-  const read=(id:number)=>go({...route,read:id})
+  const read=(id:number)=>{
+    const chapter=chapters.find(c=>c.id===id)
+    if(chapter&&(gptReady(chapter)||chapter.premiumBusy)&&preferredLanguage()==='zh-Hant'){
+      writeLocal('edition','image');writeLocal('translated',true)
+    }
+    go({...route,read:id,imagePage:undefined})
+  }
   const fallback=chapters.at(-1)
   const isLong=(s?.synopsis?.length??0)>180
   const queryNumber=/^\d{1,6}(?:\.\d{1,4})?$/.test(query.trim()) ? query.trim() : ''
@@ -132,20 +142,23 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
         </div>
       </div>
       {error && <Message retry={()=>void fetchBook(queryNumber?{number:queryNumber}:{refresh:true})}>{error}</Message>}
-      {selecting && <div className="selection-line"><button className="quiet" onClick={()=>setPicked(new Set(matching.filter(c=>!isBusy(c)&&c.status!=='completed').map(c=>c.id)))}>選取符合條件的未譯章節</button><button className="quiet" onClick={()=>setPicked(new Set())}>清除</button></div>}
+      {selecting && <div className="selection-line"><button className="quiet" onClick={()=>setPicked(new Set(matching.filter(c=>!isBusy(c)&&!translatedChapter(c)).map(c=>c.id)))}>選取符合條件的未譯章節</button><button className="quiet" onClick={()=>setPicked(new Set())}>清除</button></div>}
       {fetchNumber && <button className="more" disabled={loading} onClick={()=>void fetchBook({number:queryNumber})}>{loading?'搜尋中…':'在 Comix 搜尋第 '+queryNumber+' 話'}</button>}
       {!listed.length&&!fetchNumber&&!loading && <div className="empty"><p>{!chapters.length?'目前未有章節。':'沒有符合條件的章節。'}</p></div>}
       <div className="chapter-list">{listed.map(c=><button className="chapter" key={c.id} aria-pressed={selecting?picked.has(c.id):undefined} disabled={selecting&&isBusy(c)} onClick={()=>selecting?toggle(c):read(c.id)}>
         {selecting && <span className="check">{picked.has(c.id)&&<Check/>}</span>}
         <b>第 {c.number} 話</b><span className="chapter-name">{c.name}</span>
         {mark?.id===c.id && <span className="chapter-progress">{mark.total>0?'讀到第 '+mark.page+' 頁':'上次閱讀'}</span>}
-        {c.status!=='ready' && <span className={'status '+c.status}>{statusLabel(c.status)}</span>}
+        {c.premiumBusy?<span className="status translating">GPT 翻譯中</span>:
+          gptReady(c)?<span className="status completed">GPT 已翻譯</span>:
+          c.premiumPages?<span className="status review">GPT {c.premiumPages} / {c.page_count} 頁</span>:
+          c.status!=='ready' && <span className={'status '+c.status}>{statusLabel(c.status)}</span>}
         {!selecting&&<ChevronRight/>}
       </button>)}</div>
       {matching.length>showCount?<button className="more" onClick={()=>setShowCount(n=>n+80)}>顯示更多章節 <ChevronDown/></button>:
         !book.complete && !query && book.nextPage && <button disabled={loading} className="more" onClick={()=>void fetchBook({page:book.nextPage!})}>{loading?'載入目錄中…':'載入更多章節'}{book.lastPage>0 && <span>（{book.loadedPages} / {book.lastPage} 頁）</span>}</button>}
       {selecting && !!chosen.length && <div className="selection-bar"><span>已選 {chosen.length} 話</span><button className="primary" onClick={()=>setBatch({whole:false,ids:chosen.map(c=>c.id)})}>翻譯所選章節</button><IconButton label="取消選擇" onClick={()=>{setSelecting(false);setPicked(new Set())}}><X/></IconButton></div>}
-      {batch && <TranslateDialog openImages={id=>go({...route,read:id,imagePage:1})} batch={batch} book={s?{...book,series:s}:book} status={status} update={setBook} close={()=>setBatch(undefined)} done={message=>{setBatch(undefined);setPicked(new Set());setSelecting(false);refresh();notify(message)}}/>}
+      {batch && <TranslateDialog openImages={id=>go({...route,read:id,imagePage:1})} batch={batch} book={s?{...book,series:s}:book} status={status} update={setBook} close={()=>setBatch(undefined)} done={message=>{setBatch(undefined);setPicked(new Set());setSelecting(false);refresh();notify(message);void fetchBook({init:true})}}/>}
     </>}
   </>
 }
@@ -153,20 +166,24 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
 function TranslateDialog({batch,book,status,close,done,update,openImages}:{openImages:(id:number)=>void;batch:Batch;book:Book;status?:Status;close:()=>void;done:(message:string)=>void;update:(book:Book)=>void}) {
   const [target,setTarget]=useState(preferredLanguage)
   const [mode,setMode]=useState<TranslationMode>('balanced')
-  const [images,setImages]=useState(false)
+  const [engine,setEngine]=useState('standard')
   const [busy,setBusy]=useState(false)
   const [loading,setLoading]=useState(false)
   const [error,setError]=useState('')
   const ref=useRef<AbortController | null>(null)
   useEffect(()=>()=>ref.current?.abort(),[])
   const selected=batch.whole?book.chapters:eligibleSelection(book.chapters,new Set(batch.ids))
-  const reusable=target==='zh-Hant'?selected.filter(c=>c.status==='completed'):[]
+  const gpt=engine==='gpt'
+  const reusable=gpt?selected.filter(gptReady):target==='zh-Hant'?selected.filter(c=>c.status==='completed'):[]
   const missing=batch.whole && !book.complete
   const canOpenImages=!batch.whole && selected.length===1 && status?.premium.allowed
-  const imageMode=images && canOpenImages
+  const imageMode=engine==='image' && canOpenImages
+  const canGpt=status?.premium.allowed&&status.premium.automatic
+  const exhausted=gpt&&(status?.premium.editsRemaining===0||status?.premium.remaining===0)&&(missing||reusable.length!==selected.length)
+  const available=gpt?canGpt&&!exhausted:imageMode||status?.configured
   const submit=async()=>{
     if(imageMode)return openImages(selected[0].id)
-    if(busy||loading||!status?.configured)return
+    if(busy||loading||!available)return
     const ctrl=ref.current=new AbortController()
     setError('')
     let data=book
@@ -187,10 +204,11 @@ function TranslateDialog({batch,book,status,close,done,update,openImages}:{openI
       }
       if(ctrl.signal.aborted)return
       setBusy(true)
-      const request={ engine:'standard', language:target, mode, ...(batch.whole?{wholeSeries:book.series.hid}:{chapterIds:selected.map(c=>c.id)}) }
-      const {jobs,reused,joined}=await api<{jobs:Job[];reused:number[];joined:number[]}>('/translate',{method:'POST',body:JSON.stringify(request)})
-      writeLocal('language',target)
-      writeLocal('edition','standard')
+      const scope=batch.whole?{wholeSeries:book.series.hid}:{chapterIds:selected.map(c=>c.id)}
+      const request=gpt?{language:'zh-Hant',...scope}:{engine:'standard',language:target,mode,...scope}
+      const {jobs,reused,joined}=await api<{jobs:Job[];reused:number[];joined:number[]}>(gpt?'/premium/batch':'/translate',{method:'POST',body:JSON.stringify(request)})
+      writeLocal('language',gpt?'zh-Hant':target)
+      writeLocal('edition',gpt?'image':'standard')
       writeLocal('translated',true)
       const count=jobs.length-joined.length
       done([count&&('已加入 '+count+' 話'),joined.length&&('正在處理 '+joined.length+' 話'),reused.length&&('沿用 '+reused.length+' 話現成譯文')].filter(Boolean).join('，')+'。')
@@ -199,16 +217,18 @@ function TranslateDialog({batch,book,status,close,done,update,openImages}:{openI
   }
   return <Dialog title={batch.whole?'翻譯全套':'翻譯所選章節'} close={close} busy={busy}>
     <h3>{book.series.title}</h3>
-    <p>{missing?'會先讀取完整目錄，再翻譯未完成的章節。':'已選 '+selected.length+' 話'}{batch.whole && !missing?'，沿用現成譯文。':''}</p>
+    <p>{missing?'會先讀取完整目錄，再翻譯未完成的章節。':'已選 '+selected.length+' 話'}</p>
     {!imageMode && !!reusable.length && <p>已有 {reusable.length} 話譯文，會直接沿用。</p>}
-    <LanguageSelect value={imageMode?'zh-Hant':target} change={setTarget} status={status} disabled={busy||loading||!!imageMode}/>
-    {!imageMode&&target==='zh-Hans'&&<p>沿用繁中譯文轉換字形，不會重複翻譯。</p>}
-    <div className="form-row">翻譯方式<GlassSelect label="翻譯方式" value={imageMode?'image':'standard'} onChange={v=>setImages(v==='image')} disabled={busy||loading}><option value="standard">{status?.freeOnly?'標準翻譯（免費）':'標準翻譯'}</option>{canOpenImages&&<option value="image">{status?.premium.automatic?'圖片翻譯（Premium）':'手動合圖'}</option>}</GlassSelect></div>
-    {!imageMode&&<div className="form-row">翻譯品質<GlassSelect label="翻譯品質" value={mode} onChange={v=>setMode(v as TranslationMode)} disabled={busy||loading}><option value="fast">快速</option><option value="balanced">標準</option><option value="quality">細緻</option></GlassSelect></div>}
-    {!imageMode&&!status?.configured && <Message>翻譯服務暫未開放，仍可閱讀原文。</Message>}
+    <LanguageSelect value={imageMode||gpt?'zh-Hant':target} change={setTarget} status={status} disabled={busy||loading||!!imageMode||gpt}/>
+    {!imageMode&&!gpt&&target==='zh-Hans'&&<p>沿用繁中譯文轉換字形，不會重複翻譯。</p>}
+    <div className="form-row">翻譯方式<GlassSelect label="翻譯方式" value={engine} onChange={setEngine} disabled={busy||loading}><option value="standard">{status?.freeOnly?'標準翻譯（免費）':'標準翻譯'}</option>{canGpt&&<option value="gpt">GPT 圖片翻譯</option>}{canOpenImages&&<option value="image">{status?.premium.automatic?'選頁校訂':'手動合圖'}</option>}</GlassSelect></div>
+    {gpt&&!exhausted&&(missing||reusable.length!==selected.length)&&<p>使用 API 額度。未能安全嵌字時，譯文會顯示在原圖下方。</p>}
+    {exhausted&&<Message>本期圖片翻譯額度已用完，已完成的譯圖仍可閱讀。</Message>}
+    {!imageMode&&!gpt&&<div className="form-row">翻譯品質<GlassSelect label="翻譯品質" value={mode} onChange={v=>setMode(v as TranslationMode)} disabled={busy||loading}><option value="fast">快速</option><option value="balanced">標準</option><option value="quality">細緻</option></GlassSelect></div>}
+    {!imageMode&&!gpt&&!status?.configured && <Message>翻譯服務暫未開放，仍可閱讀原文。</Message>}
     {error&&<Message>{error}</Message>}
     {loading && <Loading>正在核對目錄 {book.loadedPages} / {book.lastPage||'…'} 頁</Loading>}
     <div className="dialog-actions"><button className="secondary" disabled={busy} onClick={close}>{loading?'停止載入':'取消'}</button>
-      <button className="primary" disabled={(!imageMode&&!status?.configured)||busy||loading||(!missing&&!selected.length)} onClick={()=>void submit()}>{imageMode?'選擇頁面':busy?'提交中…':missing?'載入全套並翻譯':reusable.length===selected.length?'使用現有譯文':'開始翻譯'}</button></div>
+      <button className="primary" disabled={!available||busy||loading||(!missing&&!selected.length)} onClick={()=>void submit()}>{imageMode ?'選擇頁面':busy?'提交中…':missing?'載入全套並翻譯':reusable.length===selected.length?'使用現有譯文':'開始翻譯'}</button></div>
   </Dialog>
 }

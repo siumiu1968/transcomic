@@ -10,6 +10,10 @@ test('catalogue and image budgets can be enabled independently and share the exp
   const env={TRANSCOMIC_IMAGE_API_KEY:'test',TRANSCOMIC_IMAGE_UNTIL:'2027-01-01T00:00:00Z',
     TRANSCOMIC_IMAGE_MAX_REQUESTS:'0',TRANSCOMIC_CATALOG_MAX_REQUESTS:'75'}
   assert.equal(catalogueSettings(env)?.limit,75)
+  const managed={...env,TRANSCOMIC_IMAGE_UNTIL:'never',TRANSCOMIC_CATALOG_MAX_REQUESTS:'provider'}
+  assert.equal(catalogueSettings(managed)?.limit,null)
+  assert.equal(catalogueSettings({...managed,TRANSCOMIC_IMAGE_UNTIL:''}),undefined)
+  assert.equal(catalogueSettings({...managed,TRANSCOMIC_CATALOG_MAX_REQUESTS:'0'}),undefined)
   assert.equal(catalogueSettings({...env,TRANSCOMIC_IMAGE_UNTIL:'invalid'}),undefined)
   assert.equal(catalogueSettings({...env,TRANSCOMIC_CATALOG_MAX_REQUESTS:'0',TRANSCOMIC_IMAGE_MAX_REQUESTS:'17'}),undefined)
 })

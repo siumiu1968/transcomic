@@ -1,0 +1,184 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import test, { type TestContext } from 'node:test'
+import sharp from 'sharp'
+import { Store } from './db.js'
+import { GptBatch } from './gpt-batch.js'
+import { sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
+import { proofread, type Lettering } from './gpt-lettering.js'
+import { imageModel, imageSettings } from './image-api.js'
+import { ImageJobs } from './image-jobs.js'
+import { PremiumStore } from './premium.js'
+
+const source=(n:number)=>({url:'https://example.org/'+n+'.webp',width:680,height:920})
+const settings=imageSettings({
+  TRANSCOMIC_IMAGE_API_KEY:'fixture-language',TRANSCOMIC_IMAGE_SECONDARY_KEY:'fixture-image',
+  TRANSCOMIC_IMAGE_MAX_REQUESTS:'80',TRANSCOMIC_IMAGE_MAX_EDITS:'12',TRANSCOMIC_IMAGE_UNTIL:'2099-02-03T00:00:00Z',
+})!
+const story={summary:'港口的故事。',terms:[{source:'Ari',aliases:['Aria'],translation:'亞里',note:'船長'}],chapters:[]}
+const usage={inputTokens:37,outputTokens:15}
+async function setup(t:TestContext,options:{provider?:boolean;blank?:boolean;edits?:number;reject?:boolean;unclear?:boolean;network?:boolean;art?:boolean}={}){
+  const dir=mkdtempSync(path.join(tmpdir(),'tc-sheets-'))
+  const store=new Store(dir)
+  const config=options.provider?imageSettings({TRANSCOMIC_IMAGE_API_KEY:settings.key,
+    TRANSCOMIC_IMAGE_SECONDARY_KEY:settings.imageKey,TRANSCOMIC_IMAGE_UNTIL:'never',
+    TRANSCOMIC_IMAGE_MAX_REQUESTS:'provider'})!:{...settings,edits:options.edits??settings.edits}
+  const images=new ImageJobs(store,new PremiumStore(dir),config)
+  store.upsertSeries({hid:'captain',title:'Captain',altTitles:[],url:'/title/captain',type:'manga',originalLanguage:'en',status:'releasing',poster:{},latestChapter:3})
+  store.upsertChapters('captain',[1,2,3].map(n=>({id:100+n,number:n,mangaId:10,volume:1,name:'',language:'en',url:'/test/'+n})))
+  for(const n of [101,102,103])store.upsertPages(n,[source(1),source(2),source(3)])
+  const blank=await sharp({create:{width:680,height:920,channels:3,background:'white'}}).png().toBuffer()
+  const page=await sharp(blank).composite([{input:Buffer.from('<svg width="220" height="220"><circle cx="110" cy="110" r="70"/></svg>'),top:0,left:0}]).png().toBuffer()
+  const log={guides:0,edits:0,proof:0,reads:0,reviewed:0,contexts:[] as StoryContext[],peak:0}
+  let inflight=0
+  const sourcePages={prepare:async()=>{},original:async(_id:number,position:number)=>options.blank||position===3?blank:page}
+  const model={
+    readStory:async(_title:string,_about:string,chapters:{number:number;positions:number[]}[],_terms:unknown,key:string)=>{
+      assert.equal(key,settings.key);assert.deepEqual(chapters.map(p=>p.number),[1,2,3])
+      assert.ok(chapters.every(p=>p.positions.join(',')==='1,2'));log.guides++
+      return {story,...usage}
+    },
+    translate:async(pages:DirectPage[],context:StoryContext,key:string)=>{
+      assert.equal(key,settings.key);log.reads++;log.contexts.push(context)
+      return {pages:pages.map(p=>({position:p.position,kind:options.art?'art' as const:'letter' as const,lines:options.art?[]:['右上・船長，出發吧！'],effects:[],
+        journal:options.art?[]:[{anchor:'Captain',choice:'船長',context:'船員的敬稱',number:context.number,position:p.position,confirmed:true}]})),...usage}
+    },
+    proofread:async(_pages:DirectPage[],draft:Lettering[],_context:StoryContext,key:string)=>{
+      assert.equal(key,settings.key);log.proof++
+      return {pages:draft.map(p=>options.unclear?{...p,kind:'unclear' as const}:p),...usage}
+    },
+    edit:async(sheet:{prompt:string;model:string},image:Buffer,key:string)=>{
+      assert.equal(key,settings.imageKey);assert.equal(sheet.model,imageModel);assert.match(sheet.prompt,/船長，出發吧/)
+      log.edits++
+      if(options.network)throw Error('transport')
+      inflight++;log.peak=Math.max(log.peak,inflight)
+      await new Promise(resolve=>setTimeout(resolve,45))
+      inflight--
+      return {image,...usage}
+    },
+    review:async(pages:DirectPage[],_images:Buffer[],_context:StoryContext,key:string)=>{
+      assert.equal(key,settings.key);log.reviewed++
+      return {pages:pages.map(p=>({position:p.position,problem:options.reject&&p.position===2?'漏了文字':'',notes:[]})),...usage}
+    },
+  }
+  const batch=new GptBatch(store,dir,sourcePages,images,config,model)
+  t.after(async()=>{await batch.stop();store.db.close();rmSync(dir,{recursive:true,force:true})})
+  return {store,batch,images,log,config}
+}
+
+test('provider-managed keys stay active, record usage and do not duplicate completed work',async t=>{
+  const {batch,images,store,log,config}=await setup(t,{provider:true})
+  assert.equal(config.end,Infinity)
+  assert.equal(images.status(false).automatic,false)
+  assert.equal(images.status(true).remaining,null)
+  assert.equal(images.status(true).editsRemaining,null)
+  const result=batch.enqueue([101,102])
+  await batch.idle()
+  assert.ok(result.jobs.every(job=>job.status==='completed'))
+  assert.equal(log.edits,2)
+  assert.deepEqual(batch.enqueue([101,102]).reused,[101,102])
+  assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM gpt_requests WHERE budget_until='never'").get()?.n,9)
+  assert.doesNotMatch(JSON.stringify(images.status(true)),/fixture-|Infinity|never/)
+})
+
+test('retain early translation choices and recent dialogue without leaking future chapters',()=>{
+  const journal=Array.from({length:55},(_,i)=>({number:i+1,position:1,anchor:'A'+i,choice:'譯名'+i,context:'人名',confirmed:true}))
+  const context=sceneContext({story:{...story,journal},number:40,position:3,terms:[]})
+  assert.equal(context.journal.length,20)
+  assert.equal(context.journal[0][1],'譯名0')
+  assert.equal(context.journal.at(-1)?.[1],'譯名39')
+})
+
+test('one submission deduplicates work, shares the notebook, skips blank pages, reuses results and protects private job history',async t=>{
+  const {batch,log,images,store}=await setup(t)
+  const first=batch.enqueue([102,101,101])
+  const joined=batch.enqueue([101,102])
+  assert.equal(first.jobs.length,2);assert.deepEqual(joined.joined,[101,102])
+  assert.equal(batch.recent(new Map()).length,0)
+  await batch.idle()
+  const history=batch.recent(new Map(first.jobs.map(j=>[j.id,false])))
+  assert.equal(history.length,2)
+  assert.ok(history.every(j=>j.status==='completed'&&j.generated===2&&j.skipped_pages===1&&!j.canCancel))
+  assert.equal(log.guides,1);assert.equal(log.edits,2);assert.equal(log.proof,2);assert.equal(log.peak,2)
+  assert.equal(images.status(true).remaining,71)
+  assert.equal(images.status(true).editsRemaining,10)
+  assert.doesNotMatch(JSON.stringify([history,images.status(true)]),/fixture-/)
+  const pages=batch.pages(101,store.listPages(101))
+  const url=new URL(pages.get(1)!.url!,'https://example.org')
+  assert.ok(batch.file(101,1,url.searchParams.get('v')!));assert.equal(batch.file(101,1,'wrong'),undefined)
+  assert.equal(pages.get(3)?.url,undefined)
+  assert.deepEqual(batch.enqueue([101,102]).reused,[101,102])
+  assert.equal(images.status(true).remaining,71)
+  batch.enqueue([103]);await batch.idle()
+  assert.ok(sceneContext(log.contexts.at(-1)!).journal.some(j=>j[1]==='船長'))
+  assert.equal(log.guides,1)
+  store.db.prepare("UPDATE pages SET source_url=source_url||'?rev=2' WHERE chapter_id=101 AND position=1").run()
+  assert.equal(batch.progress('captain').get(101),2)
+  assert.equal(batch.file(101,1,url.searchParams.get('v')!),undefined)
+  batch.enqueue([101]);await batch.idle()
+  assert.equal(log.edits,4);assert.equal(batch.progress('captain').get(101),3)
+})
+
+test('a solid chapter never opens the model, artwork alone never consumes image edits',async t=>{
+  const a=await setup(t,{blank:true})
+  a.batch.enqueue([101]);await a.batch.idle()
+  assert.equal(a.images.status(true).remaining,80)
+  assert.deepEqual(a.batch.enqueue([101]).reused,[101])
+  const b=await setup(t,{art:true})
+  b.batch.enqueue([101]);await b.batch.idle()
+  assert.equal(b.log.edits,0);assert.equal(b.log.proof,0);assert.equal(b.batch.progress('captain').get(101),3)
+})
+
+test('a failed visual check retries the affected page once and keeps only checked text beside the original',async t=>{
+  const {batch,log,store}=await setup(t,{reject:true})
+  batch.enqueue([101]);await batch.idle()
+  const pages=batch.pages(101,store.listPages(101))
+  assert.ok(pages.get(1)?.url);assert.equal(pages.get(2)?.url,undefined)
+  assert.equal(pages.get(2)?.notes[0].translation,'船長，出發吧！')
+  assert.equal(log.edits,2);assert.equal(log.reviewed,2);assert.equal(log.proof,2)
+  assert.deepEqual(batch.enqueue([101]).reused,[101])
+})
+
+test('missing dialogue cannot be cached as art or a finished translation',async t=>{
+  const {batch,log,store}=await setup(t,{unclear:true})
+  const result=batch.enqueue([101])
+  await batch.idle()
+  assert.equal(result.jobs[0].status,'review')
+  assert.equal(log.edits,0);assert.equal(log.reads,3)
+  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM gpt_scripts').get()!.n,0)
+  assert.equal(batch.progress('captain').get(101),1)
+})
+
+test('no paid replays on timeout, cancellation or exhaustion, and no silent switch to side notes',async t=>{
+  const a=await setup(t,{network:true})
+  const first=a.batch.enqueue([101])
+  await a.batch.idle()
+  assert.equal(first.jobs[0].status,'failed');assert.equal(a.log.edits,1)
+  assert.equal(a.images.status(true).editsRemaining,11)
+  const b=await setup(t,{edits:1})
+  const result=b.batch.enqueue([101,102,103])
+  assert.ok(b.batch.cancel(result.jobs[2].id))
+  await b.batch.idle()
+  assert.equal(b.log.edits,1);assert.equal(b.images.status(true).editsRemaining,0)
+  assert.equal(result.jobs[2].status,'cancelled')
+  assert.equal(result.jobs.filter(j=>j.status==='completed').length,1)
+  assert.equal(result.jobs.filter(j=>j.status==='failed').length,1)
+  assert.ok(result.jobs.every(j=>!j.printed))
+  b.config.end=0
+  assert.throws(()=>b.batch.enqueue([103]))
+})
+
+test('correction requires a valid page and line, and cannot preserve decisions the corrected line no longer supports',async()=>{
+  const image=await sharp({create:{width:320,height:420,channels:3,background:'white'}}).png().toBuffer()
+  const pages=[{position:8,image,width:320,height:420,blank:false}]
+  const draft:Lettering[]=[{position:8,kind:'letter',lines:['右上・他是船長。'],effects:[],journal:[{anchor:'Captain',choice:'船長',context:'身分',position:8,number:1,confirmed:true}]}]
+  const response=(line:number)=>async()=>Response.json({status:'completed',output:[{content:[{type:'output_text',
+    text:JSON.stringify({pages:[{position:8,complete:true,changes:[{line,translation:'他是醫生。'}]}]})}]}]})
+  const args=[pages,draft,{story,number:1,terms:[]},settings.key] as const
+  const edited=await proofread(...args,response(1))
+  assert.deepEqual(edited.pages[0].lines,['右上・他是醫生。'])
+  assert.deepEqual(edited.pages[0].journal,[])
+  assert.equal((await proofread(...args,response(2))).pages[0].kind,'unclear')
+})

@@ -25,7 +25,9 @@ export function Jobs({ items,active,go,status,refresh }: { items:Job[];active:nu
     if(pending)return
     setPending(job.id);setError('')
     try{
-      await api(busy(job)?'/jobs/'+encodeURIComponent(job.id)+'/cancel':'/translate',{method:'POST',body:JSON.stringify({chapterIds:[job.chapter_id],engine:'standard',language:targetOf(job)})})
+      const retry=job.engine==='gpt'?'/premium/batch':'/translate'
+      const body={chapterIds:[job.chapter_id],language:targetOf(job),engine:job.engine==='gpt'?undefined:'standard'}
+      await api(busy(job)?'/jobs/'+encodeURIComponent(job.id)+'/cancel':retry,{method:'POST',body:busy(job)?undefined:JSON.stringify(body)})
       refresh()
     }catch(e){setError(errorText(e))}finally{setPending('')}
   }
@@ -36,20 +38,22 @@ export function Jobs({ items,active,go,status,refresh }: { items:Job[];active:nu
     {error&&<Message>{error}</Message>}
     {!filtered.length && <div className="empty"><ListChecks/><h2>{!items.length?'未有翻譯紀錄':'沒有符合條件的翻譯紀錄'}</h2>{!items.length&&<button className="primary" onClick={()=>go({area:'explore'})}>探索漫畫</button>}</div>}
     <div className="jobs">{filtered.slice(0,limit).map(job=><article key={job.id} className="job">
-      <div className="job-title"><button onClick={()=>go({area:'jobs',book:job.series_hid})}>{job.series_title}</button><span>第 {job.chapter_number} 話{job.engine!=='image'&&' · '+labels[targetOf(job)]}{job.engine==='image'&&'，圖片翻譯第 '+job.positions?.join('、')+' 頁'}</span></div>
+      <div className="job-title"><button onClick={()=>go({area:'jobs',book:job.series_hid})}>{job.series_title}</button><span>第 {job.chapter_number} 話{job.engine==='gpt'?' · GPT 圖片翻譯':job.engine!=='image'&&' · '+labels[targetOf(job)]}{job.engine==='image'&&'，圖片翻譯第 '+job.positions?.join('、')+' 頁'}</span></div>
       <div className="job-bar">
         <strong className={'status '+job.status}>{job.status==='completed'&&<Check/>}{statusLabel(job.status)}</strong>
         {!!job.total_pages && <span>{job.current_page} / {job.total_pages} 頁</span>}
+        {!!job.generated&&<span>嵌字 {job.generated} 頁</span>}
+        {!!job.printed&&<span>圖外譯文 {job.printed} 頁</span>}
         {!!job.skipped_pages&&<span>略過 {job.skipped_pages} 頁</span>}
         {!!job.reused_pages&&<span>沿用 {job.reused_pages} 頁</span>}
         {busy(job)&&job.current_page===job.total_pages&&!!job.languages&&job.languages!=='[]'&&<span>排版 {job.variant_pages??0} / {job.total_pages}</span>}
         {busy(job)&&!!job.total_pages&&<progress value={job.current_page} max={job.total_pages}/>}
       </div>
       <div className="job-actions">
-        {job.engine==='image'||(busy(job)&&job.canCancel===false)?null:busy(job)?<IconButton label="取消翻譯" disabled={!!pending} onClick={()=>void update(job)}><X/></IconButton>:job.status!=='completed'&&<IconButton label="重新翻譯" disabled={!!pending||!status?.configured||items.some(j=>j.chapter_id===job.chapter_id&&busy(j))} onClick={()=>void update(job)}><RotateCw/></IconButton>}
+        {job.engine==='image'||(busy(job)&&job.canCancel===false)?null:busy(job)?<IconButton label="取消翻譯" disabled={!!pending} onClick={()=>void update(job)}><X/></IconButton>:job.status!=='completed'&&<IconButton label="重新翻譯" disabled={!!pending||(job.engine==='gpt'?!status?.premium.automatic:!status?.configured)||items.some(j=>j.chapter_id===job.chapter_id&&busy(j))} onClick={()=>void update(job)}><RotateCw/></IconButton>}
         <IconButton label={'閱讀第 '+job.chapter_number+' 話'} onClick={()=>{
           writeLocal('language',targetOf(job));writeLocal('translated',true)
-          writeLocal('edition',job.engine==='image'?'image':'standard')
+          writeLocal('edition',job.engine==='image'||job.engine==='gpt'?'image':'standard')
           go({area:'jobs',book:job.series_hid,read:job.chapter_id,imagePage:job.positions?.[0]})
         }}><ChevronRight/></IconButton>
       </div>

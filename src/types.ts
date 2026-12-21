@@ -38,6 +38,8 @@ export interface Chapter {
   name: string
   language: string
   page_count: number
+  premiumPages?: number
+  premiumBusy?: boolean
   translated_pages: number
   status: 'ready' | 'queued' | 'translating' | 'completed' | 'failed' | 'needs_retranslation'
   updated_at: string
@@ -60,7 +62,9 @@ export interface Job {
   reused_pages?: number
   variant_pages?: number
   canCancel?: boolean
-  engine?: 'standard' | 'image'
+  engine?: 'standard' | 'image' | 'gpt'
+  generated?: number
+  printed?: number
   positions?: number[]
   id: string
   chapter_id: number
@@ -83,6 +87,7 @@ export interface ReaderPage {
   translatedUrl: string | null
   notes?: {position:string; source:string; translation:string}[]
   premiumUrl?: string
+  premiumNotes?: ReaderPage['notes']
   needsRetranslation?: boolean
 }
 export interface ChapterData { chapter: Chapter; series: Series; pages: ReaderPage[] }
@@ -95,7 +100,7 @@ export interface Status {
   freeOnly: boolean
   model: string
   message?: string
-  premium: { allowed: boolean; automatic: boolean; remaining?: number; model?: string; until?: string }
+  premium: { allowed: boolean; automatic: boolean; remaining?: number | null; editsRemaining?: number | null; model?: string; until?: string }
   source: { blocked: boolean; message?: string }
 }
 export interface Feed { trending: SearchSeries[]; updates: SearchSeries[]; newTitles: SearchSeries[]; updated: number; cached?: boolean }

@@ -1,6 +1,7 @@
 import { PremiumInputError, type PremiumSheet, validImageSize } from './premium.js'
 
-export const imageModel = 'gpt-image-2.5-sunburst'
+export const imageModel = 'gpt-image-2.6-sunburst'
+export const dialogueModel = 'gpt-6-luna'
 export interface ImageResult {
   image: Buffer
   inputTokens?: number
@@ -9,17 +10,24 @@ export interface ImageResult {
 
 export function imageSettings(env: NodeJS.ProcessEnv = process.env) {
   const key = env.TRANSCOMIC_IMAGE_API_KEY?.trim()
-  const limit = Number(env.TRANSCOMIC_IMAGE_MAX_REQUESTS)
+  if (!key) return
   const until = env.TRANSCOMIC_IMAGE_UNTIL ?? ''
-  const end = Date.parse(until)
-  if (!key || !Number.isSafeInteger(limit) || limit < 1 || limit > 10000 ||
-      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/u.test(until) || !Number.isFinite(end) ||
-      new Date(end).toISOString() !== until.replace('Z','.000Z')) return
-  return { key, limit, until, end }
+  const end = until==='never' ? Infinity : Date.parse(until)
+  if (until!=='never' && (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/u.test(until) || !Number.isFinite(end) ||
+      new Date(end).toISOString() !== until.replace('Z','.000Z'))) return
+  // Explicit opt-in only. The provider enforces the monthly money limit on each key.
+  const provider = env.TRANSCOMIC_IMAGE_MAX_REQUESTS==='provider' && until==='never'
+  const limit = provider ? null : Number(env.TRANSCOMIC_IMAGE_MAX_REQUESTS)
+  const edits = env.TRANSCOMIC_IMAGE_MAX_EDITS===undefined ? limit : Number(env.TRANSCOMIC_IMAGE_MAX_EDITS)
+  if (limit!==null && (!Number.isSafeInteger(limit)||limit<1||limit>10000)) return
+  if (edits!==null && (!Number.isSafeInteger(edits)||edits<0||edits>(limit??10000))) return
+  // Split the work by endpoint. Never replay a timed-out edit under another key.
+  const imageKey = env.TRANSCOMIC_IMAGE_SECONDARY_KEY?.trim() || key
+  return { key, imageKey, limit, edits, until, end }
 }
 
 function failed(status: number, code: unknown) {
-  if (status === 402 || code === 'insufficient_quota' || code === 'billing_hard_limit_reached') return '圖片翻譯額度不足。原圖已保留。'
+  if (status === 402 || code === 'credit_balance_exhausted' || code === 'insufficient_quota' || code === 'billing_hard_limit_reached') return '圖片翻譯額度不足。原圖已保留。'
   if (status === 429) return '圖片服務暫時限流，請稍後再試。'
   if (status === 401 || status === 403 || status === 404) return '圖片模型未獲授權，請檢查專案權限。'
   if (code === 'content_policy_violation' || code === 'moderation_blocked') return '圖片服務未能處理這組內容。'
@@ -28,7 +36,7 @@ function failed(status: number, code: unknown) {
 
 const tokens = (n:unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined
 
-export async function editImage(sheet: PremiumSheet, source: Buffer, key: string, request = fetch): Promise<ImageResult> {
+export async function editImage(sheet: Pick<PremiumSheet,'model'|'width'|'height'|'prompt'>, source: Buffer, key: string, request = fetch, quality:'high'|'medium'='high'): Promise<ImageResult> {
   if (!key || sheet.model !== imageModel || !validImageSize(sheet.width,sheet.height) || source.length > 32 * 1024 * 1024) {
     throw new PremiumInputError('圖片或模型設定不符。')
   }
@@ -37,7 +45,8 @@ export async function editImage(sheet: PremiumSheet, source: Buffer, key: string
   form.set('image', new Blob([new Uint8Array(source)], {type:'image/png'}),'pages.png')
   form.set('prompt',sheet.prompt)
   form.set('size',sheet.width+'x'+sheet.height)
-  form.set('quality','high')
+  form.set('quality',quality)
+  form.set('complexity','high')
   form.set('output_format','png')
   form.set('n','1')
   // One explicit edit, no redirects, streaming previews, SDK retries, or paid fallback.

@@ -2,8 +2,14 @@ import type { Chapter, Job } from './types'
 
 export type TranslationMode = 'fast' | 'balanced' | 'quality'
 export type ChapterFilter = 'all' | 'pending' | 'completed' | 'failed'
+export function gptReady(c: Chapter): boolean {
+  return c.page_count > 0 && c.premiumPages === c.page_count
+}
+export function translatedChapter(c: Chapter): boolean {
+  return gptReady(c) || c.status === 'completed'
+}
 export function isBusy(chapter: Chapter): boolean {
-  return chapter.status === 'queued' || chapter.status === 'translating'
+  return !!chapter.premiumBusy || chapter.status === 'queued' || chapter.status === 'translating'
 }
 export function eligibleSelection(chapters: Chapter[], selected: Set<number>): Chapter[] {
   return chapters.filter((chapter) => selected.has(chapter.id) && !isBusy(chapter))
@@ -11,7 +17,11 @@ export function eligibleSelection(chapters: Chapter[], selected: Set<number>): C
 export function filterChapters(chapters: Chapter[], filter: ChapterFilter, query: string): Chapter[] {
   const term = query.trim().toLocaleLowerCase()
   return chapters.filter((chapter) => {
-    const matchesStatus = filter === 'all' || (filter === 'pending' ? chapter.status !== 'completed' && !isBusy(chapter) : filter === 'failed' ? ['failed', 'needs_retranslation'].includes(chapter.status) : chapter.status === filter)
+    const matchesStatus = filter === 'all' ||
+      (filter === 'pending' ? !translatedChapter(chapter) && !isBusy(chapter) :
+        filter === 'failed' ? !isBusy(chapter) && !gptReady(chapter) &&
+          (!!chapter.premiumPages || ['failed','needs_retranslation'].includes(chapter.status)) :
+        translatedChapter(chapter))
     return matchesStatus && (!term || `${chapter.number} ${chapter.name}`.toLocaleLowerCase().includes(term))
   })
 }
