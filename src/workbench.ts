@@ -1,6 +1,5 @@
 import type { Chapter, Job } from './types'
 
-export type TranslationMode = 'fast' | 'balanced' | 'quality'
 export type ChapterFilter = 'all' | 'pending' | 'completed' | 'failed'
 export function gptReady(c: Chapter): boolean {
   return c.page_count > 0 && c.premiumPages === c.page_count
@@ -33,4 +32,33 @@ export function seriesStatusLabel(status: string): string {
 }
 export function synopsisText(value: string): string {
   return value.replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/gu, '$1').replace(/[*_~`#>]+/gu, '').replace(/\s+/gu, ' ').trim()
+}
+
+export function jobBusy(job:Job) {
+  return job.status==='queued'||job.status==='running'
+}
+
+export function progressOf(jobs:Job[]){
+  const completed=jobs.filter(j=>j.status==='completed').length
+  const byPage=jobs.every(j=>j.total_pages>0)
+  const total=byPage?jobs.reduce((n,j)=>n+j.total_pages,0):jobs.length
+  const done=byPage?jobs.reduce((n,j)=>n+Math.min(j.total_pages,Math.max(0,j.current_page)),0):completed
+  const percent=total?Math.min(completed===jobs.length?100:99,Math.round(100*done/total)):0
+  return {completed,total,done,percent,unit:byPage?'頁':'話'}
+}
+
+// Count each requested chapter once, irrespective of retries, status filters or pagination.
+// Individual page corrections are separate from chapter translations.
+export function groupJobs(items:Job[]){
+  const groups=new Map<string,Job[]>()
+  const seen=new Set<string>()
+  for(const job of items){
+    const key=job.series_hid+'/'+job.engine
+    const unit=key+'/'+job.chapter_id+(job.engine==='image'?'/'+job.positions?.join(','):'')
+    if(seen.has(unit))continue
+    seen.add(unit)
+    if(!groups.has(key))groups.set(key,[])
+    groups.get(key)!.push(job)
+  }
+  return [...groups].map(([key,rows])=>({key,rows,summary:progressOf(rows)}))
 }

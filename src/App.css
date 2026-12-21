@@ -126,21 +126,44 @@
 .chapter b{font-weight:650;font-variant-numeric:tabular-nums}
 .chapter-name,.job-title button{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chapter-name{color:var(--muted);font-size:14px;flex:1}
-.chapter-progress{font-size:13px;color:var(--muted)}
+.chapter-progress{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.chapter-progress progress{width:clamp(38px,5vw,74px);height:5px}
 .chapter>svg{color:var(--muted);width:17px}
-.chapter[aria-pressed=true]{background:var(--highlight);box-shadow:inset 0 0 0 1px var(--active)}
+.chapter[aria-pressed=true]{background:var(--highlight);box-shadow:none}
 .check{width:19px;height:19px;border-radius:50%;border:1px solid var(--muted);display:grid;place-items:center;flex:none}
 .check svg{width:15px;height:15px;color:var(--on-accent)}
-.chapter[aria-pressed=true] .check{background:var(--accent);border-color:var(--accent)}
-.selection-bar{position:sticky;bottom:20px;border-radius:18px;border:1px solid var(--line);box-shadow:0 12px 40px #0002;padding:10px 12px 10px 22px;max-width:500px;margin:16px auto;background:var(--surface);gap:14px;font-weight:650;z-index:5}
+.translation .form-row span{color:var(--muted)}
+.redo-option{position:relative;display:flex;align-items:center;gap:10px;min-height:46px;font-size:14px;cursor:pointer;border-top:1px solid var(--line)}
+.redo-option input{position:absolute;width:21px;height:21px;margin:0;opacity:0;cursor:pointer}
+.redo-option .check{border-radius:6px;width:20px;height:20px}
+.redo-option:has(:disabled){opacity:.55;cursor:default}
+.tc[data-keyboard=true] .redo-option input:focus-visible+.check{outline:3px solid var(--focus);outline-offset:3px}
+.translation .dialog-actions{flex-wrap:wrap}
+.translation .dialog-actions .quiet{margin-right:auto;padding-inline:0}
+.chapter[aria-pressed=true] .check,.redo-option input:checked+.check{background:var(--accent);border-color:var(--accent)}
+.chapter-list:has(~.selection-bar) .chapter{scroll-margin-bottom:100px}
+.selection-bar{position:static;border-radius:18px;border:1px solid var(--line);box-shadow:0 12px 40px #0002;padding:10px 12px 10px 22px;max-width:500px;margin:16px auto;background:var(--surface);gap:14px;font-weight:650;z-index:5}
 .selection-bar>span{margin-right:auto}
-.job{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(170px,1fr) 94px;gap:6px 24px;padding:18px 0;border-bottom:1px solid var(--line)}
-.job-title{min-width:0;gap:14px}
-.job-title button{font-size:16px;font-weight:700;max-width:100%}
-.job-title span,.job-bar span{color:var(--muted);font-size:14px;white-space:nowrap}
+.inner:has(.selection-bar) .chapter-list:has(>.chapter:nth-child(7)){padding-bottom:6px}
+.chapter-list:has(>.chapter:nth-child(7))~.selection-bar{position:sticky;bottom:calc(12px + env(safe-area-inset-bottom))}
+.job-group{margin:8px 0 34px;--jobs-columns:minmax(0,1fr) minmax(285px,35%) 92px;font-variant-numeric:tabular-nums}
+.job-summary,.job{display:grid;grid-template-columns:var(--jobs-columns);align-items:center;gap:8px 20px}
+.job-summary{border-radius:20px;padding:19px 20px;background:var(--tint)}
+.job-title{align-items:start;flex-direction:column;min-width:0;gap:4px}
+.job-title button{font-size:19px;font-weight:750;max-width:100%;text-align:left}
+.job-title span,.job-bar span,.job-unknown,.job-name small{color:var(--muted);font-size:14px;white-space:nowrap}
+.job{padding:13px 20px;border-bottom:1px solid var(--line)}
+.job:last-child{border:0}
 .job-actions{justify-content:end;gap:4px;grid-column:3;grid-row:1}
+.job-name{display:flex;gap:8px 16px;align-items:center;flex-wrap:wrap}
 .job-bar{gap:14px;min-width:0}
-.job-bar progress{max-width:140px;width:100%}
+.job-bar progress{flex:1;width:0;height:5px}
+.job-bar span{min-width:78px;text-align:right}
+.job-bar strong{min-width:3.25em;text-align:right}
+.job-summary progress{height:8px}
+.job-summary strong{font-size:20px;color:var(--active)}
+.job-summary .job-bar{grid-column:2/-1}
+.job-unknown{grid-column:2}
 .job-error{grid-column:1/-1;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
 .status{color:var(--muted);display:inline-flex;align-items:center;gap:5px;font-size:13px;font-weight:600}
 .status svg{width:16px;height:16px}
@@ -188,12 +211,18 @@
   .chapter-toolbar .filter,.tools>.filter{max-width:none;flex:1}.filter input{font-size:16px}
   .chapter-toolbar .tools{gap:18px}
   .seg button{flex:1}.title-line{padding:12px 0 20px}
-  .selection-bar{bottom:calc(12px + env(safe-area-inset-bottom))}
+  .selection-bar{margin-bottom:calc(12px + env(safe-area-inset-bottom))}
 
-  .job{grid-template-columns:minmax(0,1fr) auto;gap:6px 9px;padding:16px 0}
-  .job-actions{grid-column:2;grid-row:1/3}.job-bar{grid-column:1;gap:10px}
-  .job-title{gap:8px}.job-title button{font-size:15px}.job-title span,.job-bar span{font-size:13px}
-  .job-error{font-size:12px}.job .ico{width:33px}
+  .job-group{--jobs-columns:minmax(0,1fr) auto}
+  .job-summary{grid-template-columns:minmax(0,1fr);gap:10px;padding:14px 16px}
+  .job-summary .job-bar,.job-bar,.job-unknown{grid-column:1;gap:8px}
+  .job-bar span{min-width:0;text-align:left}
+  .job-bar span,.job-name small,.job-title span{font-size:12px}
+  .job{gap:6px 9px;padding:14px 10px}
+  .job-actions{grid-column:2;grid-row:1/3}
+  .job-title button{font-size:17px}.job-summary strong{font-size:17px}
+  .job-name{gap:4px 9px}
+  .job-error{font-size:12px}.job .ico{width:36px}
 }
 @media(max-width:680px){
   .inner{padding-bottom:44px}
@@ -241,7 +270,10 @@
   .chapter-toolbar .seg button,.title-line .seg button{padding:5px 8px;font-size:13px}
   .title-line .seg{flex-wrap:wrap}
   .title-line .seg button{flex:1 0 auto}
-  .chapter{gap:7px}.chapter-progress{max-width:28%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  .chapter{gap:7px}.chapter-progress{flex-direction:column;gap:3px;min-width:46px}.chapter-progress progress{width:48px}
+  .translation .dialog-actions{gap:8px}
+  .tc .translation .dialog-actions .primary{min-width:0;padding-inline:14px}
+  .tc .translation .dialog-actions .secondary{padding-inline:12px}
 }
 @media(max-width:350px){
   .brand{font-size:18px;gap:4px}.brand img{width:32px;height:32px}.mast-end{gap:4px}

@@ -57,12 +57,11 @@ export interface Book {
   refreshed: number
 }
 export interface Job {
-  languages?: string
+  retranslate?: number
   skipped_pages?: number
   reused_pages?: number
-  variant_pages?: number
   canCancel?: boolean
-  engine?: 'standard' | 'image' | 'gpt'
+  engine: 'image' | 'gpt'
   generated?: number
   printed?: number
   positions?: number[]
@@ -97,7 +96,6 @@ export interface Status {
   languages?: Language[]
   provider: string
   configured: boolean
-  freeOnly: boolean
   model: string
   message?: string
   premium: { allowed: boolean; automatic: boolean; remaining?: number | null; editsRemaining?: number | null; model?: string; until?: string }
