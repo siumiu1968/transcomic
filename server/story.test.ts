@@ -34,6 +34,17 @@ test('a confident laugh belongs to its bubble, never to the entire illustration'
   }
 })
 
+test('a cut frame cannot add a phantom letter to a verified short bubble',()=>{
+  const marks={text:'y',box:{x:281,y:929,width:32,height:32},engine:'tesseract' as const,confidence:89}
+  const laugh={text:'HAHA...',box,inBubble:true,engine:'rapidocr' as const,confidence:100}
+  assert.deepEqual(distinctRows([laugh,marks]),[laugh])
+  assert.deepEqual(distinctRows([marks]),[marks])
+  for(const other of [{text:'I'},{text:'A'},{text:'あ'},{text:'y!'},{text:'yes'},
+    {confidence:97},{box:{...box,y:620}},{engines:['rapidocr' as const]}]){
+    assert.equal(distinctRows([laugh,{...marks,...other}]).length,2)
+  }
+})
+
 test('only two active engines may skip art. Dialogue, cropped words, non-Latin text and numbers remain',()=>{
   assert.equal(noStoryText(detection()),true)
   assert.equal(noStoryText(detection(word('…!!'),word('SS',39,'tesseract'))),true)

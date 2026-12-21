@@ -29,7 +29,12 @@ export function distinctRows(hints: OcrHint[]) {
   const legal=hints.some(h=>/all rights reserved|published under license/iu.test(h.text))
   const rows = hints.filter(h => (h.confidence ?? 100) >= (h.engine === 'tesseract' ? 82 : h.text.length===1?70:52)
     && /[\p{L}\p{N}]/u.test(h.text))
+  // Speed lines on a cut balloon sometimes produce a single lowercase
+  // consonant in Tesseract alone. Never drop a lone cry or a corroborated line.
+  const shortBubble=rows.some(h=>h.inBubble)
   return rows.filter(h => !attribution(h.text) &&
+    !(shortBubble && h.engine==='tesseract' && !h.engines?.includes('rapidocr') &&
+      (h.confidence??100)<95 && (h.box.y<60 || h.box.y+h.box.height>940) && /^[b-df-hj-np-tv-z]$/u.test(h.text)) &&
     !(promo && /(?:chapter error reports|your favorite series|entertainment activities|miss any updates|our discord|recruitment|discord\.gg)/iu.test(h.text)) &&
     !(legal && /^(?:partners|studio\w*|all rights reserved.*|translation and localization.*|published under license.*|tappytoon|alive)$/iu.test(h.text.trim())) &&
     !/^(?:read early on[.!]?|https?:\/\/\S+|join our discord.+|.*recruitment processes.*|(?:translation and localization|studioalive)\b.*)$/iu.test(h.text.trim()) &&
