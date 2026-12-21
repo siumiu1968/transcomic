@@ -5,7 +5,7 @@ import { noStoryText, distinctRows } from './story.js'
 import { reusablePage } from './db.js'
 import { protectArtwork, annotate } from './lettering.js'
 import { lostNegation } from './local-dialogue.js'
-import { narrative } from './local-vision.js'
+import { localVision, narrative } from './local-vision.js'
 import { mangaRequest } from './vision-connector.js'
 import { sheetPrompt } from './premium.js'
 import type { OcrDetection, OcrWord } from './ocr.js'
@@ -72,4 +72,26 @@ test('private connector accepts bounded comic tasks only and never forwards a ca
   assert.deepEqual(result?.format.required,['t1'])
   for(const invalid of [{language:'de'},{image:'xxx'},{title:'abc\n'},{lines:Array(81).fill('A')},{terms:[['a']]}])assert.equal(mangaRequest({...input,...invalid}),undefined)
   assert.equal(mangaRequest({...input,language:'ko'})?.messages[1].images,undefined)
+})
+
+test('failed vision can use verified text only for a high-confidence dialogue note',async t=>{
+  const previous=process.env.TRANSCOMIC_VISION_SOCKET
+  process.env.TRANSCOMIC_VISION_SOCKET='/test/unused.sock'
+  t.after(()=>{if(previous===undefined)delete process.env.TRANSCOMIC_VISION_SOCKET
+    else process.env.TRANSCOMIC_VISION_SOCKET=previous})
+  const input=await sharp({create:{width:25,height:25,channels:3,background:'#efefef'}}).png().toBuffer()
+  const calls:string[]=[]
+  const dialogue={text:"IT'S FINALLY OVER.",box,confidence:100}
+  const output=await localVision(input,[dialogue],undefined,async data=>{
+    calls.push(data.language)
+    if(data.image)return
+    assert.deepEqual(data.lines,[dialogue.text])
+    return ['終於結束了。']
+  })
+  assert.deepEqual(calls,['zh-Hant','zh-Hant-text'])
+  assert.equal(output?.[0].text,'終於結束了。')
+  assert.equal(output?.[0].side,true)
+  for (const bad of [{...dialogue,confidence:67},{...dialogue,text:'Lettering: Sample'}]){
+    assert.equal(await localVision(input,[bad],undefined,async data=>{assert.ok(data.image);return}),undefined)
+  }
 })

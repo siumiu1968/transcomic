@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
 import sharp from 'sharp'
 import { Converter } from 'opencc-js'
-import { localDialogue, lostNegation } from './local-dialogue.js'
+import { localCandidates, localDialogue, lostNegation } from './local-dialogue.js'
 import { containsTerm, matchingTerms } from './glossary.js'
 import type { OcrAnchor, TranslationContext } from './translator.js'
 import type { TranslationBox, PageNote } from './types.js'
@@ -38,7 +38,7 @@ export async function translateLines(input:VisionInput) {
       headers:{'Content-Type':'application/json'}},res=>{
       if (res.statusCode!==200) {
         res.resume()
-        resolve(res.statusCode===429||res.statusCode===502?'busy':undefined)
+        resolve(res.statusCode===429?'busy':undefined)
         return
       }
       let body=''
@@ -76,20 +76,27 @@ export function narrative(text:string) {
       || /[a-z]{2,}[\s!?.]+[a-z]{2,}/iu.test(text) || /[a-z]{7,}/iu.test(text))
 }
 
-export async function localVision(image:Buffer,anchors:OcrAnchor[],context?:TranslationContext) {
+export async function localVision(image:Buffer,anchors:OcrAnchor[],context?:TranslationContext,
+  send:typeof translateLines=translateLines) {
   if (!visionAvailable() || !anchors.length || anchors.length>80) return
   const lines=anchors.map(a=>clean(a.text).replace(/([A-Z]{2,})- +([A-Z]{2,})/gu,'$1$2'))
   const terms=matchingTerms(lines,context?.seriesMemory)
   const previous=(context?.previousRegions??[]).slice(-3).map(r=>clean(r.source+' → '+r.translation).slice(0,230))
   const jpeg=await sharp(image).rotate().resize({width:1440,height:1856,fit:'inside',withoutEnlargement:true}).jpeg({quality:90}).toBuffer()
-  const raw=await translateLines({title:clean(context?.seriesTitle??'').slice(0,100)||'Comic',language:'zh-Hant',
-    terms,previous,image:jpeg.toString('base64'),lines})
-  if (!raw) return
+  const title=clean(context?.seriesTitle??'').slice(0,100)||'Comic'
+  let raw=await send({title,language:'zh-Hant',terms,previous,image:jpeg.toString('base64'),lines})
+  const fallback=!raw
+  if (fallback && localCandidates(anchors,title) && anchors.every(a=>(a.confidence??0)>=90 && narrative(a.text))) {
+    // A vision request can fail to produce the specified JSON. Retain the
+    // verified transcript as a margin note instead of erasing any artwork.
+    raw=await send({title,language:'zh-Hant-text',terms,previous,lines})
+  }
+  if (!raw || raw.length!==lines.length) return
   const entries=raw.map((t,i)=>{
     const value=t.replace(/^[~～#\s]+|[~～#\s]+$/gu,'')
     const doubtful = lines[i].length<=3 && !/[!?]/u.test(lines[i]) && (anchors[i].confidence??100)<96
     const spoken=narrative(lines[i])
-    const side = (/^[~～]/u.test(t) && !spoken) || anchors[i].box.y<=1 || anchors[i].box.y+anchors[i].box.height>=999
+    const side = fallback || (/^[~～]/u.test(t) && !spoken) || anchors[i].box.y<=1 || anchors[i].box.y+anchors[i].box.height>=999
     const required = !doubtful && spoken && !/^(?:SS[ S]*|(?:by\s*)?eiichiro oda|(?:\w+\.)+\w+|[a-z]+(?:studio|scans))$/iu.test(lines[i])
     const text = /^to be continued[.!…\s]*$/iu.test(lines[i])?'待續':value && !t.startsWith('#') && /[\p{Script=Han}\d]/u.test(value) && !/[a-z]{3,}/iu.test(value)
       ? traditional(value) : '#'
@@ -97,7 +104,7 @@ export async function localVision(image:Buffer,anchors:OcrAnchor[],context?:Tran
   })
   const fix = entries.filter(e=>e.repair)
   if (fix.length) {
-    const resolved = await translateLines({title:clean(context?.seriesTitle??'').slice(0,100)||'Comic',language:'zh-Hant-text',
+    const resolved = await send({title:clean(context?.seriesTitle??'').slice(0,100)||'Comic',language:'zh-Hant-text',
       terms,previous,lines:fix.map(e=>lines[e.index])})
     for(const [i,entry] of fix.entries()) {
       const replacement=resolved?.[i]?.replace(/^[~～#\s]+|[~～#\s]+$/gu,'')
@@ -116,7 +123,7 @@ export async function localVision(image:Buffer,anchors:OcrAnchor[],context?:Tran
     if (verified && checks.every((e,i)=>!problem(e.index,verified[i]))) {
       for(const [i,e] of checks.entries()) e.text=traditional(verified[i])
     } else {
-      const corrected=await translateLines({title:clean(context?.seriesTitle??'').slice(0,100)||'Comic',language:'zh-Hant-text',terms,previous,
+      const corrected=await send({title:clean(context?.seriesTitle??'').slice(0,100)||'Comic',language:'zh-Hant-text',terms,previous,
         lines:checks.map(e=>lines[e.index].slice(0,580)+(lostNegation(lines[e.index],e.text)
           ?'（譯文必須保留否定含義。）':plural(e.index,e.text)?'（這裡指全部，請保留複數。）':'（沿用指定譯名。）'))})
       if (!corrected || corrected.some((s,i)=>problem(checks[i].index,traditional(s)) || /[a-z]{3,}/iu.test(s) || !/\p{Script=Han}/u.test(s))) return
