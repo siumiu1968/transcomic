@@ -417,7 +417,7 @@ export function groupAnchorHints(hints: OcrHint[]): OcrAnchor[] {
     }
   }
   const anchors = groups.map((group) => {
-    const rows = group.map((hint) => hint.box)
+    const rows = group.flatMap((hint) => hint.ending ? [hint.box, hint.ending] : [hint.box])
     const x = Math.min(...rows.map((box) => box.x)), y = Math.min(...rows.map((box) => box.y))
     return {
       text: group.sort((a, b) => a.box.y - b.box.y || a.box.x - b.box.x).map((hint) => hint.text).join(' '),
