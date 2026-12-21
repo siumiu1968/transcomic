@@ -6,6 +6,7 @@ import { config } from './config.js'
 import { editionTerms } from './glossary.js'
 import { validLanguage, variant } from './variants.js'
 import { protectArtwork, annotate } from './lettering.js'
+import { soundBoxes, soundNotes } from './effects.js'
 import { noStoryText } from './story.js'
 import { reusablePage, type Store } from './db.js'
 import type { ComicSource } from './comix.js'
@@ -69,6 +70,7 @@ export class TranslationQueue {
     private readonly translator: MangaTranslator,
     concurrency = config.translationChapterConcurrency,
     private readonly detectOcr: OcrDetector = detectOcrWordsDetailed,
+    private readonly renderVariant: typeof variant = variant,
   ) {
     this.workerLimit = Number.isSafeInteger(concurrency) && concurrency > 0 ? Math.min(concurrency, 4) : 1
   }
@@ -371,9 +373,17 @@ export class TranslationQueue {
           this.store.updateJob(job.id, { current_page: page.position })
           continue
         }
+        const effects = await soundBoxes(original)
         if (noStoryText(originalDetection)) {
-          this.store.completePageTranslation(chapter.id, page.position, originalRelative, JSON.stringify({ regions: [], skipped: 'no-text' }))
-          this.store.updateJob(job.id, { current_page: page.position, skipped_pages:++skippedPages })
+          // Graphic lettering is part of the artwork. It does not need a page edit.
+          const notes = await soundNotes(original,effects,{regions:[]})
+          if (this.stopping) { this.requeueAfterShutdown(job,chapter.id,activePosition); return }
+          if (this.store.getJob(job.id)?.status==='cancelled') return
+          const meta = effects.length ? {regions:[],verified:true,engine:'lettering'} : {regions:[],skipped:'no-text'}
+          this.store.completePageTranslation(chapter.id,page.position,originalRelative,JSON.stringify(meta),[],
+            effects.length ? JSON.stringify(notes) : '')
+          if(!effects.length) skippedPages++
+          this.store.updateJob(job.id, { current_page: page.position, skipped_pages:skippedPages })
           continue
         }
         const originalOcr = originalDetection.words
@@ -509,6 +519,7 @@ export class TranslationQueue {
           this.store.updatePage(chapter.id, page.position, { status: 'pending', error: '' })
           return
         }
+        const effectNotes = effects.length ? JSON.stringify(await soundNotes(original,effects,translation)) : ''
         const output = translation.regions.length ? translatedRelative : originalRelative
         if (output !== originalRelative) await atomicWrite(path.join(config.dataDir, output), rendered.image)
         if (this.stopping) {
@@ -525,6 +536,7 @@ export class TranslationQueue {
           output,
           translationJson(),
           translation.memory_delta ?? [],
+          effectNotes,
         )
         currentChapterContext.push(translationJson())
         this.store.updateJob(job.id, { current_page: page.position })
@@ -542,14 +554,26 @@ export class TranslationQueue {
         if (!validLanguage(lang)) break
         renderedLanguages.add(lang)
         this.store.updateJob(job.id,{variant_pages:0})
-        for(const p of this.store.listPages(chapter.id)) {
-          if(this.stopping) { this.requeueAfterShutdown(job,chapter.id,0); return }
-          if(this.store.getJob(job.id)?.status==='cancelled')return
-          try {
-            await variant(config.dataDir,p,lang,series?.title??'Comic',lang==='zh-Hans'?[]:glossary[lang])
-            this.store.updateJob(job.id,{variant_pages:p.position})
-          } catch { variantProblem='繁中已完成，其他語言尚未完成，請重試。'; break }
+        const languagePages=this.store.listPages(chapter.id)
+        const retry:typeof languagePages=[]
+        let ready=0, failures=0
+        // Revisit an isolated rejection after later pages. Stop for an outage.
+        for (const pass of [languagePages,retry]) {
+          for (const p of pass) {
+            if (this.stopping) { this.requeueAfterShutdown(job,chapter.id,0); return }
+            if (this.store.getJob(job.id)?.status==='cancelled') return
+            try {
+              await this.renderVariant(config.dataDir,p,lang,series?.title??'Comic',lang==='zh-Hans'?[]:glossary[lang])
+              failures=0
+              this.store.updateJob(job.id,{variant_pages:++ready})
+            } catch {
+              if (pass===languagePages) retry.push(p)
+              if (++failures>=2) break
+            }
+          }
+          if (failures>=2) break
         }
+        if (ready<languagePages.length) variantProblem='繁中已完成，其他語言尚未完成，請重試。'
       }
       if(this.store.getJob(job.id)?.status==='cancelled')return
       this.store.updateJob(job.id, {

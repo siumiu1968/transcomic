@@ -145,6 +145,9 @@ export class Store {
     if (!pageColumns.some((column) => column.name === 'translation_json')) {
       this.db.exec("ALTER TABLE pages ADD COLUMN translation_json TEXT NOT NULL DEFAULT ''")
     }
+    if (!pageColumns.some((column) => column.name === 'effects_json')) {
+      this.db.exec("ALTER TABLE pages ADD COLUMN effects_json TEXT NOT NULL DEFAULT ''")
+    }
     if (!pageColumns.some((column) => column.name === 'scramble')) {
       // NULL marks rows created before scramble metadata existed, so they are refreshed once.
       this.db.exec('ALTER TABLE pages ADD COLUMN scramble INTEGER')
@@ -307,6 +310,7 @@ export class Store {
         original_path=CASE WHEN $invalidate THEN '' ELSE original_path END,
         translated_path=CASE WHEN $invalidate THEN '' ELSE translated_path END,
         translation_json=CASE WHEN $invalidate THEN '' ELSE translation_json END,
+        effects_json=CASE WHEN $invalidate THEN '' ELSE effects_json END,
         status=CASE WHEN $invalidate THEN 'pending' ELSE status END,
         error=CASE WHEN $invalidate THEN '' ELSE error END
     `)
@@ -372,11 +376,12 @@ export class Store {
     translatedPath: string,
     translationJson: string,
     memoryDelta: readonly TranslationMemoryDelta[] = [],
+    effectsJson = '',
   ): number {
     const chapter = this.db.prepare('SELECT series_hid FROM chapters WHERE id=?').get(chapterId) as { series_hid: string } | undefined
     if (!chapter) throw new Error(`章節 ${chapterId} 不存在`)
     const update = this.db.prepare(`
-      UPDATE pages SET translated_path=?, translation_json=?, status='completed', error=''
+      UPDATE pages SET translated_path=?, translation_json=?, effects_json=?, status='completed', error=''
       WHERE chapter_id=? AND position=?
     `)
     const insert = this.db.prepare(`
@@ -386,7 +391,7 @@ export class Store {
     let inserted = 0
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      const result = update.run(translatedPath, translationJson, chapterId, position)
+      const result = update.run(translatedPath, translationJson, effectsJson, chapterId, position)
       if (Number(result.changes) !== 1) throw new Error(`頁面 ${chapterId}/${position} 不存在`)
       for (const raw of memoryDelta) {
         const category = raw.category
@@ -462,7 +467,7 @@ export class Store {
   resetChapterTranslation(id: number): void {
     this.db.exec('BEGIN')
     try {
-      this.db.prepare("UPDATE pages SET translated_path='', translation_json='', status='pending', error='' WHERE chapter_id=?").run(id)
+      this.db.prepare("UPDATE pages SET translated_path='', translation_json='', effects_json='', status='pending', error='' WHERE chapter_id=?").run(id)
       this.setChapterStatus(id, 'ready')
       this.db.exec('COMMIT')
     } catch (error) {

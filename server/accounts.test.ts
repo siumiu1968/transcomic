@@ -49,7 +49,9 @@ test('two private files start empty, never inherit a legacy shelf and can reuse 
   second.follow('j',false)
   assert.equal(second.history().get('j'),false)
   assert.equal(store.listJobs(160,[...second.history().keys()])[0].id,'j')
-  store.completePageTranslation(501,1,'result.webp','{"regions":[],"skipped":"solid"}')
+  store.completePageTranslation(501,1,'result.webp','{"regions":[],"verified":true}',[],
+    '[{"source":"ドサッ","position":"中間"}]')
+  assert.equal(JSON.parse(store.listPages(501)[0].effects_json!)[0].source,'ドサッ')
   store.setChapterStatus(501,'completed')
   assert.equal(store.isComplete(501,root),false)
   fs.writeFileSync(path.join(root,'result.webp'),'fixture')
@@ -62,5 +64,6 @@ test('two private files start empty, never inherit a legacy shelf and can reuse 
   assert.equal(accounts.for(b).marks(store).length,0)
   assert.equal(fs.readdirSync(path.join(root,'accounts')).length,2)
   store.upsertPages(501,[{url:'https://example.org/new.webp',width:300,height:500}])
+  assert.equal(store.listPages(501)[0].effects_json,'')
   assert.equal(store.isComplete(501,root),false)
 })

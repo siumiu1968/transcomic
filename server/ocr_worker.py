@@ -89,8 +89,12 @@ def main() -> None:
             image = cv2.imdecode(np.frombuffer(base64.b64decode(encoded, validate=True), dtype=np.uint8), cv2.IMREAD_COLOR)
             if image is None:
                 raise ValueError("invalid image")
-            words = [word for index, item in enumerate(_recognise(engine, args.backend, image)) if (word := _word(item, args.backend, index))]
-            response = {"id": request_id, "words": words}
+            if request.get("effects_only") is True and args.backend == "rapidocr":
+                from effects import detect
+                response = {"id": request_id, "words": [], "effects": detect(image)}
+            else:
+                words = [word for index, item in enumerate(_recognise(engine, args.backend, image)) if (word := _word(item, args.backend, index))]
+                response = {"id": request_id, "words": words}
         except Exception as error:
             response = {"id": request_id, "error": f"{type(error).__name__}: {error}", "words": []}
         sys.stdout.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n")

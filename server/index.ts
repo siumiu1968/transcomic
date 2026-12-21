@@ -11,6 +11,7 @@ import { LibraryMedia } from './media.js'
 import { hasTranslationOutput, Store } from './db.js'
 import { shutdownOcrWorkers } from './ocr.js'
 import { presentJobError, TranslationQueue } from './queue.js'
+import { withEffects } from './effects.js'
 import { validLanguage, notesOf, isVariantReady, savedVariant } from './variants.js'
 import { visionAvailable } from './local-vision.js'
 import { MangaTranslator } from './translator.js'
@@ -241,7 +242,8 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
     translatedUrl: standard && (!validLanguage(lang)||other)
       ? `/transcomic/api/media/translated/${chapterId}/${page.position}`+(validLanguage(lang)?'?lang='+lang:'')
       : null,
-    notes: !standard ? [] : validLanguage(lang) ? other?.notes??[] : notesOf(page.translation_json),
+    notes: !standard || (validLanguage(lang) && !other) ? [] : withEffects(
+      other?.notes ?? notesOf(page.translation_json), page.effects_json, lang),
     premiumUrl: validLanguage(lang)?undefined:translated?.get(page.position),
     needsRetranslation: page.status === 'needs_retranslation',
   }}))
