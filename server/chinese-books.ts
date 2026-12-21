@@ -20,7 +20,11 @@ const clean=(s:string)=>s.replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/gu,'$1')
   .replace(/https?:\/\/[^\s)]+/gu,'').replace(/<[^>]+>/gu,' ').replace(/\s+/gu,' ').trim()
 const normalize=(s:string)=>traditional(s.trim().normalize('NFKC')).toLowerCase()
 const editions=new Map([['one piece','海賊王'],['dragon ball','龍珠'],['naruto','火影忍者'],['bleach','死神'],['blue lock','藍色監獄']])
-const summary=(b:BookText)=>clean(b.synopsis??'').replace(/\*\*/g,'').slice(0,3500)
+const summary=(b:BookText)=>{
+  const text=b.synopsis?.trim()??''
+  if(/^\[title\]\(https?:\/\/[^)]+\)$/iu.test(text))return ''
+  return clean(text).replace(/\*\*/g,'').slice(0,3500)
+}
 const nativeTitle=(title:string)=>editions.get(normalize(title))??(chinese(title)?traditional(title):'')
 const schema={type:'object',required:['books'],additionalProperties:false,properties:{
   books:{type:'array',items:{type:'object',required:['id','title','synopsis'],additionalProperties:false,
@@ -135,7 +139,7 @@ export class ChineseBooks {
       this.start()
     }
     if(enqueue&&priority&&this.waiting.has(b.hid))this.priority.add(b.hid)
-    return {title:existing||b.title,originalTitle:b.title,...(details&&{synopsis:synopsis||b.synopsis}),
+    return {title:existing||b.title,originalTitle:b.title,...(details&&{synopsis:source?synopsis||b.synopsis:''}),
       ...((!existing||source&&!synopsis)&&this.available()&&{localizing:true,sourceDigest:digest})}
   }
   private available(){return !!this.settings&&this.settings.end>Date.now()&&!this.stopping&&!this.paused&&this.retryAfter<=Date.now()}
