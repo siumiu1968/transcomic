@@ -8,7 +8,7 @@ import { Store } from './db.js'
 import { GptBatch } from './gpt-batch.js'
 import { sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
 import { proofread, type Lettering } from './gpt-lettering.js'
-import { imageModel, imageSettings } from './image-api.js'
+import { editImage, ImageContentDeclined, imageModel, imageSettings } from './image-api.js'
 import { ImageJobs } from './image-jobs.js'
 import { PremiumStore } from './premium.js'
 
@@ -19,7 +19,7 @@ const settings=imageSettings({
 })!
 const story={summary:'港口的故事。',terms:[{source:'Ari',aliases:['Aria'],translation:'亞里',note:'船長'}],chapters:[]}
 const usage={inputTokens:37,outputTokens:15}
-async function setup(t:TestContext,options:{provider?:boolean;blank?:boolean;edits?:number;openingMissing?:boolean;reject?:boolean;unclear?:boolean;network?:boolean;art?:boolean}={}){
+async function setup(t:TestContext,options:{provider?:boolean;blank?:boolean;edits?:number;openingMissing?:boolean;reject?:boolean;decline?:number;unclear?:boolean;network?:boolean;art?:boolean}={}){
   const dir=mkdtempSync(path.join(tmpdir(),'tc-sheets-'))
   const store=new Store(dir)
   const config=options.provider?imageSettings({TRANSCOMIC_IMAGE_API_KEY:settings.key,
@@ -52,6 +52,7 @@ async function setup(t:TestContext,options:{provider?:boolean;blank?:boolean;edi
     edit:async(sheet:{prompt:string;model:string},image:Buffer,key:string)=>{
       assert.equal(key,settings.imageKey);assert.equal(sheet.model,imageModel);assert.match(sheet.prompt,/船長，出發吧/)
       log.edits++
+      if(options.decline===log.edits)throw new ImageContentDeclined()
       if(options.network)throw Error('transport')
       inflight++;log.peak=Math.max(log.peak,inflight)
       await new Promise(resolve=>setTimeout(resolve,45))
@@ -129,6 +130,58 @@ test('a solid chapter never opens the model, artwork alone never consumes image 
   const b=await setup(t,{art:true})
   b.batch.enqueue([101]);await b.batch.idle()
   assert.equal(b.log.edits,0);assert.equal(b.log.proof,0);assert.equal(b.batch.progress('captain').get(101),3)
+})
+
+test('only explicit content refusals qualify for checked notes',async()=>{
+  const sheet={model:imageModel,width:1024,height:1024,prompt:'fixture'}
+  for(const [status,code,declined] of [[400,'content_policy_violation',true],[400,'moderation_blocked',true],
+    [429,'moderation_blocked',false],[401,'content_policy_violation',false],[400,'insufficient_quota',false],
+    [400,'invalid_request',false]] as const){
+    const request=async()=>Response.json({error:{code}},{status})
+    await assert.rejects(editImage(sheet,Buffer.from('fixture'),settings.imageKey,request),
+      e=>e instanceof Error&&(e instanceof ImageContentDeclined)===declined)
+  }
+})
+
+test('a declined spread uses checked text once, including when adopted or resumed',async t=>{
+  const {batch,log,store}=await setup(t,{decline:1})
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle()
+  assert.equal(job.status,'completed');assert.equal(job.printed,2);assert.equal(job.generated,0)
+  assert.equal(log.edits,1);assert.equal(log.reviewed,0);assert.equal(log.proof,1)
+  const pages=batch.pages(101,store.listPages(101))
+  for(const n of [1,2]){
+    assert.equal(pages.get(n)?.url,undefined)
+    assert.deepEqual(pages.get(n)?.notes,[{source:'',position:'右上',translation:'船長，出發吧！'}])
+  }
+  assert.deepEqual(batch.enqueue([101]).reused,[101])
+  assert.equal(batch.adopted([{chapter_id:101,used_at:'2026-01-01'}])[0].printed,2)
+  store.db.prepare('DELETE FROM gpt_pages WHERE chapter_id=101 AND position=3').run()
+  const [resumed]=batch.enqueue([101]).jobs
+  await batch.idle()
+  assert.equal(resumed.printed,2);assert.equal(resumed.reused_pages,2);assert.equal(log.edits,1)
+})
+
+test('a declined correction keeps only the checked text on the affected page',async t=>{
+  const {batch,log,store}=await setup(t,{reject:true,decline:2})
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle()
+  const pages=batch.pages(101,store.listPages(101))
+  assert.equal(job.status,'completed');assert.equal(job.printed,1)
+  assert.ok(pages.get(1)?.url);assert.equal(pages.get(2)?.url,undefined)
+  assert.equal(pages.get(2)?.notes[0].translation,'船長，出發吧！')
+  assert.equal(log.edits,2);assert.equal(log.reviewed,1)
+})
+
+test('a declined replacement leaves the original published edition intact',async t=>{
+  const {batch,log,store}=await setup(t,{decline:2})
+  batch.enqueue([101]);await batch.idle()
+  const read=()=>batch.pages(101,store.listPages(101))
+  const old=read()
+  const [job]=batch.enqueue([101],true).jobs
+  await batch.idle()
+  assert.equal(job.status,'failed');assert.match(job.error,/已保留原有譯文/)
+  assert.equal(log.edits,2);assert.deepEqual(read(),old)
 })
 
 test('a failed visual check retries the affected page once and keeps only checked text beside the original',async t=>{
