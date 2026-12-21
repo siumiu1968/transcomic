@@ -55,6 +55,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const [ready,setReady]=useState(new Set<number>())
   const [notice,setNotice]=useState('')
   const [submitting,setSubmitting]=useState(false)
+  const [gpt,setGpt]=useState(false)
   const root=useRef<HTMLDivElement>(null), view=useRef<HTMLDivElement>(null)
   const pointer=useRef<{x:number;y:number}|null>(null)
   const lock=useRef(false)
@@ -85,7 +86,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     if(history.state?.transcomic)history.back()
     else go({...route,read:undefined,book:route.book??data?.series.hid},true)
   },[go,route,data])
-  const watch=data?.chapter.status==='queued'||data?.chapter.status==='translating'
+  const watch=!!data?.chapter.premiumBusy||data?.chapter.status==='queued'||data?.chapter.status==='translating'
   useEffect(()=>{
     if(!watch)return
     const timer=window.setInterval(()=>{
@@ -160,7 +161,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   },[layout,data,pageCount])
   const translateToggle=useCallback(()=>{
     if(!any&&watch){setNotice('翻譯中，完成後會自動顯示。');setTranslated(true);return}
-    if(!any){setTarget(language);setModal('translation');return}
+    if(!any){setTarget(language);setGpt(false);setModal('translation');return}
     setTranslated(v=>{writeLocal('translated',!v);return !v})
   },[any,language,watch])
   const openChapter=useCallback((id:number)=>go({...route,book:data?.series.hid??route.book,read:id,imagePage:undefined},true),[go,route,data])
@@ -192,9 +193,13 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const submit=async()=>{
     setSubmitting(true)
     try{
-      const result=await api<{reused:number[]}>('/translate',{method:'POST',body:JSON.stringify({chapterIds:[chapterId],language:target,engine:'standard'})})
-      setLanguage(target);writeLocal('language',target)
-      setEdition('standard');writeLocal('edition','standard');setTranslated(true);writeLocal('translated',true)
+      const lang=gpt?'zh-Hant':target
+      const kind=gpt?'image':'standard'
+      const result=await api<{reused:number[]}>(gpt?'/premium/batch':'/translate',{method:'POST',body:JSON.stringify({
+        chapterIds:[chapterId],language:lang,engine:gpt?undefined:'standard',
+      })})
+      setLanguage(lang);writeLocal('language',lang)
+      setEdition(kind);writeLocal('edition',kind);setTranslated(true);writeLocal('translated',true)
       setModal('');refresh();setReload(n=>n+1)
       if(result.reused.length)setNotice('已載入共用譯文。')
       else setNotice('已加入翻譯佇列。')
@@ -204,14 +209,14 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   }
   if(!data)return <div className="reader waiting"><Back go={exit} label="返回"/>{error?<Message retry={()=>setReload(n=>n+1)}>{error}</Message>:<Loading>正在載入漫畫頁面…</Loading>}</div>
   const visible=(layout==='long'?data.pages:data.pages.slice(current,current+step))
-    .map(p=>useImages&&p.premiumUrl?{...p,translatedUrl:p.premiumUrl,notes:[]}:p)
+    .map(p=>useImages?{...p,translatedUrl:p.premiumUrl??null,notes:p.premiumNotes??[]}:p)
   const switcher=<Segments label="閱讀模式" className="mode-choices">{modes.map(([id,label,Icon])=><button key={id} title={label} aria-label={label} aria-pressed={layout===id} onClick={()=>changeMode(id)}><Icon/><span>{label}</span></button>)}</Segments>
   const zoomer=<div className="zoom"><IconButton label="縮小" disabled={zoom<=.6} onClick={()=>setZoom(z=>Math.max(.6,z-.15))}><ZoomOut/></IconButton><button className="zoom-value" aria-label="重設縮放" onClick={()=>setZoom(1)}>{Math.round(zoom*100)}%</button><IconButton label="放大" disabled={zoom>=2} onClick={()=>setZoom(z=>Math.min(2,z+.15))}><ZoomIn/></IconButton></div>
   return <div ref={root} className={'reader'+(clean?' immersive':'')}>
     {!clean&&<header className="reader-header">
       <div className="reader-title"><IconButton label="返回" onClick={exit}><ArrowLeft/></IconButton><button onClick={()=>go({...route,read:undefined,book:data.series.hid})}><b>{name}</b><span>第 {data.chapter.number} 話</span></button></div>
       <div className="wide-tools">{switcher}{zoomer}</div>
-      <div className="read-actions"><button className="language" aria-pressed={showTranslation} onClick={translateToggle}><Languages/>{showTranslation?useImages&&data.pages[current]?.premiumUrl?'譯圖':language==='zh-Hant'?'譯文':labels[language]:any?'原文':'翻譯'}</button>
+      <div className="read-actions"><button className="language" aria-pressed={showTranslation} onClick={translateToggle}><Languages/>{showTranslation?useImages?data.pages[current]?.premiumUrl===data.pages[current]?.originalUrl&&data.pages[current]?.premiumNotes?.length?'旁譯':'譯圖':language==='zh-Hant'?'譯文':labels[language]:any?'原文':'翻譯'}</button>
         {status?.premium.allowed&&<IconButton label="圖片翻譯" onClick={()=>setModal('studio')}><ImageIcon/></IconButton>}
         <IconButton label="閱讀設定" onClick={()=>setModal('settings')}><Settings2/></IconButton>
         {document.fullscreenEnabled&&<IconButton label={fullscreen?'離開全螢幕':'全螢幕'} className="fs" onClick={()=>void full()}>{fullscreen?<Minimize2/>:<Expand/>}</IconButton>}
@@ -261,10 +266,14 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     {modal==='studio'&&status?.premium.allowed&&<Studio data={data} current={current} refresh={refresh} viewImage={viewImage} close={()=>setModal('')}/>}
     {modal==='translation'&&<Dialog title="翻譯這一話" busy={submitting} close={()=>setModal('')}>
       <h3>{name}</h3><p>第 {data.chapter.number} 話 · {pageCount} 頁</p>
-      <LanguageSelect status={status} value={target} change={setTarget} disabled={submitting}/>
-      {!status?.configured&&<Message>標準翻譯暫未開放。</Message>}
-      {status?.premium.allowed&&<button className="quiet" disabled={submitting} onClick={()=>setModal('studio')}>{status.premium.automatic?'選頁翻譯圖片':'手動合圖'}</button>}
-      <div className="dialog-actions"><button className="secondary" disabled={submitting} onClick={()=>setModal('')}>取消</button><button className="primary" disabled={!status?.configured||submitting} onClick={()=>void submit()}>{submitting?'提交中…':'開始翻譯'}</button></div>
+      <LanguageSelect status={status} value={gpt?'zh-Hant':target} change={setTarget} disabled={submitting||gpt}/>
+      {status?.premium.automatic&&<div className="form-row">翻譯方式<GlassSelect label="翻譯方式" value={gpt?'gpt':'standard'} onChange={v=>setGpt(v==='gpt')} disabled={submitting}>
+        <option value="standard">{status.freeOnly?'標準翻譯（免費）':'標準翻譯'}</option><option value="gpt">GPT 圖片翻譯</option>
+      </GlassSelect></div>}
+      {gpt&&<p>{data.pages.every(p=>p.premiumUrl)?'這一話已有譯圖，會直接沿用。':'使用 API 額度。未能安全嵌字時，譯文會顯示在原圖下方。'}</p>}
+      {!gpt&&!status?.configured&&<Message>標準翻譯暫未開放。</Message>}
+      {status?.premium.allowed&&<button className="quiet" disabled={submitting} onClick={()=>setModal('studio')}>{status.premium.automatic?'選頁校訂':'手動合圖'}</button>}
+      <div className="dialog-actions"><button className="secondary" disabled={submitting} onClick={()=>setModal('')}>取消</button><button className="primary" disabled={submitting||(gpt?!status?.premium.automatic:!status?.configured)} onClick={()=>void submit()}>{submitting?'提交中…':'開始翻譯'}</button></div>
     </Dialog>}
   </div>
 }

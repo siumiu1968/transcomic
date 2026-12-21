@@ -42,7 +42,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
   const pending=history?.jobs.find(j=>j.status==='running')
   const automatic=history?.premium.automatic
   const usage=history?.jobs.find(j=>j.id===active?.id)
-  const remaining=history?.premium.remaining??0
+  const remaining=history?.premium.editsRemaining??history?.premium.remaining
   const [failedId,setFailedId]=useState('')
   const done=history?.jobs.find(j=>j.status==='failed' && j.id===failedId)
   const initial=useRef(true)
@@ -134,7 +134,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
     </div>
     {!history&&!error&&<Loading>正在讀取紀錄…</Loading>}
     {history&&<>
-      {automatic&&<p className="sheet-budget">GPT Image 2.5 · 本期可提交 {remaining} 次</p>}
+      {automatic&&<p className="sheet-budget">GPT Image 2.6 · {remaining==null?'使用 API 額度':'本期最多可提交 '+remaining+' 次'}</p>}
       {!!uncertain.length&&<Message>第 {numbers(uncertain)} 頁未辨認到對白，尚未扣額。確認有文字才繼續。</Message>}
       {alternative&&<p role="status">分開譯兩頁預計共用 {alternative.separate.toLocaleString()} 個輸出 token，合圖約需 {alternative.combined.toLocaleString()} 個。尚未提交。</p>}
       {pending&&<Loading>正在翻譯第 {numbers(pending.positions)} 頁，可關閉視窗。</Loading>}
@@ -144,7 +144,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
         {alternative&&<button className="primary" disabled={busy||!!pending} onClick={()=>{
           setChosen([Math.min(...chosen)]);setAlternative(undefined);setUncertain([]);setNotice('')
         }}>只選第 {Math.min(...chosen)} 頁</button>}
-        {automatic&&<button className={alternative?'secondary':'primary'} disabled={!chosen.length||busy||!!pending||remaining<1} onClick={()=>void run('auto')}>
+        {automatic&&<button className={alternative?'secondary':'primary'} disabled={!chosen.length||busy||!!pending||remaining===0} onClick={()=>void run('auto')}>
           {busy?'處理中…':pending?'翻譯中…':alternative?'仍要合圖翻譯':uncertain.length?'仍要翻譯':'翻譯所選圖片'}
         </button>}
         <button className={automatic?'secondary':'primary'} disabled={!chosen.length||busy||!!pending} onClick={()=>void run('manual')}><Files/>手動合圖</button>

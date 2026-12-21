@@ -70,7 +70,7 @@ interface Edit {
   error: string; created_at: string; input_tokens?: number; output_tokens?: number
 }
 
-function identity(p:PageRow) {
+export function identity(p:PageRow) {
   return createHash('sha256').update(JSON.stringify([sourceImageIdentity(p.source_url),p.scramble,p.width,p.height])).digest('hex')
 }
 const pageKeys = (j:Edit) => JSON.parse(j.pages) as PageKey[]
@@ -93,6 +93,11 @@ export class ImageJobs {
         status TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
         budget_until TEXT NOT NULL, input_tokens INTEGER, output_tokens INTEGER
       );
+      CREATE TABLE IF NOT EXISTS gpt_requests(
+        id INTEGER PRIMARY KEY, job_id TEXT NOT NULL, model TEXT NOT NULL, budget_until TEXT NOT NULL,
+        input_tokens INTEGER, output_tokens INTEGER, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS gpt_budget ON gpt_requests(budget_until);
       CREATE INDEX IF NOT EXISTS premium_chapter ON premium_edits(chapter_id);
       CREATE INDEX IF NOT EXISTS premium_budget ON premium_edits(budget_until);
       UPDATE premium_edits SET status='failed', error='處理中斷，請先核對用量。未有自動重送。' WHERE status='running';
@@ -102,8 +107,16 @@ export class ImageJobs {
   status(allowed:boolean) {
     const opt=allowed ? this.settings : undefined
     if (!opt || opt.end<=Date.now()) return { allowed, automatic:false, mode:'assisted' as const, remaining:0 }
-    const used=this.store.db.prepare('SELECT COUNT(*) AS n FROM premium_edits WHERE budget_until=?').get(opt.until) as {n:number}
-    return { allowed, automatic:true, mode:'automatic' as const, model:imageModel, remaining:Math.max(0,opt.limit-used.n), until:opt.until }
+    if (opt.limit===null && opt.edits===null) return {
+      allowed,automatic:true,mode:'automatic' as const,model:imageModel,remaining:null,editsRemaining:null,
+    }
+    const used=this.store.db.prepare(`SELECT
+      (SELECT COUNT(*) FROM premium_edits WHERE budget_until=?) AS single,
+      COUNT(*) AS total,COUNT(*) FILTER(WHERE model=?) AS edits FROM gpt_requests WHERE budget_until=?`)
+      .get(opt.until,imageModel,opt.until) as {single:number;total:number;edits:number}
+    const remaining=opt.limit===null?null:Math.max(0,opt.limit-used.single-used.total)
+    const editsRemaining=opt.edits===null?remaining:Math.max(0,Math.min(remaining??Infinity,opt.edits-used.single-used.edits))
+    return { allowed, automatic:true, mode:'automatic' as const, model:imageModel, remaining, editsRemaining, until:opt.until }
   }
 
   private records(chapterId:number) {
@@ -190,7 +203,7 @@ export class ImageJobs {
       if (uncertain.length || alternative) return { skipped, reused, uncertain, alternative }
       if (!pending.length) return {skipped,reused,job:last&&display(last)}
       if (this.working || this.stopping) throw new PremiumInputError('圖片服務正處理另一組，請在完成後再試。')
-      if (!this.status(true).remaining) throw new PremiumInputError('本期圖片翻譯次數已用完。')
+      if (this.status(true).editsRemaining===0) throw new PremiumInputError('本期圖片翻譯次數已用完。')
       const book=this.store.getChapter(chapterId)!
       const lines=pending.map(p=>originals.get(p.position)!.ocr.words.map(w=>w.text).join(' ').slice(0,8000))
       const editorial=await editionTerms(config.dataDir,book.series_hid)
@@ -200,11 +213,12 @@ export class ImageJobs {
       if (this.stopping || settings.end<=Date.now()) throw new PremiumInputError('圖片翻譯額度已到期。')
       const reserve=this.store.db.prepare(`
         INSERT INTO premium_edits(id,chapter_id,pages,status,budget_until)
-        SELECT ?,?,?,'running',? WHERE (SELECT COUNT(*) FROM premium_edits WHERE budget_until=?)<?
+        SELECT ?,?,?,'running',? WHERE (? IS NULL OR (SELECT COUNT(*) FROM premium_edits WHERE budget_until=?)+(SELECT COUNT(*) FROM gpt_requests WHERE budget_until=?)<?)
+          AND (? IS NULL OR (SELECT COUNT(*) FROM premium_edits WHERE budget_until=?)+(SELECT COUNT(*) FROM gpt_requests WHERE budget_until=? AND model=?)<?)
           AND NOT EXISTS (SELECT 1 FROM premium_edits WHERE status='running')
-      `).run(sheet.id,chapterId,JSON.stringify(keys),settings.until,settings.until,settings.limit)
+      `).run(sheet.id,chapterId,JSON.stringify(keys),settings.until,settings.limit,settings.until,settings.until,settings.limit,settings.edits,settings.until,settings.until,imageModel,settings.edits)
       if (!reserve.changes) throw new PremiumInputError('圖片服務忙碌或本期次數已用完。')
-      this.working=this.run(sheet,png,settings.key,originals).finally(()=>{this.working=undefined})
+      this.working=this.run(sheet,png,settings.imageKey,originals).finally(()=>{this.working=undefined})
       return { skipped,reused,job:this.history(chapterId)[0] }
     } finally { this.preparing=false }
   }

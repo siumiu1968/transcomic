@@ -164,7 +164,7 @@ test('wrong-size result and upstream failures never overwrite an original, leak 
   const before=store.listPages(101)
   let calls=0
   for (const kind of ['size','quota','redirect','noimage','invalid']) {
-    const jobs=new ImageJobs(store,sheets,{...opts,limit:5},async(s,src,key)=>editImage(s,src,key,async()=>{
+    const jobs=new ImageJobs(store,sheets,{...opts,limit:5,edits:5},async(s,src,key)=>editImage(s,src,key,async()=>{
       calls++
       if (kind==='quota') return Response.json({error:{message:'secret message',code:'insufficient_quota'}},{status:429})
       if (kind==='redirect') throw Error('secret connection')

@@ -55,8 +55,8 @@ export async function translateBooks(tasks:Task[],key:string,request=fetch) {
 }
 
 export function catalogueSettings(env:NodeJS.ProcessEnv=process.env){
-  const settings=imageSettings({...env,TRANSCOMIC_IMAGE_MAX_REQUESTS:env.TRANSCOMIC_CATALOG_MAX_REQUESTS})
-  return settings&&settings.limit<=5000?settings:undefined
+  const settings=imageSettings({...env,TRANSCOMIC_IMAGE_MAX_REQUESTS:env.TRANSCOMIC_CATALOG_MAX_REQUESTS,TRANSCOMIC_IMAGE_MAX_EDITS:'0'})
+  return settings&&(settings.limit===null||settings.limit<=5000)?settings:undefined
 }
 
 // Only book records from Comix or the existing collection enter this queue.
@@ -151,8 +151,10 @@ export class ChineseBooks {
         this.active.set(hid,t)
       }
       if(!tasks.length)break
-      const usage=this.store.db.prepare('INSERT INTO catalogue_usage(until,model,count) SELECT ?,?,? WHERE (SELECT COUNT(*) FROM catalogue_usage WHERE until=?)<?')
-        .run(opt.until,bookModel,tasks.length,opt.until,opt.limit)
+      const usage=opt.limit===null
+        ? this.store.db.prepare('INSERT INTO catalogue_usage(until,model,count) VALUES(?,?,?)').run(opt.until,bookModel,tasks.length)
+        : this.store.db.prepare('INSERT INTO catalogue_usage(until,model,count) SELECT ?,?,? WHERE (SELECT COUNT(*) FROM catalogue_usage WHERE until=?)<?')
+          .run(opt.until,bookModel,tasks.length,opt.until,opt.limit)
       if(!usage.changes){this.paused=true;break}
       try {
         const translated=await this.translate(tasks,opt.key)

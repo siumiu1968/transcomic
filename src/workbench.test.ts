@@ -36,6 +36,17 @@ test('a selected chapter becoming queued or translating is excluded before submi
   assert.deepEqual([...selected], [1, 2, 3, 4, 5, 6], 'checking eligibility must not discard the stored selection')
 })
 
+test('shared GPT versions supersede old free failures without hiding partial or ongoing work',()=>{
+  const done={...chapter(1,'failed'),premiumPages:3}
+  const partial={...chapter(2,'ready'),premiumPages:1}
+  const active={...chapter(3,'ready'),premiumPages:1,premiumBusy:true}
+  const all=[done,partial,active]
+  assert.deepEqual(filterChapters(all,'completed',''),[done])
+  assert.deepEqual(filterChapters(all,'failed',''),[partial])
+  assert.deepEqual(filterChapters(all,'pending',''),[partial])
+  assert.deepEqual(eligibleSelection(all,new Set([1,2,3])),[done,partial])
+})
+
 const statuses = [
   chapter(1, 'ready', 'A new start'),
   chapter(2, 'queued', 'The waiting room'),

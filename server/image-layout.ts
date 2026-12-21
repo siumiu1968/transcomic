@@ -12,7 +12,7 @@ interface Size { width: number; height: number }
 interface Page extends PagePlan { position: number }
 interface Layout extends Size { rects: (Size & { left: number; top: number })[]; continuous: boolean }
 
-// GPT Image 2.5 at high quality. This is an estimate of output only, never
+// GPT Image at high quality. This is an estimate of output only, never
 // a balance or an invoice. The official calculator rounds ties to even.
 // https://developers.openai.com/api/docs/guides/image-generation#calculating-costs
 export function outputEstimate({width, height}: Size): number {
