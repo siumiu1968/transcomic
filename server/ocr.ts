@@ -21,6 +21,7 @@ export interface OcrHint {
   text: string
   box: TranslationBox
   ending?: TranslationBox
+  inBubble?: boolean
   confidence?: number
   engine?: OcrEngine
   engines?: OcrEngine[]
@@ -531,6 +532,8 @@ export function buildOcrHints(words: OcrWord[], imageWidth: number, imageHeight:
       text,
       box: box(left, top, right - left, bottom - top),
       ...(ending ? { ending: box(ending.x, ending.y, ending.width, ending.height) } : {}),
+      ...(sorted.length === 1 && sorted[0].engine === 'rapidocr' && sorted[0].confidence >= 90 &&
+        sorted[0].line.startsWith('rapidocr:bubble:') && { inBubble: true }),
       confidence: Math.round(median(reliableCore.length > 0 ? reliableCore : confidences)),
       ...(engines[0] ? { engine: engines[0], engines } : {}),
     }]

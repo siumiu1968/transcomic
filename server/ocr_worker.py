@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import re
 import sys
 from typing import Any, Iterable
 
@@ -71,6 +72,59 @@ def _word(item: Any, backend: str, index: int) -> dict[str, Any] | None:
         return None
 
 
+def _short_words(engine: Any, image: Any, words: list[dict[str, Any]]) -> Iterable[dict[str, Any]]:
+    """Recover small centred lettering lost when a tall page was downscaled."""
+    import cv2
+    import numpy as np
+
+    height, width = image.shape[:2]
+    if width < 360 or height < max(1000, width * 1.45) or height * width > 8_500_000:
+        return
+    if any(w["confidence"] >= 48 and re.search(r"[^\W_]{2}", w["text"])
+           and not re.search(r"\.(?:org|net|com|to|ws)\b", w["text"], re.I) for w in words):
+        return
+
+    # A white interior has a closed boundary, with holes for the ink. Exclude
+    # gutters, panel edges and tiny marks before a bounded local OCR pass.
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((gray > 224).astype(np.uint8), connectivity=4)
+    candidates = np.flatnonzero((stats[:, 2] >= width * .075) & (stats[:, 3] >= width * .075))
+    attempts = 0
+    for i in candidates:
+        if not i:
+            continue
+        x, y, w, h, area = stats[i].tolist()
+        if (max(w, h) > min(width * .8, 1000)
+                or min(w, h) < max(w, h) * .44 or area < w * h * .48
+                or x < 5 or y < 5 or x + w >= width - 5 or y + h >= height - 5):
+            continue
+        inside = (labels[y:y+h, x:x+w] == i).astype(np.uint8)
+        contour, _ = cv2.findContours(inside, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        paper = cv2.drawContours(np.zeros_like(inside), contour, -1, 1, -1)
+        ink = paper * (gray[y:y+h, x:x+w] < 162)
+        _, _, pieces, _ = cv2.connectedComponentsWithStats(ink)
+        marks = pieces[1:]
+        letters = np.count_nonzero((marks[:, 4] > 7) & (marks[:, 3] >= 8) & (marks[:, 2] >= 3))
+        if not 2 <= letters <= 16:
+            continue
+        if attempts == 3:
+            return
+        attempts += 1
+        for item in _recognise(engine, "rapidocr", image[y:y+h, x:x+w]):
+            word = _word(item, "rapidocr", len(words))
+            if not word or word["confidence"] < 90 or not re.fullmatch(
+                    r"[A-Za-z]{2,12}[.!?…]*", word["text"]):
+                continue
+            cx, cy = word["x"] + word["width"] / 2, word["y"] + word["height"] / 2
+            if (abs(cx / w - .5) > .18 or abs(cy / h - .5) > .20
+                    or not .12 * w <= word["width"] <= .82 * w or word["height"] > .42 * h
+                    or not paper[round(cy), round(cx)]):
+                continue
+            word.update(x=x + word["x"], y=y + word["y"], line=f"rapidocr:bubble:{i}")
+            yield word
+            break
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--backend", choices=("rapidocr", "paddleocr"), default="rapidocr")
@@ -94,6 +148,8 @@ def main() -> None:
                 response = {"id": request_id, "words": [], "effects": detect(image)}
             else:
                 words = [word for index, item in enumerate(_recognise(engine, args.backend, image)) if (word := _word(item, args.backend, index))]
+                if args.backend == "rapidocr":
+                    words += list(_short_words(engine, image, words))
                 response = {"id": request_id, "words": words}
         except Exception as error:
             response = {"id": request_id, "error": f"{type(error).__name__}: {error}", "words": []}

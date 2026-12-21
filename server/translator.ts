@@ -423,6 +423,7 @@ export function groupAnchorHints(hints: OcrHint[]): OcrAnchor[] {
       text: group.sort((a, b) => a.box.y - b.box.y || a.box.x - b.box.x).map((hint) => hint.text).join(' '),
       box: { x, y, width: Math.max(...rows.map((box) => box.x + box.width)) - x, height: Math.max(...rows.map((box) => box.y + box.height)) - y },
       confidence: Math.min(...group.map((hint) => hint.confidence ?? 100)), rows,
+      ...(group.length === 1 && group[0].inBubble && { inBubble: true }),
     }
   })
   // Text baselines inside the same panel are rarely perfectly level. Cluster
@@ -838,6 +839,18 @@ async function createAuditGuide(image: Buffer, primary: TranslationResult, ocrCa
   return sharp(image).composite([{ input: guide }]).webp({ quality: 90 }).toBuffer()
 }
 
+// A single, confirmed laugh does not need a page-sized model request.
+// Outside the bubble the same lettering may be part of the illustration.
+export function bubbleLaugh(blocks: OcrAnchor[]): TranslationResult | undefined {
+  if (blocks.length !== 1 || !blocks[0].inBubble) return
+  const match = /^((?:ha){2,6})(\.{3}|…{1,2}|[!?]{1,3})?$/iu.exec(blocks[0].text)
+  if (!match) return
+  const ending = (match[2] ?? '').replace(/[.…]+/gu, '……').replace(/!/gu, '！').replace(/\?/gu, '？')
+  const item = { id: 1, line_ids: [1], kind: 'speech', source: blocks[0].text, translation: '哈'.repeat(match[1].length / 2) + ending }
+  const result = parseAnchoredTranslationOutput(JSON.stringify({ regions: [item] }), blocks)
+  return { regions: result.regions, engine: 'ocr' }
+}
+
 export class MangaTranslator {
   private client?: OpenAI
   private freeClient?: FreeOpenRouterClient
@@ -874,6 +887,8 @@ export class MangaTranslator {
         const individual = buildOcrHints(singles,ocr[1].width??1,ocr[1].height??1)
         blocks.push(...groupAnchorHints(individual.filter(h=>/[\p{L}\p{N}]/u.test(h.text)).slice(0,20)))
       }
+      const laugh = bubbleLaugh(blocks)
+      if (laugh) return laugh
       const values = await localVision(image, blocks, context)
       if (values) {
         const result:TranslationResult = {regions:[],notes:[],engine:'qwen3.5:9b'}
