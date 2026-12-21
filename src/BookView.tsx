@@ -1,3 +1,5 @@
+import { GlassSelect } from './GlassSelect'
+import { useChinese } from './useChinese'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDownUp, BookOpen, Bookmark, BookmarkCheck, Check, ChevronDown, ChevronRight, ExternalLink, Languages, LoaderCircle, RefreshCw, Search, X } from 'lucide-react'
 import { LanguageSelect } from './LanguageSelect'
@@ -83,7 +85,8 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
       refresh()
     }catch(e){setError(errorText(e))}finally{setSaving(false)}
   }
-  const {series:s,details:d}=book??{}
+  const s=useChinese(book?.series,undefined,true)
+  const d=book?.details
   const back=()=>go({...route,book:undefined,read:undefined})
   const read=(id:number)=>go({...route,read:id})
   const fallback=chapters.at(-1)
@@ -100,7 +103,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
       <Cover title={s?.title??preview!.title} url={d?.poster?.large??s?.poster_url??preview?.url}
         alternate={d?.poster?.medium??preview?.url??s?.poster_url} thumbnail={preview?.url} eager/>
       <div className="description">
-        <h1>{s?.title??preview!.title}</h1>
+        <h1>{s?.title??preview!.title}{s?.originalTitle&&s.originalTitle!==s.title&&<small>{s.originalTitle}</small>}</h1>
         {book&&s&&d&&<>
           <div className="byline">{[d.authors?.join('、'),language[s.source_language],d.year,seriesStatusLabel(s.status)].filter(Boolean).join(' · ')}</div>
           {s.synopsis && <div className="synopsis"><p className={expanded?'':'clamp'}>{synopsisText(s.synopsis)}</p>{isLong && <button className="quiet" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?'收起':'更多'}</button>}</div>}
@@ -142,7 +145,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
       {matching.length>showCount?<button className="more" onClick={()=>setShowCount(n=>n+80)}>顯示更多章節 <ChevronDown/></button>:
         !book.complete && !query && book.nextPage && <button disabled={loading} className="more" onClick={()=>void fetchBook({page:book.nextPage!})}>{loading?'載入目錄中…':'載入更多章節'}{book.lastPage>0 && <span>（{book.loadedPages} / {book.lastPage} 頁）</span>}</button>}
       {selecting && !!chosen.length && <div className="selection-bar"><span>已選 {chosen.length} 話</span><button className="primary" onClick={()=>setBatch({whole:false,ids:chosen.map(c=>c.id)})}>翻譯所選章節</button><IconButton label="取消選擇" onClick={()=>{setSelecting(false);setPicked(new Set())}}><X/></IconButton></div>}
-      {batch && <TranslateDialog openImages={id=>go({...route,read:id,imagePage:1})} batch={batch} book={book} status={status} update={setBook} close={()=>setBatch(undefined)} done={message=>{setBatch(undefined);setPicked(new Set());setSelecting(false);refresh();notify(message)}}/>}
+      {batch && <TranslateDialog openImages={id=>go({...route,read:id,imagePage:1})} batch={batch} book={s?{...book,series:s}:book} status={status} update={setBook} close={()=>setBatch(undefined)} done={message=>{setBatch(undefined);setPicked(new Set());setSelecting(false);refresh();notify(message)}}/>}
     </>}
   </>
 }
@@ -200,8 +203,8 @@ function TranslateDialog({batch,book,status,close,done,update,openImages}:{openI
     {!imageMode && !!reusable.length && <p>已有 {reusable.length} 話譯文，會直接沿用。</p>}
     <LanguageSelect value={imageMode?'zh-Hant':target} change={setTarget} status={status} disabled={busy||loading||!!imageMode}/>
     {!imageMode&&target==='zh-Hans'&&<p>沿用繁中譯文轉換字形，不會重複翻譯。</p>}
-    <label className="form-row">翻譯方式<select aria-label="翻譯方式" value={imageMode?'image':'standard'} onChange={e=>setImages(e.target.value==='image')} disabled={busy||loading}><option value="standard">{status?.freeOnly?'標準翻譯（免費）':'標準翻譯'}</option>{canOpenImages&&<option value="image">{status?.premium.automatic?'圖片翻譯（Premium）':'手動合圖'}</option>}</select></label>
-    {!imageMode&&<label className="form-row">翻譯品質<select value={mode} onChange={e=>setMode(e.target.value as TranslationMode)} disabled={busy||loading}><option value="fast">快速</option><option value="balanced">標準</option><option value="quality">細緻</option></select></label>}
+    <div className="form-row">翻譯方式<GlassSelect label="翻譯方式" value={imageMode?'image':'standard'} onChange={v=>setImages(v==='image')} disabled={busy||loading}><option value="standard">{status?.freeOnly?'標準翻譯（免費）':'標準翻譯'}</option>{canOpenImages&&<option value="image">{status?.premium.automatic?'圖片翻譯（Premium）':'手動合圖'}</option>}</GlassSelect></div>
+    {!imageMode&&<div className="form-row">翻譯品質<GlassSelect label="翻譯品質" value={mode} onChange={v=>setMode(v as TranslationMode)} disabled={busy||loading}><option value="fast">快速</option><option value="balanced">標準</option><option value="quality">細緻</option></GlassSelect></div>}
     {!imageMode&&!status?.configured && <Message>翻譯服務暫未開放，仍可閱讀原文。</Message>}
     {error&&<Message>{error}</Message>}
     {loading && <Loading>正在核對目錄 {book.loadedPages} / {book.lastPage||'…'} 頁</Loading>}

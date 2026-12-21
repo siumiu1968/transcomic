@@ -1,3 +1,5 @@
+import { GlassSelect } from './GlassSelect'
+import { useChinese } from './useChinese'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { ArrowLeft, BookOpen, ChevronLeft, ChevronRight, Columns2, Expand, GalleryVerticalEnd, ImageIcon, ImageOff, Languages, LayoutGrid, LoaderCircle, Minimize2, Settings2, ZoomIn, ZoomOut } from 'lucide-react'
 import { api, errorText, readingMarks, readLocal, saveMark, writeLocal } from './api'
@@ -34,6 +36,7 @@ function PageImage({page,translated,enabled,advance,onRead}:{page:ReaderPage;tra
 interface Props { chapterId:number; go:Go;route:Route;status?:Status;refresh:()=>void }
 export function Reader({chapterId,go,route,status,refresh}:Props) {
   const [data,setData]=useState<ChapterData>()
+  const name=useChinese(data?.series)?.title
   const [book,setBook]=useState<Book>()
   const [error,setError]=useState('')
   const [reload,setReload]=useState(0)
@@ -112,8 +115,8 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   },[])
   useEffect(()=>{
     if(!data||!ready.has(current+1))return
-    saveMark({hid:data.series.hid,id:chapterId,number:data.chapter.number,page:current+1,total:pageCount,time:Date.now(),title:data.series.title,cover:book?.details.poster?.medium??data.series.poster_url})
-  },[current,chapterId,data,pageCount,ready,book])
+    saveMark({hid:data.series.hid,id:chapterId,number:data.chapter.number,page:current+1,total:pageCount,time:Date.now(),title:name||data.series.title,cover:book?.details.poster?.medium??data.series.poster_url})
+  },[current,chapterId,data,pageCount,ready,book,name])
   useEffect(()=>{
     if(!notice)return
     const t=setTimeout(()=>setNotice(''),4600)
@@ -206,7 +209,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const zoomer=<div className="zoom"><IconButton label="縮小" disabled={zoom<=.6} onClick={()=>setZoom(z=>Math.max(.6,z-.15))}><ZoomOut/></IconButton><button className="zoom-value" aria-label="重設縮放" onClick={()=>setZoom(1)}>{Math.round(zoom*100)}%</button><IconButton label="放大" disabled={zoom>=2} onClick={()=>setZoom(z=>Math.min(2,z+.15))}><ZoomIn/></IconButton></div>
   return <div ref={root} className={'reader'+(clean?' immersive':'')}>
     {!clean&&<header className="reader-header">
-      <div className="reader-title"><IconButton label="返回" onClick={exit}><ArrowLeft/></IconButton><button onClick={()=>go({...route,read:undefined,book:data.series.hid})}><b>{data.series.title}</b><span>第 {data.chapter.number} 話</span></button></div>
+      <div className="reader-title"><IconButton label="返回" onClick={exit}><ArrowLeft/></IconButton><button onClick={()=>go({...route,read:undefined,book:data.series.hid})}><b>{name}</b><span>第 {data.chapter.number} 話</span></button></div>
       <div className="wide-tools">{switcher}{zoomer}</div>
       <div className="read-actions"><button className="language" aria-pressed={showTranslation} onClick={translateToggle}><Languages/>{showTranslation?useImages&&data.pages[current]?.premiumUrl?'譯圖':language==='zh-Hant'?'譯文':labels[language]:any?'原文':'翻譯'}</button>
         {status?.premium.allowed&&<IconButton label="圖片翻譯" onClick={()=>setModal('studio')}><ImageIcon/></IconButton>}
@@ -245,11 +248,11 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
         setLanguage(v);setTarget(v);writeLocal('language',v);setTranslated(true);writeLocal('translated',true)
         setEdition('standard');writeLocal('edition','standard');setModal('')
       }}/>
-      {images&&standard&&<label className="form-row">顯示譯文<select aria-label="顯示譯文" value={edition} onChange={e=>{
-        const v=e.target.value==='image'?'image':'standard'
+      {images&&standard&&<div className="form-row">顯示譯文<GlassSelect label="顯示譯文" value={edition} onChange={value=>{
+        const v=value==='image'?'image':'standard'
         setEdition(v);writeLocal('edition',v);setTranslated(true);writeLocal('translated',true)
-      }}><option value="standard">標準譯文</option><option value="image">優先顯示 Premium 譯圖</option></select></label>}
-      {layout!=='long'&&<label className="form-row">翻頁方向<select value={rtl?'rtl':'ltr'} onChange={e=>{setRtl(e.target.value==='rtl');writeLocal('rtl',e.target.value==='rtl')}}><option value="rtl">從右至左</option><option value="ltr">從左至右</option></select></label>}
+      }}><option value="standard">標準譯文</option><option value="image">優先顯示譯圖</option></GlassSelect></div>}
+      {layout!=='long'&&<div className="form-row">翻頁方向<GlassSelect label="翻頁方向" value={rtl?'rtl':'ltr'} onChange={v=>{setRtl(v==='rtl');writeLocal('rtl',v==='rtl')}}><option value="rtl">從右至左</option><option value="ltr">從左至右</option></GlassSelect></div>}
       <div className="sheet-actions"><button className="secondary" onClick={()=>{setReload(v=>v+1);setModal('')}}>更新譯文</button>
         {status?.premium.allowed&&<button className="secondary" onClick={()=>setModal('studio')}>圖片翻譯</button>}
         <button className="secondary" onClick={()=>{setClean(true);setModal('')}}>隱藏工具列</button></div>
@@ -257,7 +260,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     </Dialog>}
     {modal==='studio'&&status?.premium.allowed&&<Studio data={data} current={current} refresh={refresh} viewImage={viewImage} close={()=>setModal('')}/>}
     {modal==='translation'&&<Dialog title="翻譯這一話" busy={submitting} close={()=>setModal('')}>
-      <h3>{data.series.title}</h3><p>第 {data.chapter.number} 話 · {pageCount} 頁</p>
+      <h3>{name}</h3><p>第 {data.chapter.number} 話 · {pageCount} 頁</p>
       <LanguageSelect status={status} value={target} change={setTarget} disabled={submitting}/>
       {!status?.configured&&<Message>標準翻譯暫未開放。</Message>}
       {status?.premium.allowed&&<button className="quiet" disabled={submitting} onClick={()=>setModal('studio')}>{status.premium.automatic?'選頁翻譯圖片':'手動合圖'}</button>}

@@ -76,6 +76,28 @@ export class Books {
     })
   }
 
+  // A Comix search page holds 28 titles. Preserve absolute offsets, including
+  // direct links, without fetching every page between the first and the target.
+  async results(query:string, page:number, fresh=false, snapshot=false) {
+    const offset=(page-1)*24, first=Math.floor(offset/28)+1, start=offset%28
+    const get=async(n:number)=>{
+      const old=snapshot&&!fresh?this.snapshot({query,page:n}):undefined
+      return old&&'items' in old?old:this.search(query,n,fresh)
+    }
+    const left=await get(first)
+    const total=left.meta.total || (!left.meta.hasNext && (left.meta.lastPage??first)<=first
+      ? (first-1)*28+left.items.length : (left.meta.lastPage??first+1)*28)
+    const tail=start+24>28 && offset+24>first*28 && total>first*28
+    const right=tail?await get(first+1):undefined
+    const items=left.items.slice(start,Math.min(28,start+24))
+    if(right)items.push(...right.items.slice(0,start+24-28))
+    const lastPage=Math.max(1,Math.ceil(total/24))
+    return {items:[...new Map(items.map(b=>[b.hid,b])).values()],
+      meta:{page,total,lastPage,hasNext:page<lastPage},
+      updated:Math.min(left.updated??Infinity,right?.updated??Infinity),
+      cached:left.cached||right?.cached,stale:'stale' in left||!!right&&'stale' in right}
+  }
+
   search(query: string, page: number, fresh = false): Promise<Search> {
     const key = searchKey(query,page)
     return this.once(key, async () => {

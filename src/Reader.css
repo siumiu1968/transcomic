@@ -65,7 +65,7 @@
 .studio .sheet-caption{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:14px;color:var(--muted);margin-bottom:10px;font-variant-numeric:tabular-nums}
 .studio .sheet-caption b{color:var(--ink);font-size:16px}
 .studio .sheet-result{border-top:1px solid var(--line);margin-top:18px;padding-top:18px}
-.studio .sheet-actions select{min-width:0;max-width:100%;font-size:14px}
+.studio .sheet-actions .glass-select-trigger{min-width:0;max-width:100%;font-size:14px}
 .studio .sheet-budget{margin-bottom:8px;color:var(--ink)}
 .studio .edit-note{font-size:13px;margin:10px 0 0}
 .studio .compare{display:grid;gap:12px;grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -86,7 +86,7 @@
   .reader .seg button{padding:7px 10px}
   .reader .form-row{font-size:14px}
   .reader .sheet-actions{gap:8px}
-  .studio .sheet-actions select{width:100%;font-size:16px}
+  .studio .sheet-actions .glass-select-trigger{width:100%;font-size:16px}
   .studio .sheet-choose button{min-height:42px}
   .studio .compare{gap:8px}
   .studio .compare figcaption{font-size:13px}

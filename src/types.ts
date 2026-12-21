@@ -1,4 +1,6 @@
-export interface Series {
+import type { Localizable } from './useChinese'
+
+export interface Series extends Localizable {
   hid: string
   title: string
   alt_titles: string
@@ -12,7 +14,7 @@ export interface Series {
   updated_at: string
 }
 
-export interface SearchSeries {
+export interface SearchSeries extends Localizable {
   hid: string
   title: string
   altTitles: string[]

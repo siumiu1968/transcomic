@@ -62,7 +62,7 @@ export function parseRoute(): Route {
   return {
     area: area === 'library' || area === 'jobs' ? area : 'explore',
     q: p.get('q')?.slice(0, 100).trim() || undefined,
-    page: Math.max(1, Math.min(100, Number(p.get('page')) || 1)),
+    page: Math.max(1, Math.min(1000, Math.trunc(Number(p.get('page'))) || 1)),
     book: /^[a-z0-9]{2,24}$/.test(p.get('book') || '') ? p.get('book')! : undefined,
     read: /^\d{1,14}$/.test(p.get('read') || '') ? Number(p.get('read')) : undefined,
     shelf: p.get('shelf') || undefined,

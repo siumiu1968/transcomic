@@ -156,3 +156,28 @@ test('reader checks page dimensions and can reopen a cached page with no source'
   assert.equal(calls,2)
   await assert.rejects(media.cover('https://example.org/cover.png'),/網域/)
 })
+
+test('search jump goes straight to the required source pages and maintains a complete six-column grid',async t=>{
+  const seen:number[]=[]
+  const titles=Array.from({length:267},(_,i)=>({...series,hid:'id'+i}))
+  const {books}=setup(t,{search:async (_q,n=1)=>{
+    seen.push(n)
+    return {items:titles.slice((n-1)*28,n*28),meta:{total:267,lastPage:10,page:n,hasNext:n<10}}
+  }})
+  const eighth=await books.results('Harbour',8)
+  assert.deepEqual(seen,[7])
+  assert.deepEqual(eighth.items,titles.slice(168,192))
+  assert.equal(eighth.meta.lastPage,12)
+  const last=await books.results('Harbour',12)
+  assert.deepEqual(seen,[7,10])
+  assert.equal(last.meta.hasNext,false)
+  const all=[]
+  for(let n=1;n<=12;n++){
+    const result=await books.results('Harbour',n)
+    assert.equal(result.items.length,n===12?3:24)
+    assert.equal(result.meta.hasNext,n<12)
+    all.push(...result.items)
+  }
+  assert.deepEqual(all,titles)
+  assert.equal(seen.length,10)
+})
