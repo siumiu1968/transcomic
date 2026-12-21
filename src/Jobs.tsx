@@ -60,6 +60,7 @@ export function Jobs({ items,active,go,status,refresh }: { items:Job[];active:nu
             <div className="job-name"><b>{name}{sheets&&' · 第 '+job.positions?.join('、')+' 頁'}</b>
               <span className={'status '+job.status}>{job.retranslate?'重譯 · ':''}{statusLabel(job.status)}</span>
               {!!job.total_pages&&job.reused_pages===job.total_pages&&<small>沿用譯文</small>}
+              {!!job.printed&&<small>旁譯 {job.printed} 頁</small>}
             </div>
             {!job.total_pages?<span className="job-unknown">等候頁數</span>:<Meter label={name+'進度'} value={progressOf([job])}/>}
             <div className="job-actions">
