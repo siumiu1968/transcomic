@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import sharp from 'sharp'
 import { sourceImageIdentity, type Store } from './db.js'
+import { matchingTerms } from './glossary.js'
 import { editImage, imageModel, imageSettings } from './image-api.js'
 import { buildOcrHints, detectOcrWordsDetailed, type OcrDetection } from './ocr.js'
 import { findUncoveredDialogueHints } from './translator.js'
@@ -160,7 +161,10 @@ export class ImageJobs {
       if (!pending.length) return {skipped,reused,job:last&&display(last)}
       if (this.working || this.stopping) throw new PremiumInputError('圖片服務正處理另一組，請在完成後再試。')
       if (!this.status(true).remaining) throw new PremiumInputError('本期圖片翻譯次數已用完。')
-      const sheet=await this.sheets.prepareAuto(chapterId,pending,imageModel)
+      const book=this.store.getChapter(chapterId)!
+      const lines=pending.map(p=>originals.get(p.position)!.ocr.words.map(w=>w.text).join(' ').slice(0,8000))
+      const terms=matchingTerms(lines,this.store.seriesMemory(book.series_hid,lines.join('\n')))
+      const sheet=await this.sheets.prepareAuto(chapterId,pending,imageModel,terms)
       const png=await this.sheets.image(sheet.id,'source')
       if (this.stopping || settings.end<=Date.now()) throw new PremiumInputError('圖片翻譯額度已到期。')
       const reserve=this.store.db.prepare(`

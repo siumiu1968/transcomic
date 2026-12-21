@@ -45,6 +45,10 @@ test('image credentials require an explicit limit and expiry, never a standard b
 
 test('single edit respects the exact API boundary, retains token counts, splits, deduplicates and keeps free output',async t=>{
   const {store,sheets,page,other}=await fixture(t)
+  store.completePageTranslation(101,1,'kept.webp','{"regions":[]}',[
+    {source:'Station',translation:'車站',category:'place',note:'internal note'},
+    {source:'Dock',translation:'碼頭',category:'place',note:''},
+  ])
   let calls=0, release=()=>{}
   const pause=new Promise<void>(resolve=>{release=resolve})
   const jobs=new ImageJobs(store,sheets,opts,async(s,src,key)=>editImage(s,src,key,async(url,init)=>{
@@ -58,6 +62,8 @@ test('single edit respects the exact API boundary, retains token counts, splits,
     assert.equal(form.get('size'),s.width+'x'+s.height)
     assert.equal(form.get('quality'),'high')
     assert.equal(form.get('prompt'),s.prompt)
+    assert.match(s.prompt,/車站/u)
+    assert.doesNotMatch(s.prompt,/碼頭|internal note/u)
     assert.equal((form.get('image') as Blob).size,src.length)
     await pause
     const zh=await sharp(src).composite(s.pages.map(p=>({

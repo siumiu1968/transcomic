@@ -9,6 +9,7 @@ import path from 'node:path'
 import sharp, { type Metadata } from 'sharp'
 import { assertTranslationModelForBackend, assertTranslationReady, config, type ReasoningEffort } from './config.js'
 import { FreeOpenRouterClient, FreeOpenRouterError } from './openrouter.js'
+import { pageContext } from './glossary.js'
 import { localDialogue } from './local-dialogue.js'
 import { buildOcrHints, detectOcrWords, type OcrHint } from './ocr.js'
 import type {
@@ -944,7 +945,7 @@ export class MangaTranslator {
       missing ? 'This is the final targeted coverage check. Review MISSING. Add missed dialogue with line_ids from OCR. For genuine sound effects/credits/non-dialogue, ignored_ocr must contain the corresponding OCR GROUP ID, the same IDs used by line_ids. Never ignore actual dialogue.' : 'ignored_ocr must be empty.',
       'memory_delta records only explicitly confirmed names/terms needed later; no guesses. Use empty array when nothing new. Return only the required JSON schema.',
       'OCR GROUPS: ' + JSON.stringify(hints.map((hint, index) => ({ id: index + 1, ...promptOcrHint(hint) }))),
-      context ? 'CONTEXT: ' + JSON.stringify({ series: context.seriesTitle, synopsis: context.synopsis.slice(0, 1200), previousDialogue: context.previousRegions.slice(-24).map(({ source }) => source), seriesMemory: context.seriesMemory.slice(0, 24) }) : '',
+      context ? 'CONTEXT: ' + JSON.stringify(pageContext(context, hints.map(h=>h.text))) : '',
       existing ? 'EXISTING: ' + JSON.stringify(existing.regions.map(({ id, source, translation }) => ({ id, source, translation }))) : '',
       missing ? 'MISSING: ' + JSON.stringify(missing.map(promptOcrHint)) : '',
     ].filter(Boolean).join('\n\n')
