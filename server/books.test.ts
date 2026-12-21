@@ -163,6 +163,7 @@ test('reader checks page dimensions and can reopen a cached page with no source'
   assert.equal(thumb.width,60)
   assert.equal(thumb.height,90)
   assert.equal(await media.preview(201,2),undefined)
+  assert.deepEqual(await media.previews(201,[1,2]),{1:a.toString('base64')})
   assert.equal(calls,2)
   await assert.rejects(media.cover('https://example.org/cover.png'),/網域/)
 })

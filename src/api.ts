@@ -33,7 +33,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   // authentication response or an error returned by the app itself.
   if ((init?.method ?? 'GET') === 'GET') {
     for (const delay of [450, 1250]) {
-      if (response.redirected || ![502,503,504].includes(response.status) ||
+      if (response.redirected || ![500,502,503,504].includes(response.status) ||
           response.headers.get('content-type')?.includes('application/json')) break
       await response.body?.cancel()
       await waitForRetry(delay, init?.signal)
