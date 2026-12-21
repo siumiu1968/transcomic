@@ -19,7 +19,7 @@ const settings=imageSettings({
 })!
 const story={summary:'港口的故事。',terms:[{source:'Ari',aliases:['Aria'],translation:'亞里',note:'船長'}],chapters:[]}
 const usage={inputTokens:37,outputTokens:15}
-async function setup(t:TestContext,options:{provider?:boolean;blank?:boolean;edits?:number;reject?:boolean;unclear?:boolean;network?:boolean;art?:boolean}={}){
+async function setup(t:TestContext,options:{provider?:boolean;blank?:boolean;edits?:number;openingMissing?:boolean;reject?:boolean;unclear?:boolean;network?:boolean;art?:boolean}={}){
   const dir=mkdtempSync(path.join(tmpdir(),'tc-sheets-'))
   const store=new Store(dir)
   const config=options.provider?imageSettings({TRANSCOMIC_IMAGE_API_KEY:settings.key,
@@ -33,10 +33,10 @@ async function setup(t:TestContext,options:{provider?:boolean;blank?:boolean;edi
   const page=await sharp(blank).composite([{input:Buffer.from('<svg width="220" height="220"><circle cx="110" cy="110" r="70"/></svg>'),top:0,left:0}]).png().toBuffer()
   const log={guides:0,edits:0,proof:0,reads:0,reviewed:0,contexts:[] as StoryContext[],peak:0}
   let inflight=0
-  const sourcePages={prepare:async()=>{},original:async(_id:number,position:number)=>options.blank||position===3?blank:page}
+  const sourcePages={prepare:async(id:number)=>{if(options.openingMissing&&id<103)throw Error('offline')},original:async(_id:number,position:number)=>options.blank||position===3?blank:page}
   const model={
     readStory:async(_title:string,_about:string,chapters:{number:number;positions:number[]}[],_terms:unknown,key:string)=>{
-      assert.equal(key,settings.key);assert.deepEqual(chapters.map(p=>p.number),[1,2,3])
+      assert.equal(key,settings.key);assert.deepEqual(chapters.map(p=>p.number),options.openingMissing?[3]:[1,2,3])
       assert.ok(chapters.every(p=>p.positions.join(',')==='1,2'));log.guides++
       return {story,...usage}
     },
@@ -181,4 +181,67 @@ test('correction requires a valid page and line, and cannot preserve decisions t
   assert.deepEqual(edited.pages[0].lines,['右上・他是醫生。'])
   assert.deepEqual(edited.pages[0].journal,[])
   assert.equal((await proofread(...args,response(2))).pages[0].kind,'unclear')
+})
+
+test('explicit chapter retranslation publishes once after review and preserves the notebook',async t=>{
+  const {store,batch,log}=await setup(t)
+  const read=()=>batch.pages(101,store.listPages(101))
+  batch.enqueue([101]);await batch.idle()
+  const old=read()
+  const reused=batch.adopted([{chapter_id:101,used_at:'2026-01-01'},{chapter_id:102,used_at:'2026-01-01'}])
+  assert.equal(reused.length,1)
+  assert.equal(reused[0].reused_pages,3)
+  assert.equal(reused[0].canCancel,false)
+  const redo=batch.enqueue([101,101],true)
+  assert.equal(redo.jobs.length,1)
+  assert.deepEqual(redo.reused,[])
+  assert.deepEqual(batch.enqueue([101],true).joined,[101])
+  assert.deepEqual(read(),old)
+  await batch.idle()
+  const j=redo.jobs[0]
+  assert.equal(j.status,'completed')
+  assert.equal(j.reused_pages,0)
+  assert.equal(j.current_page,3)
+  assert.equal(j.skipped_pages,1)
+  assert.notEqual(read().get(1)?.url,old.get(1)?.url)
+  assert.notEqual(read().get(2)?.url,old.get(2)?.url)
+  assert.equal(log.guides,1)
+  assert.equal(log.reads,2)
+  assert.equal(log.edits,2)
+  assert.deepEqual(batch.enqueue([101]).reused,[101])
+})
+
+test('network failure, uncertain text, failed visual proof or cancellation keep the published edition',async t=>{
+  const options={network:false,unclear:false,reject:false}
+  const {store,batch}=await setup(t,options)
+  const read=()=>batch.pages(101,store.listPages(101))
+  batch.enqueue([101]);await batch.idle()
+  const before=read()
+  const scripts=()=>store.db.prepare('SELECT * FROM gpt_scripts ORDER BY position').all()
+  const original=scripts()
+  for(const key of ['network','unclear','reject','cancel'] as const){
+    if(key!=='cancel')options[key]=true
+    const j=batch.enqueue([101],true).jobs[0]
+    if(key==='cancel')assert.ok(batch.cancel(j.id))
+    await batch.idle()
+    assert.equal(j.status,key==='cancel'?'cancelled':key==='network'?'failed':'review')
+    assert.deepEqual(read(),before)
+    assert.deepEqual(scripts(),original)
+    assert.deepEqual(batch.enqueue([101]).reused,[101])
+    if(key!=='cancel')options[key]=false
+  }
+})
+
+test('an unavailable opening does not block cached pages or set a later chapter as the permanent premise',async t=>{
+  const options={openingMissing:true}
+  const {store,batch,log}=await setup(t,options)
+  const j=batch.enqueue([103]).jobs[0]
+  await batch.idle()
+  assert.equal(j.status,'completed')
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM gpt_story').get()?.n,0)
+  options.openingMissing=false
+  batch.enqueue([101])
+  await batch.idle()
+  assert.equal(log.guides,2)
+  assert.equal(store.db.prepare('SELECT count(*) AS n FROM gpt_story').get()?.n,1)
 })
