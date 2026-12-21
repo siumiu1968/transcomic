@@ -1,8 +1,8 @@
 /// <reference types="node" />
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { Chapter } from './types'
-import { eligibleSelection, filterChapters } from './workbench'
+import type { Book, Chapter } from './types'
+import { chapterList, eligibleSelection, filterChapters, moreChapters } from './workbench'
 
 function chapter(id: number, status: Chapter['status'], name = '', number = id): Chapter {
   return {
@@ -102,4 +102,61 @@ test('series progress weights pages, counts the newest retry once, and preserves
   assert.equal(progressOf([done,job(2,0,0,'queued')]).unit,'話')
   assert.equal(progressOf([done,job(2,0,0,'queued')]).percent,50)
   assert.equal(progressOf([done,job(2,28,28,'completed'),job(3,28,28,'completed')]).percent,100)
+})
+
+const numbers=(book:Book,ascending=false)=>chapterList(book,ascending,'all','').matching.map(c=>c.number)
+function partial(pages:Record<number,number[]>,lastPage=6):Book{
+  const all=new Set([...Object.values(pages).flat(),0,117,256])
+  return {chapters:[...all].map((n,i)=>chapter(100+i,'ready','',n)),chapterPages:pages,lastPage,
+    complete:Object.keys(pages).length===lastPage} as Book
+}
+test('oldest starts at the final source page and latest at the first, even with detached shortcuts and an exact search',async()=>{
+  let book=partial({1:[256,255,254.5,254]})
+  assert.deepEqual(numbers(book),[256,255,254.5,254])
+  assert.deepEqual(numbers(book,true),[])
+  assert.equal(chapterList(book,true,'all','').nextPage,6)
+  assert.equal(chapterList(book,false,'all','').nextPage,2)
+  assert.equal(chapterList(book,false,'all','117').matching[0].number,117)
+  const calls:number[]=[]
+  const load=async(page:number)=>{
+    calls.push(page)
+    const source:Record<number,number[]>={6:[2,1,0],5:[3,2.5,2],2:[254,253,252]}
+    return book=partial({...book.chapterPages,[page]:source[page]})
+  }
+  book=await moreChapters(book,true,'all',load)
+  assert.deepEqual(numbers(book,true),[0,1,2])
+  book=await moreChapters(book,false,'all',load)
+  assert.deepEqual(numbers(book),[256,255,254.5,254,253,252])
+  book=await moreChapters(book,true,'all',load)
+  assert.deepEqual(numbers(book,true),[0,1,2,2.5,3])
+  assert.deepEqual(calls,[6,2,5])
+  assert.equal(chapterList(book,false,'all','').nextPage,3)
+  assert.equal(chapterList(book,true,'all','').nextPage,4)
+})
+test('one click advances past duplicate-only pages, stops on no progress and preserves order through completion',async()=>{
+  const book=partial({1:[256,255],5:[2,1,0]},5)
+  const pages={...book.chapterPages}
+  const calls:number[]=[]
+  const load=async(page:number)=>{
+    calls.push(page)
+    pages[page]=page===2?[255]:page===3?[255,254]:[117,2]
+    return partial(pages,5)
+  }
+  const next=await moreChapters(book,false,'all',load)
+  assert.deepEqual(calls,[2,3])
+  assert.deepEqual(numbers(next),[256,255,254])
+  const done=await moreChapters(next,true,'all',load)
+  assert.deepEqual(numbers(done,true),[0,1,2,117,254,255,256])
+  assert.deepEqual(numbers(done),numbers(done,true).reverse())
+  assert.equal(chapterList(done,true,'all','').nextPage,null)
+  await assert.rejects(moreChapters(book,false,'all',async()=>book),/未有更新/)
+  await assert.rejects(moreChapters(book,true,'all',async()=>{throw Error('offline')}),/offline/)
+})
+test('long catalogues sort all available rows numerically before limiting either end',()=>{
+  const book=partial({1:Array.from({length:256},(_,i)=>i+1)},1)
+  assert.equal(numbers(book,true).slice(0,80).at(-1),79)
+  assert.equal(numbers(book,false).slice(0,80).at(-1),177)
+  assert.equal(numbers(book,false).slice(0,160).at(-1),97)
+  assert.equal(new Set(numbers(book,true)).size,257)
+  assert.equal(chapterList(book,true,'all','').nextPage,null)
 })

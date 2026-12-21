@@ -1,12 +1,12 @@
 import { type Store } from './db.js'
-import { type BookPage, type Discover, type SearchPage, preferredChapters, validChapter, validHid } from './catalog.js'
+import { type BookPage, type Discover, type SearchPage, parseChapter, preferredChapters, validChapter, validHid } from './catalog.js'
 import { type ComicSource } from './comix.js'
 import { type ChapterRow, type SourceSeries } from './types.js'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
-interface Progress { pages: number[]; lastPage: number; sourceCount: number; refreshed: number; official: Record<string, boolean> }
+interface Progress { pages: number[]; chapterPages?: Record<number,number[]>; lastPage: number; sourceCount: number; refreshed: number; official: Record<string, boolean> }
 type Entry = { saved: number; catalogue: string; details: string }
 export type Shelf = Discover & { updated: number; cached?: boolean }
 export type Search = SearchPage & { cached?: boolean; updated?: number }
@@ -151,6 +151,12 @@ export class Books {
   private state(hid: string) {
     const entry = this.store.db.prepare('SELECT saved, catalogue, details FROM book_state WHERE hid=?').get(hid) as Entry | undefined
     const progress: Progress = { pages: [], lastPage: 0, sourceCount: 0, refreshed: 0, official: {}, ...JSON.parse(entry?.catalogue || '{}') }
+    // Legacy partial lists mixed edge links and individual lookups with real
+    // pages. Re-index them on demand without dropping stored chapters or pages.
+    if(!progress.chapterPages&&progress.pages.length<progress.lastPage){
+      progress.pages=[]
+      progress.refreshed=0
+    }
     return { progress, saved: entry ? !!entry.saved : !!this.store.getSeries(hid), details: JSON.parse(entry?.details || '{}') as Partial<SourceSeries> }
   }
 
@@ -162,7 +168,8 @@ export class Books {
     const series = { ...row, chapter_count: chapters.length, translated_count: chapters.filter(c => c.status === 'completed').length }
     const { pages, lastPage, refreshed } = progress
     const complete = lastPage > 0 && pages.length === lastPage && pages.every((page,i) => page === i+1)
-    return { series, chapters, details, saved, complete, lastPage, loadedPages: pages.length, nextPage: complete ? null : pages.findIndex((n,i) => n !== i+1) === -1 ? pages.length+1 : pages.findIndex((n,i) => n !== i+1)+1, refreshed }
+    const chapterPages=complete?undefined:progress.chapterPages??{}
+    return { series, chapters, chapterPages, details, saved, complete, lastPage, loadedPages: pages.length, nextPage: complete ? null : pages.findIndex((n,i) => n !== i+1) === -1 ? pages.length+1 : pages.findIndex((n,i) => n !== i+1)+1, refreshed }
   }
 
   record(data: BookPage, query = '') {
@@ -172,11 +179,26 @@ export class Books {
     const { saved, progress } = this.state(hid)
     const chapters = preferredChapters(data.chapters)
     if (!query) {
-      if (progress.sourceCount !== sourceCount || progress.lastPage !== lastPage) progress.pages = []
+      if (progress.sourceCount !== sourceCount || progress.lastPage !== lastPage ||
+          page===1 && progress.chapterPages?.[1] && progress.chapterPages[1][0]!==chapters[0]?.number) {
+        progress.pages = []
+        progress.chapterPages = {}
+        progress.refreshed = 0
+      }
+      progress.chapterPages??={}
+      progress.chapterPages[page]=chapters.map(c=>c.number)
       progress.sourceCount = sourceCount
       progress.lastPage = lastPage
       progress.pages = [...new Set([...progress.pages, page])].sort((a,b) => a-b)
-      if (page === 1) progress.refreshed = Date.now()
+      if (page === 1) {
+        progress.refreshed = Date.now()
+        // Keep the Start reading shortcut available without claiming the
+        // source's first chapter was part of the newest page.
+        for(const href of [series.firstChapterUrl,series.latestChapterUrl]){
+          const edge=href&&parseChapter(hid,{href})
+          if(edge&&!chapters.some(c=>c.number===edge.number))chapters.push(edge)
+        }
+      }
     }
     for (const c of chapters) {
       if (c.isOfficial) progress.official[c.id] = true
@@ -194,7 +216,8 @@ export class Books {
   async load(hid: string, page = 1, query = '', refresh = false) {
     if (!validHid(hid)) throw new Error('作品編號無效')
     const existing = this.info(hid)
-    if (!query && !refresh && page === 1 && existing?.refreshed && Date.now() - existing.refreshed < MAX_WAIT) return existing
+    if (!query && !refresh && existing?.refreshed && Date.now()-existing.refreshed<MAX_WAIT &&
+        (existing.complete&&page<=existing.lastPage || existing.chapterPages?.[page])) return existing
     const result = await this.once('book-' + hid + '-' + page + '-' + query, () => this.source.book(hid, page, query))
     if (result.series.hid !== hid || result.page !== page) throw new Error('Comix 傳回不同作品或目錄頁。')
     if (query && !result.chapters.length) throw new Error('找不到指定章節。')

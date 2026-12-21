@@ -53,6 +53,7 @@ export interface Book {
   complete: boolean
   lastPage: number
   nextPage: number | null
+  chapterPages?: Record<number,number[]>
   loadedPages: number
   refreshed: number
 }

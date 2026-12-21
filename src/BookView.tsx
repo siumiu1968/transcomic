@@ -4,12 +4,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDownUp, BookOpen, Bookmark, BookmarkCheck, Check, ListChecks, ChevronDown, ChevronRight, ExternalLink, Languages, LoaderCircle, RefreshCw, Search, X } from 'lucide-react'
 import { api, errorText, resumeMarks, writeLocal } from './api'
 import { Segments, Back, Cover, IconButton, Loading, Message } from './Shared'
-import { eligibleSelection, filterChapters, gptReady, translatedChapter, isBusy, seriesStatusLabel, statusLabel, synopsisText, type ChapterFilter } from './workbench'
+import { eligibleSelection, chapterList, moreChapters, gptReady, translatedChapter, isBusy, seriesStatusLabel, statusLabel, synopsisText, type ChapterFilter } from './workbench'
 import type { Book, Chapter, Go, Job, Route, Status } from './types'
 
 const filters: [ChapterFilter,string][] = [['all','全部'],['pending','未翻譯'],['completed','已翻譯'],['failed','需處理']]
 const language: Record<string,string> = {ja:'日漫',ko:'韓漫',zh:'華語漫畫',en:'英語漫畫'}
 type Data = { book: Book | null }
+type FetchOptions = {init?:boolean;refresh?:boolean;number?:string;more?:{book:Book;ascending:boolean;filter:ChapterFilter}}
 type Batch = { whole: boolean; ids: number[] }
 interface Props { hid: string; preview?: { title: string; url?: string }; go: Go; route: Route; status?: Status; jobs: Job[]; refresh:()=>void; notify:(message:string)=>void }
 function relativeLabel(route:Route) {
@@ -31,7 +32,9 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   const [saving,setSaving]=useState(false)
   const [showCount,setShowCount]=useState(80)
   const active=useRef<AbortController | null>(null)
-  const fetchBook=useCallback(async (options:{init?:boolean;refresh?:boolean;page?:number;number?:string}={})=>{
+  const retry=useRef<FetchOptions>({})
+  const fetchBook=useCallback(async (options:FetchOptions={})=>{
+    retry.current=options
     active.current?.abort()
     const controller = active.current = new AbortController()
     const init={signal:controller.signal}
@@ -45,11 +48,18 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
           if(Date.now()-local.book.refreshed<900000)return
         }
       }
-      const qs=new URLSearchParams({page:String(options.page??1)})
-      if(options.number)qs.set('number',options.number)
-      if(options.refresh)qs.set('refresh','1')
-      const result=await api<Data>('/books/'+hid+'?'+qs,init)
-      if(!controller.signal.aborted && result.book) setBook(result.book)
+      const load=async(page:number)=>{
+        const qs=new URLSearchParams({page:String(page)})
+        if(options.number)qs.set('number',options.number)
+        if(options.refresh&&page===1)qs.set('refresh','1')
+        const result=await api<Data>('/books/'+hid+'?'+qs,init)
+        controller.signal.throwIfAborted()
+        if(!result.book)throw new Error('未能載入目錄，請再試。')
+        return result.book
+      }
+      const more=options.more
+      const result=more?await moreChapters(more.book,more.ascending,more.filter,load):await load(1)
+      if(!controller.signal.aborted)setBook(result)
     } catch(e){if(!controller.signal.aborted)setError(errorText(e))}
     finally{if(!controller.signal.aborted)setLoading(false)}
   },[hid])
@@ -64,7 +74,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   useEffect(()=>{
     const c=new AbortController()
     const reload=()=>void api<Data>('/books/'+hid+'?local=1',{signal:c.signal}).then(({book:b})=>{
-      if(b&&!c.signal.aborted)setBook(b)
+      if(b&&!c.signal.aborted)setBook(current=>current&&(current.refreshed>b.refreshed||current.refreshed===b.refreshed&&current.loadedPages>b.loadedPages)?current:b)
     }).catch(()=>{})
     if(last.current!==live)reload()
     last.current=live
@@ -74,9 +84,27 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   const mark=useMemo(()=>resumeMarks(book?[book.series]:[]).find(m=>m.hid===hid),[hid,book])
   const chapters=book?.chapters??[]
   const chosen=eligibleSelection(chapters,picked)
-  const matching=filterChapters(chapters,filter,query)
-  const sorted=ascending?[...matching].reverse():matching
-  const listed=sorted.slice(0,showCount)
+  const {matching,nextPage}=book?chapterList(book,ascending,filter,query):{matching:[],nextPage:null}
+  const listed=matching.slice(0,showCount)
+  const loadMore=()=>{
+    if(!book||loading)return
+    setShowCount(n=>n+80)
+    if(matching.length<=showCount)void fetchBook({more:{book,ascending,filter}})
+  }
+  const sort=()=>{
+    if(!book)return
+    const direction=!ascending
+    setAscending(direction)
+    setShowCount(80)
+    setError('')
+    const list=chapterList(book,direction,filter,query)
+    if(!list.matching.length&&list.nextPage)void fetchBook({more:{book,ascending:direction,filter}})
+    // A previous direction may still have an outstanding request.
+    else if(retry.current.more){
+      active.current?.abort()
+      setLoading(false)
+    }
+  }
   const toggleSaved=async()=>{
     if(!book||saving)return
     try{
@@ -134,13 +162,13 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
       <div className="chapter-toolbar"><Segments label="章節狀態">{filters.map(([value,label])=><button key={value} aria-pressed={value===filter} onClick={()=>{setFilter(value);setShowCount(80)}}>{label}</button>)}</Segments>
         <div className="tools">
           <form className="filter" onSubmit={e=>{e.preventDefault();if(queryNumber&&!loading)void fetchBook({number:queryNumber})}}><Search/><input type="search" placeholder="話數或標題" value={query} aria-label="搜尋章節" onChange={e=>{setQuery(e.target.value);setShowCount(80)}}/></form>
-          <button className="quiet sort" aria-label="章節排序" aria-pressed={ascending} onClick={()=>setAscending(!ascending)}><ArrowDownUp/>{ascending?'最早':'最新'}</button>
+          <button className="quiet sort" aria-label="章節排序" aria-pressed={ascending} onClick={sort}><ArrowDownUp/>{ascending?'最早':'最新'}</button>
         </div>
       </div>
-      {error && <Message retry={()=>void fetchBook(queryNumber?{number:queryNumber}:{refresh:true})}>{error}</Message>}
+      {error && <Message retry={()=>void fetchBook(retry.current)}>{error}</Message>}
       {selecting && <div className="selection-line"><button className="quiet" onClick={()=>setPicked(new Set(matching.filter(c=>!isBusy(c)&&!translatedChapter(c)).map(c=>c.id)))}>選取符合條件的未譯章節</button><button className="quiet" onClick={()=>setPicked(new Set())}>清除</button></div>}
       {fetchNumber && <button className="more" disabled={loading} onClick={()=>void fetchBook({number:queryNumber})}>{loading?'搜尋中…':'在 Comix 搜尋第 '+queryNumber+' 話'}</button>}
-      {!listed.length&&!fetchNumber&&!loading && <div className="empty"><p>{!chapters.length?'目前未有章節。':'沒有符合條件的章節。'}</p></div>}
+      {!listed.length&&!fetchNumber&&!loading&&!error&&!nextPage && <div className="empty"><p>{!chapters.length?'目前未有章節。':'沒有符合條件的章節。'}</p></div>}
       <div className="chapter-list">{listed.map(c=><button className="chapter" key={c.id} aria-pressed={selecting?picked.has(c.id):undefined} disabled={selecting&&isBusy(c)} onClick={()=>selecting?toggle(c):read(c.id)}>
         {selecting && <span className="check">{picked.has(c.id)&&<Check/>}</span>}
         <b>第 {c.number} 話</b><span className="chapter-name">{c.name}</span>
@@ -153,8 +181,10 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
           c.status!=='ready' && <span className={'status '+c.status}>{statusLabel(c.status)}</span>}
         {!selecting&&<ChevronRight/>}
       </button>)}</div>
-      {matching.length>showCount?<button className="more" onClick={()=>setShowCount(n=>n+80)}>顯示更多章節 <ChevronDown/></button>:
-        !book.complete && !query && book.nextPage && <button disabled={loading} className="more" onClick={()=>void fetchBook({page:book.nextPage!})}>{loading?'載入目錄中…':'載入更多章節'}{book.lastPage>0 && <span>（{book.loadedPages} / {book.lastPage} 頁）</span>}</button>}
+      {(matching.length>showCount||nextPage!==null)&&<button disabled={loading} className="more"
+        onClick={loadMore}>
+        {loading?'載入目錄中…':'載入更多章節'}
+      </button>}
       {selecting && !!chosen.length && <div className="selection-bar"><span>已選 {chosen.length} 話</span><button className="primary" onClick={()=>setBatch({whole:false,ids:chosen.map(c=>c.id)})}>翻譯所選章節</button><IconButton label="取消選擇" onClick={()=>{setSelecting(false);setPicked(new Set())}}><X/></IconButton></div>}
       {batch&&status?.premium.allowed&&<TranslationDialog title={batch.whole?'翻譯全套':'翻譯所選章節'} name={s.title}
         chapters={batch.whole?chapters:chapters.filter(c=>batch.ids.includes(c.id))} whole={batch.whole?book:undefined}
