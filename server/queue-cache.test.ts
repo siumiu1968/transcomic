@@ -176,3 +176,23 @@ test('retry a transient detector failure before sending an illustration to the t
     assert.equal(calls,3)
   } finally { await queue.stop();await data.cleanup() }
 })
+
+test('a changed slice cannot inherit an adjacent correction, and a stale second page rolls back both writes',async()=>{
+  const data=await fixture()
+  try {
+    const {store}=data,[a,b]=store.listPages(chapterId)
+    const first=JSON.stringify({regions:[],verified:true,joined:[2]})
+    const second=JSON.stringify({regions:[],verified:true,joined:[1]})
+    assert.throws(()=>store.joinPageNotes(a,{...b,translation_json:'stale'},first,second))
+    assert.equal(store.listPages(chapterId)[0].translation_json,a.translation_json)
+    store.joinPageNotes(a,b,first,second)
+    assert.deepEqual(store.listPages(chapterId).map(p=>p.translation_json),[first,second])
+    store.upsertPages(chapterId,[sources[0],{...sources[1],url:'https://static.comix.to/changed.webp'}])
+    const [x,y]=store.listPages(chapterId)
+    assert.ok(x.original_path)
+    assert.equal(y.original_path,'')
+    assert.equal(x.translation_json,'')
+    assert.equal(y.translation_json,'')
+    assert.equal(x.status,'pending')
+  } finally {await data.cleanup()}
+})

@@ -301,6 +301,7 @@ export class Store {
 
   upsertPages(chapterId: number, pages: SourcePage[]): void {
     const existingPages = new Map(this.listPages(chapterId).map((page) => [page.position, page]))
+    const changed = new Set<number>()
     const statement = this.db.prepare(`
       INSERT INTO pages (chapter_id, position, source_url, width, height, scramble)
       VALUES ($chapterId, $position, $url, $width, $height, $scramble)
@@ -330,6 +331,7 @@ export class Store {
           sourceImageIdentity(previous.source_url) !== sourceImageIdentity(page.url)
           || (previous.scramble ?? 0) !== scramble
         )
+        if (invalidate) changed.add(index+1)
         statement.run({
           chapterId,
           position: index + 1,
@@ -340,6 +342,19 @@ export class Store {
           invalidate: invalidate ? 1 : 0,
         })
       })
+      // An adjacent slice may contain the other half of a repaired sentence.
+      // Preserve its original bytes and invalidate only the dependent translation.
+      if (existingPages.has(pages.length+1)) changed.add(pages.length+1)
+      for (const n of changed) for (const pos of [n-1,n+1]) {
+        const previous=existingPages.get(pos)
+        if (!previous?.translation_json || changed.has(pos) || pos>pages.length) continue
+        let related:unknown
+        try { related=JSON.parse(previous.translation_json).joined } catch { continue }
+        if (Array.isArray(related) && related.includes(n)) {
+          this.db.prepare("UPDATE pages SET translated_path='',translation_json='',effects_json='',status='pending',error='' WHERE chapter_id=? AND position=?")
+            .run(chapterId,pos)
+        }
+      }
       this.db.prepare('DELETE FROM pages WHERE chapter_id=? AND position>?').run(chapterId, pages.length)
       this.db.prepare(`
         UPDATE chapters SET page_count=?, updated_at=CURRENT_TIMESTAMP,
@@ -370,6 +385,26 @@ export class Store {
    * Makes a page visible as completed and records its series-level terminology
    * in the same write transaction. Existing keys are immutable by design.
    */
+  // Save the new sentence and remove its old fragments together. A cancelled
+  // or replaced page must never receive one half of an earlier edit.
+  joinPageNotes(a:PageRow,b:PageRow,first:string,second:string) {
+    if(a.chapter_id!==b.chapter_id || b.position!==a.position+1) throw Error('頁碼不連續')
+    const write=this.db.prepare("UPDATE pages SET translation_json=? WHERE chapter_id=? AND position=? AND status='completed' AND translation_json=? AND source_url=?")
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      for (const [row,value] of [[a,first],[b,second]] as const) {
+        if (write.run(value,row.chapter_id,row.position,row.translation_json,row.source_url).changes!==1)
+          throw Error('頁面已更新，未儲存跨頁譯文')
+      }
+      this.db.exec('COMMIT')
+      a.translation_json=first
+      b.translation_json=second
+    } catch(error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
   completePageTranslation(
     chapterId: number,
     position: number,
