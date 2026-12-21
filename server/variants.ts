@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs'
 import path from 'node:path'
 import { Converter } from 'opencc-js'
 import { translateLines, visionAvailable, type VisionInput } from './local-vision.js'
+import { soundMeaning } from './effects.js'
 import { annotate, protectArtwork } from './lettering.js'
 import { containsTerm, matchingTerms } from './glossary.js'
 import { findResidualSourceText, renderTranslationDetailed } from './renderer.js'
@@ -36,7 +37,16 @@ export async function convert(result:TranslationResult, lang:Language, title:str
     for (const item of entries) item.translation=simplify(item.translation)
     return copy
   }
-  const lines=entries.map(t=>t.source.slice(0,600).replace(/\s+/gu,' '))
+  // Do not ask for another transcription of a confirmed dual-script sound.
+  // Single words remain contextual: a caption can be dialogue or a proper name.
+  const pending=entries.filter(entry=>{
+    if ('position' in entry && /[a-z]/iu.test(entry.source) && /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(entry.source)) {
+      const sound=soundMeaning(entry.source,lang)
+      if(sound && !matchingTerms([entry.source],memory).length) { entry.translation=sound; return false }
+    }
+    return true
+  })
+  const lines=pending.map(t=>t.source.slice(0,600).replace(/\s+/gu,' '))
   for(let i=0;i<lines.length;i+=10) {
     const group=lines.slice(i,i+10)
     const terms=matchingTerms(group,memory)
@@ -46,7 +56,7 @@ export async function convert(result:TranslationResult, lang:Language, title:str
     const out=await task(group)??await task(group)
     const script = lang==='ja'?/[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\d]/u:/[\p{Script=Hangul}\d]/u
     const usable=(t:string)=>script.test(t)&&!/[<>{}\n→]|[a-z]{3,}/iu.test(t) && (lang==='ko'
-      ? !/\p{Script=Han}/u.test(t)
+      ? !/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(t)
       : /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(t)||/^[\p{Script=Han}\d]{1,6}$/u.test(t.replace(/[\p{P}\s]/gu,'')))
     if (!out || out.length!==group.length) throw new Error('翻譯服務暫時未能提供此語言。')
     for(let j=0;j<out.length;j++) {
@@ -54,15 +64,16 @@ export async function convert(result:TranslationResult, lang:Language, title:str
       const required=terms.filter(([source])=>containsTerm(group[j],source))
       const accepted=(t:string)=>usable(t)&&required.every(([,value])=>t.includes(value))
       if(!accepted(text)){
-        const backup=entries[i+j].translation.slice(0,600).replace(/\s+/gu,' ')
+        const backup=pending[i+j].translation.slice(0,600).replace(/\s*[~～]+\s*/gu,' ').replace(/\s+/gu,' ').trim()
         let retry=await task([required.length?group[j]:backup],required)
         if(!retry || retry.length!==1 || !accepted(retry[0])) {
-          retry=await task([group[j]],required)
+          const sound='position' in pending[i+j] && soundMeaning(group[j],lang)
+          retry=sound && accepted(sound) ? [sound] : await task([group[j]],required)
         }
         if(!retry || retry.length!==1 || !accepted(retry[0])) throw new Error('翻譯服務暫時未能提供此語言。')
         text=retry[0]
       }
-      entries[i+j].translation=text
+      pending[i+j].translation=text
     }
   }
   return copy

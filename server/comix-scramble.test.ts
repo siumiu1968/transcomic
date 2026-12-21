@@ -15,9 +15,11 @@ test('scramble metadata invalidates a previously saved source and translation', 
     store.upsertChapters('series', [{ id: 10, mangaId: 1, number: 1, volume: 1, name: '', language: '', url: '/title/series/10' }])
     store.upsertPages(10, [{ width: 1280, height: 2400, url: 'https://static.comix.to/1.webp' }])
     store.updatePage(10, 1, { original_path: 'media/10/original/001.webp', translated_path: 'media/10/translated/001.webp', translation_json: '{"regions":[]}', status: 'completed' })
+    store.completePageTranslation(10,1,'media/10/translated/001.webp','{"regions":[]}',[],'[{"source":"サッ"}]')
+    assert.ok(store.listPages(10)[0].effects_json)
     store.upsertPages(10, [{ width: 1280, height: 2400, url: 'https://static.comix.to/1.webp', scramble: true }])
     assert.deepEqual({ ...store.listPages(10)[0] }, {
-      chapter_id: 10, position: 1, source_url: 'https://static.comix.to/1.webp', original_path: '', translated_path: '', width: 1280, height: 2400, scramble: 1, status: 'pending', error: '', translation_json: '',
+      chapter_id: 10, position: 1, source_url: 'https://static.comix.to/1.webp', original_path: '', translated_path: '', width: 1280, height: 2400, scramble: 1, status: 'pending', error: '', translation_json: '', effects_json: '',
     })
     store.db.close()
   } finally {

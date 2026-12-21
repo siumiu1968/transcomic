@@ -54,6 +54,34 @@ async function finish(queue: TranslationQueue, store: Store): Promise<string> {
   return job.id
 }
 
+test('a failed language page is retried after later pages without repeating completed work',async()=>{
+  for(const outage of [false,true]) {
+    const data=await fixture()
+    try {
+      for(const pos of [1,2])data.store.updatePage(chapterId,pos,{translation_json:'{"regions":[],"verified":true}'})
+      const attempts:number[]=[]
+      const queue=new TranslationQueue(data.store,{} as ComixClient,data.translator,1,emptyOcr,async(_,p)=>{
+        attempts.push(p.position)
+        if(outage || attempts.length===1) throw Error('unavailable')
+        return {file:'saved',notes:[]}
+      })
+      const job=queue.enqueue([chapterId],'balanced')[0]!
+      data.store.addLanguage(job.id,'ko')
+      const limit=Date.now()+5000
+      while(['queued','running'].includes(data.store.getJob(job.id)!.status) && Date.now()<limit)
+        await new Promise(resolve=>setTimeout(resolve,3))
+      await queue.stop()
+      const result=data.store.getJob(job.id)!
+      assert.deepEqual(attempts,outage?[1,2]:[1,2,1])
+      assert.equal(result.status,outage?'failed':'completed')
+      assert.equal(result.variant_pages,outage?0:2)
+      assert.equal(result.reused_pages,2)
+      assert.equal(data.images.length,0)
+      assert.equal(data.store.getChapter(chapterId)?.status,'completed')
+    } finally {await data.cleanup()}
+  }
+})
+
 test('forced retranslation of a complete saved chapter needs no Comix metadata or image requests', async () => {
   const data = await fixture()
   let sourceRequests = 0

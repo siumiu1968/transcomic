@@ -19,7 +19,7 @@ export function noteFor(source:string,translation:string,box:TranslationBox):Pag
 
 export interface VisionInput {
   lines:string[]
-  language:'zh-Hant'|'zh-Hant-text'|'ja'|'ko'
+  language:'zh-Hant'|'zh-Hant-text'|'ja'|'ko'|'sfx'|'sfx-latin'
   title:string
   image?:string
   terms:[string,string][]
@@ -93,12 +93,16 @@ export async function localVision(image:Buffer,anchors:OcrAnchor[],context?:Tran
   }
   if (!raw || raw.length!==lines.length) return
   const entries=raw.map((t,i)=>{
-    const value=t.replace(/^[~～#\s]+|[~～#\s]+$/gu,'')
+    const value=t.replace(/[~～]/gu,'').replace(/^[#\s]+|[#\s]+$/gu,'')
     const doubtful = lines[i].length<=3 && !/[!?]/u.test(lines[i]) && (anchors[i].confidence??100)<96
     const spoken=narrative(lines[i])
     const side = fallback || (/^[~～]/u.test(t) && !spoken) || anchors[i].box.y<=1 || anchors[i].box.y+anchors[i].box.height>=999
     const required = !doubtful && spoken && !/^(?:SS[ S]*|(?:by\s*)?eiichiro oda|(?:\w+\.)+\w+|[a-z]+(?:studio|scans))$/iu.test(lines[i])
-    const text = /^to be continued[.!…\s]*$/iu.test(lines[i])?'待續':value && !t.startsWith('#') && /[\p{Script=Han}\d]/u.test(value) && !/[a-z]{3,}/iu.test(value)
+    // Copied isolated OCR noise on screentones must not become a new label.
+    // Retain single kana, cries, meaningful punctuation and reliable single characters.
+    const copiedMark = doubtful && (anchors[i].confidence??100)<75 &&
+      /^\p{Script=Han}$/u.test(lines[i]) && value.trim()===lines[i]
+    const text = copiedMark ? '#' : /^to be continued[.!…\s]*$/iu.test(lines[i])?'待續':value && !t.startsWith('#') && /[\p{Script=Han}\d]/u.test(value) && !/[a-z]{3,}/iu.test(value)
       ? traditional(value) : '#'
     return {text,side,index:i,required,repair: text==='#' && (required || (side && !doubtful && /\p{L}{2}/u.test(lines[i])))}
   })

@@ -39,8 +39,11 @@ let activeTesseractProcesses = 0
 const ocrCache = new Map<string, { expiresAt: number, promise: Promise<OcrDetection> }>()
 const tesseractCache = new Map<string, { expiresAt: number, promise: Promise<OcrWord[]> }>()
 
+export type EffectBox = TranslationBox & { confidence:number }
+
 interface WorkerResponse {
   id: string
+  effects?: EffectBox[]
   words: OcrWord[]
   error?: string
 }
@@ -48,7 +51,8 @@ interface WorkerResponse {
 interface OcrWorkerRequest {
   id: string
   image: Buffer
-  resolve: (words: OcrWord[]) => void
+  effectsOnly: boolean
+  resolve: (result: WorkerResponse) => void
   reject: (error: Error) => void
 }
 
@@ -93,10 +97,14 @@ function validatedWord(value: unknown, fallbackEngine?: OcrEngine): OcrWord | nu
 
 export function parseOcrWorkerResponse(value: string, fallbackEngine: OcrEngine): WorkerResponse | null {
   try {
-    const parsed = JSON.parse(value) as { id?: unknown, words?: unknown, error?: unknown }
+    const parsed = JSON.parse(value) as { id?: unknown, words?: unknown, effects?: unknown, error?: unknown }
     if (typeof parsed.id !== 'string' || !Array.isArray(parsed.words)) return null
     return {
       id: parsed.id,
+      ...(Array.isArray(parsed.effects) && { effects:parsed.effects.filter((b): b is EffectBox =>
+        b && [b.x,b.y,b.width,b.height,b.confidence].every(Number.isSafeInteger) &&
+        b.x>=0 && b.y>=0 && b.width>0 && b.height>0 && b.x+b.width<=1000 && b.y+b.height<=1000 &&
+        b.confidence>=55 && b.confidence<=100).slice(0,8) }),
       words: parsed.words.flatMap((word) => {
         const validated = validatedWord(word, fallbackEngine)
         return validated ? [validated] : []
@@ -192,10 +200,20 @@ export class JsonlOcrWorker {
   ) {}
 
   run(image: Buffer): Promise<OcrWord[]> {
+    return this.request(image, false).then(r=>r.words)
+  }
+
+  async effects(image:Buffer): Promise<EffectBox[]> {
+    const {effects}=await this.request(image,true)
+    if (!effects) throw new Error('未能檢查漫畫音效')
+    return effects
+  }
+
+  private request(image:Buffer,effectsOnly:boolean):Promise<WorkerResponse> {
     if (this.closing) return Promise.reject(ocrEngineError(this.engine, 'worker is closed'))
     const id = crypto.randomUUID()
     return new Promise((resolve, reject) => {
-      this.queued.push({ id, image, resolve, reject })
+      this.queued.push({ id, image, effectsOnly, resolve, reject })
       this.pump()
     })
   }
@@ -224,7 +242,7 @@ export class JsonlOcrWorker {
       this.stop(child, ocrEngineError(this.engine, 'request timed out'), false, true)
     }, this.options.timeoutMs ?? config.ocrWorkerTimeoutMs)
     this.active = { ...request, timeout }
-    child.stdin.write(`${JSON.stringify({ id: request.id, image_base64: request.image.toString('base64') })}\n`, (error) => {
+    child.stdin.write(`${JSON.stringify({ id: request.id, effects_only:request.effectsOnly, image_base64: request.image.toString('base64') })}\n`, (error) => {
       if (error) this.stop(child, ocrEngineError(this.engine, 'stdin failed'))
     })
   }
@@ -268,7 +286,7 @@ export class JsonlOcrWorker {
         this.active = undefined
         clearTimeout(active.timeout)
         if (response.error) active.reject(ocrEngineError(this.engine, 'request failed'))
-        else active.resolve(response.words)
+        else active.resolve(response)
         this.pump()
       }
       newline = this.stdoutBuffer.indexOf('\n')
@@ -301,6 +319,11 @@ export class JsonlOcrWorker {
 const pythonWorkers = {
   rapidocr: new JsonlOcrWorker('rapidocr'),
   paddleocr: new JsonlOcrWorker('paddleocr'),
+}
+
+export async function detectEffects(image:Buffer): Promise<EffectBox[]> {
+  if (!process.env.TRANSCOMIC_SFX_MODEL) return []
+  return pythonWorkers.rapidocr.effects(image)
 }
 
 export async function shutdownOcrWorkers(): Promise<void> {

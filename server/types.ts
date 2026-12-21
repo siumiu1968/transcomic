@@ -127,6 +127,7 @@ export interface PageRow {
   status: 'pending' | 'translating' | 'completed' | 'failed' | 'needs_retranslation'
   error: string
   translation_json: string
+  effects_json?: string
 }
 
 export interface JobRow {
