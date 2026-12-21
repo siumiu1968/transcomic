@@ -122,6 +122,7 @@
 .chapter-toolbar .filter{max-width:200px}
 .chapter-toolbar .tools{gap:18px}
 .selection-line{margin:14px 0}
+.chapter-list+.more{overflow-anchor:none}
 .chapter-list{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 18px;align-items:center}
 .chapter{display:flex;align-items:center;gap:12px;min-width:0;min-height:60px;font-size:15px;padding:12px 17px;border-radius:18px;background:var(--tint);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--rim) 35%,transparent)}
 .chapter b,.chapter-progress,.status{flex:none}

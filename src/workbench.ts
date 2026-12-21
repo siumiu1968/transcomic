@@ -45,14 +45,12 @@ export function chapterList(book:Book,ascending:boolean,filter:ChapterFilter,que
   return {matching,nextPage}
 }
 
-export async function moreChapters(initial:Book,ascending:boolean,filter:ChapterFilter,load:(page:number)=>Promise<Book>){
+export const chapterBatch=40
+export async function moreChapters(initial:Book,ascending:boolean,filter:ChapterFilter,goal:number,load:(page:number)=>Promise<Book>){
   let book=initial
   let list=chapterList(book,ascending,filter,'')
-  const count=list.matching.length
   const visited=new Set<number>()
-  // A source page can consist entirely of alternate releases of the same
-  // chapter. On a first visit, avoid stopping on an isolated chapter 0.
-  const goal=count===0&&ascending&&filter==='all'?2:count+1
+  // Count visible, distinct chapters, not source pages or alternate releases.
   while(list.nextPage!==null&&list.matching.length<goal){
     const page=list.nextPage
     if(page<1||page>1000||visited.has(page))throw new Error('目錄未有更新，請再試。')
