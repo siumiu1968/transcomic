@@ -65,7 +65,7 @@ export default function App() {
   },[beforeRoute])
   useEffect(()=>{
     const original=document.documentElement.style.backgroundColor
-    document.documentElement.style.backgroundColor=dark?'#101114':'#faf9f6'
+    document.documentElement.style.backgroundColor=dark?'#0c0f16':'#f6f8fb'
     return()=>{document.documentElement.style.backgroundColor=original}
   },[dark])
   useEffect(()=>{

@@ -6,6 +6,19 @@ import { coverSources, drawCover, loadCover } from './covers'
 import type { SearchSeries, Series } from './types'
 import { seriesStatusLabel } from './workbench'
 
+export function Segments({ label, children, className = '' }: { label: string; children: ReactNode; className?: string }) {
+  return <div className={'seg '+className} role="group" aria-label={label} onKeyDown={event=>{
+    if (event.altKey || event.metaKey || event.ctrlKey || !['ArrowRight','ArrowLeft','Home','End'].includes(event.key)) return
+    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:enabled'))
+    const index = buttons.indexOf(event.target as HTMLButtonElement)
+    if (index === -1) return
+    event.preventDefault()
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1 :
+      (index + (event.key === 'ArrowLeft' ? -1 : 1) + buttons.length) % buttons.length
+    buttons[next].focus()
+    buttons[next].click()
+  }}>{children}</div>
+}
 export function IconButton({ label, children, className, ...rest }: ComponentProps<'button'> & { label: string }) {
   return <button type="button" className={['ico',className].filter(Boolean).join(' ')} aria-label={label} title={label} {...rest}>{children}</button>
 }
@@ -41,10 +54,11 @@ export function SearchBox({ initial='', submit, compact=false }: { initial?:stri
     <button className="submit" type="submit">搜尋</button>
   </form>
 }
-export function Cover({ url, alternate, title, thumbnail, eager=false }: { url?: string; alternate?: string; thumbnail?: string; title: string; eager?: boolean }) {
+export function Cover({ url, alternate, title, thumbnail, eager=false, backdrop=false }: { backdrop?: boolean; url?: string; alternate?: string; thumbnail?: string; title: string; eager?: boolean }) {
   const [primary, backup] = coverSources(url, alternate)
   const thumb = sourceImage(thumbnail)
   const ref = useRef<HTMLImageElement>(null)
+  const art = useRef<HTMLImageElement>(null)
   const [ready, setReady] = useState('')
   const [brokenThumb, setBrokenThumb] = useState('')
   const hasThumb = thumb && thumb !== primary && brokenThumb !== thumb
@@ -62,6 +76,7 @@ export function Cover({ url, alternate, title, thumbnail, eager=false }: { url?:
       setFailed('')
       void loadCover(sources, signal, src => drawCover(img, src, signal)).then(() => {
         if (!signal.aborted) {
+          if (art.current) art.current.src = img.currentSrc || img.src
           setReady(primary)
           stop()
         }
@@ -98,12 +113,15 @@ export function Cover({ url, alternate, title, thumbnail, eager=false }: { url?:
       observer.observe(img)
     }
     return () => { controller.abort(); observer?.disconnect(); stop() }
-  }, [primary, backup, eager])
-  return <span className="cover">
-    {hasThumb && <img key={'preview-'+thumb} alt="" className="loaded thumbnail" src={thumb} onError={()=>setBrokenThumb(thumb)}/>}
-    {primary && <img key={primary} ref={ref} alt="" decoding="async" className={ready === primary ? 'loaded' : ''}/>}
-    {(!hasThumb && (!primary || failed === primary)) && <span className="cover-fallback">{title}</span>}
-  </span>
+  }, [primary, backup, eager, backdrop])
+  return <>
+    {backdrop && <span aria-hidden="true" className="detail-art"><img ref={art} key={primary} alt="" decoding="async"/></span>}
+    <span className="cover">
+      {hasThumb && <img key={'preview-'+thumb} alt="" className="loaded thumbnail" src={thumb} onError={()=>setBrokenThumb(thumb)}/>}
+      {primary && <img key={primary} ref={ref} alt="" decoding="async" className={ready === primary ? 'loaded' : ''}/>}
+      {(!hasThumb && (!primary || failed === primary)) && <span className="cover-fallback">{title}</span>}
+    </span>
+  </>
 }
 export function Card({ item:original, open, eager=false }: { item: SearchSeries | Series; open: (id: string) => void; eager?:boolean }) {
   const card=useRef<HTMLButtonElement>(null)

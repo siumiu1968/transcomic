@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Check, ChevronRight, ListChecks, RotateCw, X } from 'lucide-react'
 import { api, errorText, writeLocal } from './api'
-import { IconButton, Message } from './Shared'
+import { Segments, IconButton, Message } from './Shared'
 import { labels } from './languages'
 import type { Go, Job, Status, Language } from './types'
 import { statusLabel } from './workbench'
@@ -18,8 +18,8 @@ export function Jobs({ items,active,go,status,refresh }: { items:Job[];active:nu
   const [limit,setLimit]=useState(30)
   const busy=(job:Job)=>job.status==='running'||job.status==='queued'
   const filtered=items.filter(j=>filter==='all'||(filter==='active'?busy(j):j.status===filter))
-  const filters=[['all','全部'],['active','處理中'+(active?' '+active:'')],['completed','已完成']]
-  if(items.some(j=>j.status==='review'))filters.push(['review','待核對'])
+  const filters=[['all','全部'],['active','處理中'],['completed','已完成']]
+  if(filter==='review'||items.some(j=>j.status==='review'))filters.push(['review','待核對'])
   filters.push(['failed','失敗'])
   const update=async(job:Job)=>{
     if(pending)return
@@ -31,7 +31,7 @@ export function Jobs({ items,active,go,status,refresh }: { items:Job[];active:nu
   }
   return <>
     <div className="title-line"><h1>翻譯進度</h1>
-      <div className="seg" role="group" aria-label="翻譯狀態">{filters.map(([key,label])=><button key={key} aria-pressed={filter===key} onClick={()=>{setLimit(30);setFilter(key)}}>{label}</button>)}</div>
+      <Segments label="翻譯狀態">{filters.map(([key,label])=><button key={key} aria-pressed={filter===key} onClick={()=>{setLimit(30);setFilter(key)}}>{label}{key==='active'&&active>0&&<b>{active}</b>}</button>)}</Segments>
     </div>
     {error&&<Message>{error}</Message>}
     {!filtered.length && <div className="empty"><ListChecks/><h2>{!items.length?'未有翻譯紀錄':'沒有符合條件的翻譯紀錄'}</h2>{!items.length&&<button className="primary" onClick={()=>go({area:'explore'})}>探索漫畫</button>}</div>}

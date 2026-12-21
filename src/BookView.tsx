@@ -1,11 +1,11 @@
 import { GlassSelect } from './GlassSelect'
 import { useChinese } from './useChinese'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowDownUp, BookOpen, Bookmark, BookmarkCheck, Check, ChevronDown, ChevronRight, ExternalLink, Languages, LoaderCircle, RefreshCw, Search, X } from 'lucide-react'
+import { ArrowDownUp, BookOpen, Bookmark, BookmarkCheck, Check, ListChecks, ChevronDown, ChevronRight, ExternalLink, Languages, LoaderCircle, RefreshCw, Search, X } from 'lucide-react'
 import { LanguageSelect } from './LanguageSelect'
 import { preferredLanguage } from './languages'
 import { api, errorText, resumeMarks, writeLocal } from './api'
-import { Back, Cover, Dialog, IconButton, Loading, Message } from './Shared'
+import { Segments, Back, Cover, Dialog, IconButton, Loading, Message } from './Shared'
 import { eligibleSelection, filterChapters, isBusy, seriesStatusLabel, statusLabel, synopsisText, type ChapterFilter, type TranslationMode } from './workbench'
 import type { Book, Chapter, Go, Job, Route, Status } from './types'
 
@@ -100,13 +100,13 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   return <>
     <div className="detail-back"><Back go={back} label={relativeLabel(route)}/>{book&&<a className="source-link" href={'https://comix.ws/title/'+hid} target="_blank" rel="noreferrer">Comix <ExternalLink/></a>}</div>
     {(s || preview) && <div className="detail">
-      <Cover title={s?.title??preview!.title} url={d?.poster?.large??s?.poster_url??preview?.url}
+      <Cover backdrop title={s?.title??preview!.title} url={d?.poster?.large??s?.poster_url??preview?.url}
         alternate={d?.poster?.medium??preview?.url??s?.poster_url} thumbnail={preview?.url} eager/>
       <div className="description">
         <h1>{s?.title??preview!.title}{s?.originalTitle&&s.originalTitle!==s.title&&<small>{s.originalTitle}</small>}</h1>
         {book&&s&&d&&<>
           <div className="byline">{[d.authors?.join('、'),language[s.source_language],d.year,seriesStatusLabel(s.status)].filter(Boolean).join(' · ')}</div>
-          {s.synopsis && <div className="synopsis"><p className={expanded?'':'clamp'}>{synopsisText(s.synopsis)}</p>{isLong && <button className="quiet" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?'收起':'更多'}</button>}</div>}
+          {s.synopsis && <div className="synopsis"><p className={expanded?'':'clamp'}>{synopsisText(s.synopsis)}</p>{isLong && <button className="quiet" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?'收起簡介':'展開完整簡介'}<ChevronDown/></button>}</div>}
           <div className="detail-actions">
             <button className="primary" disabled={!fallback&&!mark} onClick={()=>read(mark?.id??fallback!.id)}><BookOpen/>{mark?'繼續第 '+mark.number+' 話':'開始閱讀'}</button>
             <button className="secondary" aria-pressed={book.saved} disabled={saving} onClick={()=>void toggleSaved()}>{saving?<LoaderCircle className="spin"/>:book.saved?<BookmarkCheck/>:<Bookmark/>}{book.saved?'已加入書庫':'加入書庫'}</button>
@@ -122,10 +122,10 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
         <h2>章節{book.complete && <span className="count">{chapters.length}</span>}</h2>
         <div className="head-ops">
           <IconButton label="更新目錄" disabled={loading} onClick={()=>void fetchBook({refresh:true})}><RefreshCw className={loading?'spin':''}/></IconButton>
-          <button className="secondary" aria-pressed={selecting} disabled={!chapters.length} onClick={()=>{setSelecting(!selecting);setPicked(new Set())}}>{selecting?'取消選擇':'選話翻譯'}</button>
+          <button className="secondary" aria-pressed={selecting} disabled={!chapters.length} onClick={()=>{setSelecting(!selecting);setPicked(new Set())}}>{selecting?<X/>:<ListChecks/>}{selecting?'取消選擇':'選話翻譯'}</button>
         </div>
       </div>
-      <div className="chapter-toolbar"><div className="seg" role="group" aria-label="章節狀態">{filters.map(([value,label])=><button key={value} aria-pressed={value===filter} onClick={()=>{setFilter(value);setShowCount(80)}}>{label}</button>)}</div>
+      <div className="chapter-toolbar"><Segments label="章節狀態">{filters.map(([value,label])=><button key={value} aria-pressed={value===filter} onClick={()=>{setFilter(value);setShowCount(80)}}>{label}</button>)}</Segments>
         <div className="tools">
           <form className="filter" onSubmit={e=>{e.preventDefault();if(queryNumber&&!loading)void fetchBook({number:queryNumber})}}><Search/><input type="search" placeholder="話數或標題" value={query} aria-label="搜尋章節" onChange={e=>{setQuery(e.target.value);setShowCount(80)}}/></form>
           <button className="quiet sort" aria-label="章節排序" aria-pressed={ascending} onClick={()=>setAscending(!ascending)}><ArrowDownUp/>{ascending?'最早':'最新'}</button>
