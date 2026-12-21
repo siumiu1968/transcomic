@@ -20,6 +20,7 @@ export interface OcrWord {
 export interface OcrHint {
   text: string
   box: TranslationBox
+  ending?: TranslationBox
   confidence?: number
   engine?: OcrEngine
   engines?: OcrEngine[]
@@ -471,7 +472,39 @@ export function detectTesseractWords(image: Buffer, psm = 11): Promise<OcrWord[]
   return promise
 }
 
+// Keep a detached line of emphasis with its dialogue. Never promote a reaction
+// mark to a translation request or let one bridge two columns of dialogue.
+export function dialogueEndings(words: OcrWord[]): Map<OcrWord, OcrWord> {
+  const pairs = new Map<OcrWord, OcrWord>()
+  const ambiguous = new Set<OcrWord>()
+  for (const mark of words) {
+    if (mark.engine !== 'rapidocr' || mark.confidence < 90 || !/^[!?！？]{2,5}$/u.test(mark.text)) continue
+    const candidates = words.filter(row => {
+      if (row.engine !== 'rapidocr' || row.confidence < 85 || !/\p{L}$/u.test(row.text)) return false
+      const gap = mark.y - (row.y + row.height)
+      const centre = Math.abs(mark.x + mark.width / 2 - row.x - row.width / 2)
+      return gap >= -row.height * .35 && gap <= row.height * .25
+        && mark.height >= row.height * .55 && mark.height <= row.height * 1.35
+        && mark.width <= row.width * .85 && centre <= row.width * .2
+        && mark.x >= row.x - 1 && mark.x + mark.width <= row.x + row.width + 1
+    })
+    if (candidates.length !== 1) continue
+    const [row] = candidates
+    if (pairs.has(row)) ambiguous.add(row)
+    pairs.set(row, mark)
+  }
+  for (const row of ambiguous) pairs.delete(row)
+  return pairs
+}
+
 export function buildOcrHints(words: OcrWord[], imageWidth: number, imageHeight: number): OcrHint[] {
+  const endings = dialogueEndings(words)
+  const box = (x: number, y: number, width: number, height: number): TranslationBox => ({
+    x: Math.max(0, Math.round(x / Math.max(1, imageWidth) * 1000)),
+    y: Math.max(0, Math.round(y / Math.max(1, imageHeight) * 1000)),
+    width: Math.max(1, Math.round(width / Math.max(1, imageWidth) * 1000)),
+    height: Math.max(1, Math.round(height / Math.max(1, imageHeight) * 1000)),
+  })
   const groups = new Map<string, OcrWord[]>()
   for (const word of words) {
     if (word.confidence < 10 || !/[\p{L}\p{N}]/u.test(word.text)) continue
@@ -481,7 +514,8 @@ export function buildOcrHints(words: OcrWord[], imageWidth: number, imageHeight:
   }
   return [...groups.values()].flatMap((line) => {
     const sorted = [...line].sort((left, right) => left.x - right.x)
-    const text = sorted.map((word) => word.text).join(' ').trim().slice(0, 160)
+    const ending = sorted.length === 1 ? endings.get(sorted[0]) : undefined
+    const text = sorted.map((word) => word.text).join(' ').trim().slice(0, 160) + (ending?.text ?? '')
     if (!text) return []
     const left = Math.min(...sorted.map((word) => word.x))
     const top = Math.min(...sorted.map((word) => word.y))
@@ -495,12 +529,8 @@ export function buildOcrHints(words: OcrWord[], imageWidth: number, imageHeight:
     const engines = [...new Set(sorted.flatMap((word) => word.engines ?? (word.engine ? [word.engine] : [])))]
     return [{
       text,
-      box: {
-        x: Math.max(0, Math.round(left / Math.max(1, imageWidth) * 1000)),
-        y: Math.max(0, Math.round(top / Math.max(1, imageHeight) * 1000)),
-        width: Math.max(1, Math.round((right - left) / Math.max(1, imageWidth) * 1000)),
-        height: Math.max(1, Math.round((bottom - top) / Math.max(1, imageHeight) * 1000)),
-      },
+      box: box(left, top, right - left, bottom - top),
+      ...(ending ? { ending: box(ending.x, ending.y, ending.width, ending.height) } : {}),
       confidence: Math.round(median(reliableCore.length > 0 ? reliableCore : confidences)),
       ...(engines[0] ? { engine: engines[0], engines } : {}),
     }]

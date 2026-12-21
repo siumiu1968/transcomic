@@ -1,5 +1,5 @@
 import sharp from 'sharp'
-import { detectOcrWords, detectTesseractWords, type OcrWord } from './ocr.js'
+import { detectOcrWords, detectTesseractWords, dialogueEndings, type OcrWord } from './ocr.js'
 import type { TranslationRegion, TranslationResult } from './types.js'
 
 const MIN_FONT_SIZE = 12
@@ -686,6 +686,19 @@ export function matchOcrLinesWithCoverage(words: OcrWord[], region: Pick<PixelRe
   const unmatchedCharacters = totalCharacters - matchedCharacters
   const incompleteSourceWords = coveredCharacters.filter((characters, index) => characters.size / sourceWords[index].length < 0.85).length
   if (matchedCoverage < 0.38) return { lines: [], coverage: matchedCoverage, complete, unmatchedCharacters, incompleteSourceWords }
+  // A mark must match both the transcript and a distinct measured row. Do
+  // not count it as evidence for letters or enlarge a partial word match.
+  const ending = region.source.normalize('NFKC').match(/[!?]+$/u)?.[0]
+  if (complete && ending && 'lines' in region) {
+    const anchors = (region as PixelRegion).lines
+    for (const [row, mark] of dialogueEndings(words)) {
+      if (!matchedWords.includes(row) || ending !== mark.text.normalize('NFKC')) continue
+      if (anchors.some(a => Math.abs(a.x - mark.x) <= 2 && Math.abs(a.y - mark.y) <= 2
+        && Math.abs(a.width - mark.width) <= 2 && Math.abs(a.height - mark.height) <= 2)) {
+        matchedWords.push(mark)
+      }
+    }
+  }
   // If one word on a Tesseract line matches the model source, include its
   // low-confidence siblings in the same tight line box. Stylized short words
   // such as "IS" are often unreadable to OCR but still need to be erased.
