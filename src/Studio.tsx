@@ -9,7 +9,7 @@ interface Sheet {
   prompt:string; provider:'codex-imagegen'|'openai'; model:string
 }
 interface Edit {
-  id:string; positions:number[]; status:'running'|'completed'|'failed'; error:string
+  id:string; positions:number[]; status:'running'|'completed'|'review'|'failed'; error:string
   inputTokens?:number; outputTokens?:number
 }
 interface History { sheets:Sheet[]; jobs:Edit[]; premium:Status['premium'] }
@@ -64,7 +64,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
         if(running) {
           latest.current=running.id
           timer=window.setTimeout(()=>void load(),3000)
-        } else if(latest.current && result.jobs.some(j=>j.id===latest.current && j.status==='completed')) {
+        } else if(latest.current && result.jobs.some(j=>j.id===latest.current && (j.status==='completed'||j.status==='review'))) {
           setActiveId(latest.current)
           latest.current=''
           refresh()
@@ -86,6 +86,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
         if(result.skipped.length)messages.push('第 '+numbers(result.skipped)+' 頁為空白，已保留原圖。')
         if(result.reused.length)messages.push('第 '+numbers(result.reused)+' 頁已有紀錄，未重複提交。')
         setNotice(messages.join(''))
+        if (!result.job) setHistory(h=>h&&({...h,premium:result.premium}))
         setUncertain(result.uncertain??[]);setAlternative(result.alternative)
         if(result.job){
           latest.current=result.job.id
@@ -152,7 +153,8 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
     </>}
     {error&&<Message retry={checkAgain}>{error}</Message>}
     {active&&<section className="sheet-result">
-      <div className="sheet-caption"><b>{description(active)}</b>{active.state==='review'&&<button className="primary" onClick={()=>open(active)}>閱讀譯圖</button>}</div>
+      <div className="sheet-caption"><b>{description(active)}</b>{active.state==='review'&&usage?.status!=='review'&&<button className="primary" onClick={()=>open(active)}>閱讀譯圖</button>}</div>
+      {usage?.status==='review'&&<Message>{usage.error}。請核對原圖，尚未套用至閱讀器。</Message>}
       {active.provider==='codex-imagegen'&&<>
         <div className="sheet-actions">
           <a className="secondary" href={url(active.id)+'/source'} download={'TransComic-'+id+'.png'}><Download/>下載合圖</a>

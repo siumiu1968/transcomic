@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto'
+import sharp from 'sharp'
 import { sourceImageIdentity, type Store } from './db.js'
 import { editImage, imageModel, imageSettings } from './image-api.js'
 import { buildOcrHints, detectOcrWordsDetailed, type OcrDetection } from './ocr.js'
 import { findUncoveredDialogueHints } from './translator.js'
 import { separateEstimate } from './image-layout.js'
-import { pagePlan } from './page-plan.js'
+import { findResidualSourceText } from './renderer.js'
+import { pagePlan, solidPage } from './page-plan.js'
 import { PremiumInputError, type PageInput, type PremiumSheet, type PremiumStore } from './premium.js'
 import type { PageRow } from './types.js'
 
@@ -16,9 +18,31 @@ export function dialogueFound(detection:OcrDetection,width:number,height:number)
   const hints=buildOcrHints(detection.words,width,height)
   return findUncoveredDialogueHints(hints,{regions:[]}).length>0
 }
+// Compare the restored page, never the combined canvas. A single unchanged
+// page can otherwise be hidden by a successful edit in the other half.
+async function checkPage(original:Buffer, translated:Buffer, before:OcrDetection, detect:(image:Buffer)=>Promise<OcrDetection>) {
+  const pixels=(input:Buffer)=>sharp(input,{limitInputPixels:40_000_000}).rotate()
+    .flatten({background:'#fff'}).toColourspace('srgb').removeAlpha().raw().toBuffer({resolveWithObject:true})
+  const source=await pixels(original)
+  const {width:imageWidth,height:imageHeight}=source.info
+  if (source.data.equals((await pixels(translated)).data) || await solidPage(translated)) return '未見有效改動'
+  if (!before.successfulEngines.length) return '無法核對原文'
+  const hints=buildOcrHints(before.words,imageWidth,imageHeight)
+  const regions=findUncoveredDialogueHints(hints,{regions:[]}).map((h,i)=>({
+    id:i+1,source:h.text,safe:h.box,bubble:h.box,translation:'',kind:'speech' as const,
+  }))
+  if (!regions.length) return '需手動核對文字'
+  const after=await detect(translated)
+  if (!after.successfulEngines.length) return '無法核對譯圖'
+  const left=findResidualSourceText(before.words,after.words,regions,
+    {imageWidth,imageHeight,minimumSourceConfidence:80,minimumRenderedConfidence:80})
+  if (left.length) return '可能仍有原文'
+  return ''
+}
+
 type PageKey = { position: number; hash: string; source: string }
 interface Edit {
-  id: string; chapter_id: number; pages: string; status: 'running' | 'completed' | 'failed'
+  id: string; chapter_id: number; pages: string; status: 'running' | 'completed' | 'review' | 'failed'
   error: string; created_at: string; input_tokens?: number; output_tokens?: number
 }
 
@@ -64,6 +88,13 @@ export class ImageJobs {
 
   history(chapterId:number) { return this.records(chapterId).map(display) }
 
+  async results(chapterId:number) {
+    const current=this.store.listPages(chapterId)
+    const reviewed=new Set(this.records(chapterId).filter(j=>(j.status==='completed'||j.status==='review') &&
+      pageKeys(j).every(k=>current.some(p=>p.position===k.position&&identity(p)===k.source))).map(j=>j.id))
+    return (await this.sheets.list(chapterId)).filter(s=>s.provider!=='openai' || s.state==='review' && reviewed.has(s.id))
+  }
+
   recent() {
     const rows=this.store.db.prepare(`
       SELECT e.*,c.series_hid,s.title AS series_title,c.number AS chapter_number
@@ -73,7 +104,7 @@ export class ImageJobs {
     return rows.map(j=>({
       id:j.id,chapter_id:j.chapter_id,series_hid:j.series_hid,series_title:j.series_title,chapter_number:j.chapter_number,
       error:j.error,created_at:j.created_at,status:j.status,engine:'image' as const,model:imageModel,
-      positions:display(j).positions,total_pages:pageKeys(j).length,current_page:j.status==='completed'?pageKeys(j).length:0,
+      positions:display(j).positions,total_pages:pageKeys(j).length,current_page:j.status==='completed'||j.status==='review'?pageKeys(j).length:0,
     }))
   }
 
@@ -100,6 +131,7 @@ export class ImageJobs {
           inputs.some(p=>!pages.some(row=>row.position===p.position))) throw new PremiumInputError('每次請選擇 1 至 2 頁')
       const jobs = this.records(chapterId)
       const keys:PageKey[]=[], pending=[], skipped:number[]=[], reused:number[]=[]
+      const originals=new Map<number,{image:Buffer;ocr:OcrDetection}>()
       const uncertain:number[]=[]
       let last:Edit | undefined
       for (const item of inputs) {
@@ -114,7 +146,9 @@ export class ImageJobs {
         }
         const plan=await pagePlan(item.image)
         if (!plan.fragments.length) { skipped.push(item.position); continue }
-        if (!includeUncertain && !dialogueFound(await this.detect(item.image),plan.width,plan.height)) {
+        const ocr=await this.detect(item.image)
+        originals.set(item.position,{image:item.image,ocr})
+        if (!includeUncertain && !dialogueFound(ocr,plan.width,plan.height)) {
           uncertain.push(item.position)
         }
         keys.push({position:item.position,hash,source})
@@ -135,18 +169,25 @@ export class ImageJobs {
           AND NOT EXISTS (SELECT 1 FROM premium_edits WHERE status='running')
       `).run(sheet.id,chapterId,JSON.stringify(keys),settings.until,settings.until,settings.limit)
       if (!reserve.changes) throw new PremiumInputError('圖片服務忙碌或本期次數已用完。')
-      this.working=this.run(sheet,png,settings.key).finally(()=>{this.working=undefined})
+      this.working=this.run(sheet,png,settings.key,originals).finally(()=>{this.working=undefined})
       return { skipped,reused,job:this.history(chapterId)[0] }
     } finally { this.preparing=false }
   }
 
-  private async run(sheet:PremiumSheet, source:Buffer, key:string) {
+  private async run(sheet:PremiumSheet, source:Buffer, key:string, originals:Map<number,{image:Buffer;ocr:OcrDetection}>) {
     try {
       const result=await this.edit(sheet,source,key)
       this.store.db.prepare('UPDATE premium_edits SET input_tokens=?,output_tokens=? WHERE id=?')
         .run(result.inputTokens??null,result.outputTokens??null,sheet.id)
       await this.sheets.importResult(sheet.id,result.image,true)
-      this.store.db.prepare("UPDATE premium_edits SET status='completed' WHERE id=?").run(sheet.id)
+      const warnings:string[]=[]
+      for (const [position,original] of originals) {
+        const translated=await this.sheets.image(sheet.id,'result',position)
+        const warning=await checkPage(original.image,translated,original.ocr,this.detect).catch(()=>'無法核對譯圖')
+        if (warning) warnings.push('第 '+position+' 頁'+warning)
+      }
+      this.store.db.prepare('UPDATE premium_edits SET status=?,error=? WHERE id=?')
+        .run(warnings.length?'review':'completed',warnings.join('，'),sheet.id)
     } catch (e) {
       const error=e instanceof PremiumInputError ? e.message : '未能核對譯圖，請檢查圖片服務。'
       this.store.db.prepare("UPDATE premium_edits SET status='failed',error=? WHERE id=?").run(error,sheet.id)

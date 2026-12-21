@@ -97,7 +97,7 @@ app.use('/transcomic/api/premium', (request, response, next) => {
 })
 app.get('/transcomic/api/premium/chapters/:id', asyncRoute(async (request, response) => {
   const chapterId = parseId(request.params.id)
-  response.json({ sheets: (await premium.list(chapterId)).filter(s=>s.provider!=='openai' || s.state==='review'),
+  response.json({ sheets: await imageJobs.results(chapterId),
     jobs:imageJobs.history(chapterId), premium:imageJobs.status(true) })
 }))
 app.post(['/transcomic/api/premium/prepare','/transcomic/api/premium/translate'], asyncRoute(async (request, response) => {

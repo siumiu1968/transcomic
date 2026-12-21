@@ -60,8 +60,12 @@ test('single edit respects the exact API boundary, retains token counts, splits,
     assert.equal(form.get('prompt'),s.prompt)
     assert.equal((form.get('image') as Blob).size,src.length)
     await pause
-    return Response.json({data:[{b64_json:src.toString('base64')}],usage:{input_tokens:830,output_tokens:946}})
-  }),text)
+    const zh=await sharp(src).composite(s.pages.map(p=>({
+      input:Buffer.from('<svg width="270" height="75"><rect width="100%" height="100%" fill="white"/><text x="40" y="32" font-size="28">車站在哪裡？</text></svg>'),
+      left:p.left+Math.max(0,180-p.fragments![0].x),top:p.top+Math.max(0,160-p.fragments![0].y),
+    }))).png().toBuffer()
+    return Response.json({data:[{b64_json:zh.toString('base64')}],usage:{input_tokens:830,output_tokens:946}})
+  }),async image=>image.equals(page.image)?text():none())
   const r=await jobs.start(101,[other,page])
   assert.equal(r.job?.status,'running')
   assert.equal(jobs.status(true).remaining,0)
@@ -84,6 +88,7 @@ test('single edit respects the exact API boundary, retains token counts, splits,
   store.upsertPages(101,[source(77),source(2)])
   assert.equal(restarted.pageUrls(101,store.listPages(101)).has(1),false)
   assert.equal(restarted.pageUrls(101,store.listPages(101)).has(2),true)
+  assert.deepEqual(await restarted.results(101),[])
 })
 
 test('blank and ambiguous pages spend nothing. Mixed batches preserve the exact page numbers',async t=>{
@@ -102,7 +107,32 @@ test('blank and ambiguous pages spend nothing. Mixed batches preserve the exact 
   assert.equal(calls,1)
   assert.deepEqual(r.job?.positions,[1])
   assert.deepEqual(r.skipped,[2])
-  assert.equal(jobs.history(101)[0].status,'completed')
+  assert.equal(jobs.history(101)[0].status,'review')
+  assert.equal(jobs.pageUrls(101,store.listPages(101)).size,0)
+  assert.equal((await jobs.results(101)).length,1)
+})
+
+test('a partial edit or high-confidence original dialogue requires review without another paid call',async t=>{
+  const {store,sheets,page,other}=await fixture(t)
+  let calls=0
+  const jobs=new ImageJobs(store,sheets,opts,async(s,src)=>{
+    calls++
+    const p=s.pages[0]
+    const image=await sharp(src).composite([{input:Buffer.from('<svg width="50" height="50"><rect width="50" height="50" fill="black"/></svg>'),left:p.left+10,top:p.top+10}]).png().toBuffer()
+    return {image,inputTokens:200,outputTokens:1000}
+  },text)
+  await jobs.start(101,[page,other])
+  await jobs.stop()
+  const j=jobs.history(101)[0]
+  assert.equal(j.status,'review')
+  assert.match(j.error,/第 1 頁可能仍有原文/)
+  assert.match(j.error,/第 2 頁未見有效改動/)
+  assert.equal(jobs.pageUrls(101,store.listPages(101)).size,0)
+  assert.equal(jobs.status(true).remaining,0)
+  assert.equal((await jobs.results(101)).length,1)
+  const restarted=new ImageJobs(store,sheets,opts,async()=>{calls++;throw Error('no replay')},text)
+  assert.deepEqual((await restarted.start(101,[page,other])).reused,[1,2])
+  assert.equal(calls,1)
 })
 
 test('expensive side-by-side scrolling strips pause before reservation and never silently split requests',async t=>{

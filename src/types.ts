@@ -61,7 +61,7 @@ export interface Job {
   series_title: string
   chapter_number: number
   model: string
-  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  status: 'queued' | 'running' | 'completed' | 'review' | 'failed' | 'cancelled'
   current_page: number
   total_pages: number
   error: string

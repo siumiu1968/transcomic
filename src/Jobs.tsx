@@ -12,6 +12,9 @@ export function Jobs({ items,active,go,status,refresh }: { items:Job[];active:nu
   const [limit,setLimit]=useState(30)
   const busy=(job:Job)=>job.status==='running'||job.status==='queued'
   const filtered=items.filter(j=>filter==='all'||(filter==='active'?busy(j):j.status===filter))
+  const filters=[['all','全部'],['active','處理中'+(active?' '+active:'')],['completed','已完成']]
+  if(items.some(j=>j.status==='review'))filters.push(['review','待核對'])
+  filters.push(['failed','失敗'])
   const update=async(job:Job)=>{
     if(pending)return
     setPending(job.id);setError('')
@@ -22,7 +25,7 @@ export function Jobs({ items,active,go,status,refresh }: { items:Job[];active:nu
   }
   return <>
     <div className="title-line"><h1>翻譯進度</h1>
-      <div className="seg" role="group" aria-label="翻譯狀態">{[['all','全部'],['active','處理中'+(active?' '+active:'')],['completed','已完成'],['failed','失敗']].map(([key,label])=><button key={key} aria-pressed={filter===key} onClick={()=>{setLimit(30);setFilter(key)}}>{label}</button>)}</div>
+      <div className="seg" role="group" aria-label="翻譯狀態">{filters.map(([key,label])=><button key={key} aria-pressed={filter===key} onClick={()=>{setLimit(30);setFilter(key)}}>{label}</button>)}</div>
     </div>
     {error&&<Message>{error}</Message>}
     {!filtered.length && <div className="empty"><ListChecks/><h2>{!items.length?'未有翻譯紀錄':'沒有符合條件的翻譯紀錄'}</h2>{!items.length&&<button className="primary" onClick={()=>go({area:'explore'})}>探索漫畫</button>}</div>}
@@ -37,7 +40,7 @@ export function Jobs({ items,active,go,status,refresh }: { items:Job[];active:nu
         {job.engine==='image'?null:busy(job)?<IconButton label="取消翻譯" disabled={!!pending} onClick={()=>void update(job)}><X/></IconButton>:job.status!=='completed'&&<IconButton label="重新翻譯" disabled={!!pending||!status?.configured||items.some(j=>j.chapter_id===job.chapter_id&&busy(j))} onClick={()=>void update(job)}><RotateCw/></IconButton>}
         <IconButton label={'閱讀第 '+job.chapter_number+' 話'} onClick={()=>go({area:'jobs',book:job.series_hid,read:job.chapter_id,imagePage:job.positions?.[0]})}><ChevronRight/></IconButton>
       </div>
-      {job.status==='failed'&&job.error&&<div className="job-error">{job.error}</div>}
+      {(job.status==='failed'||job.status==='review')&&job.error&&<div className="job-error">{job.error}</div>}
     </article>)}</div>
     {limit<filtered.length&&<button className="more" onClick={()=>setLimit(v=>v+30)}>顯示更多紀錄</button>}
   </>
