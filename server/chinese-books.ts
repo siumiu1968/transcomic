@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto'
+import { setImmediate } from 'node:timers/promises'
+import type { Books } from './books.js'
 import { Converter } from 'opencc-js'
 import { validHid } from './catalog.js'
 import { imageSettings } from './image-api.js'
@@ -25,6 +27,8 @@ const schema={type:'object',required:['books'],additionalProperties:false,proper
     properties:{id:{type:'integer'},title:{type:'string'},synopsis:{type:'string'}}}},
 }}
 
+class CatalogueUnavailable extends Error {}
+
 export async function translateBooks(tasks:Task[],key:string,request=fetch) {
   const data=tasks.map(({title,synopsis,existing},id)=>({id,title,synopsis,existing}))
   const response=await request('https://api.openai.com/v1/responses',{
@@ -39,6 +43,7 @@ export async function translateBooks(tasks:Task[],key:string,request=fetch) {
       max_output_tokens:Math.min(7200,450+data.length*112+data.reduce((s,b)=>s+b.synopsis.length,0)),
     }),
   })
+  if([401,402,403,429].includes(response.status))throw new CatalogueUnavailable()
   if(!response.ok)throw Error('書目翻譯服務未能回應')
   const body=await response.json() as {status:string;output:{content?:{type:string;text:string}[]}[];usage?:{input_tokens:number;output_tokens:number}}
   if(body.status!=='completed')throw Error('書目翻譯未完成')
@@ -64,10 +69,14 @@ export function catalogueSettings(env:NodeJS.ProcessEnv=process.env){
 export class ChineseBooks {
   private seen=new Map<string,BookText>()
   private waiting=new Map<string,Task>()
+  private priority=new Set<string>()
+  private searches=new Map<string,ReturnType<Books['searchPages']>>()
+  private scanning?:Promise<void>
   private active=new Map<string,Task>()
   private failed=new Map<string,number>()
   private work?:Promise<void>
   private paused=false
+  private retryAfter=0
   private stopping=false
   constructor(private store:Store,private settings=catalogueSettings(),private translate=translateBooks){
     store.db.exec("CREATE TABLE IF NOT EXISTS chinese_books(hid TEXT PRIMARY KEY, original TEXT NOT NULL, title TEXT NOT NULL, digest TEXT NOT NULL, synopsis TEXT NOT NULL);"+
@@ -78,26 +87,58 @@ export class ChineseBooks {
     this.store.db.prepare('INSERT OR REPLACE INTO chinese_books(hid,original,title,digest,synopsis) VALUES (?,?,?,?,?)')
       .run(row.hid,row.original,row.title,row.digest,row.synopsis)
   }
-  private latest(b:BookText,details:boolean,enqueue:boolean) {
+  // A search can outlive the page that started it. One producer fetches one
+  // page per query in turn. User-visible books always lead the model queue.
+  pretranslate(query:string,results:Awaited<ReturnType<Books['results']>>,books:Books){
+    if(!this.available()||results.stale)return
+    for(const b of results.items)this.enqueue(b,true)
+    const key=query.toLowerCase()
+    if(results.meta.page!==1||results.meta.lastPage<2||this.searches.has(key))return
+    this.searches.set(key,books.searchPages(query,results.meta.total))
+    if(!this.scanning)this.scanning=this.scan().catch(()=>{
+      this.searches.clear()
+      console.warn('搜尋書目暫時未能全部載入')
+    }).finally(()=>{this.scanning=undefined})
+  }
+  private enqueue(book:BookText,priority:boolean){
+    if(validHid(book.hid)&&book.title.trim())this.latest(book,true,true,priority)
+  }
+  private async scan(){
+    while(this.available()&&this.searches.size){
+      await setImmediate()
+      if(this.waiting.size>=350&&this.work)await this.work
+      if(!this.available())break
+      const [key,pages]=this.searches.entries().next().value!
+      const page=await pages.next()
+      this.searches.delete(key)
+      if(!page.done&&this.available()){
+        for(const b of page.value)this.enqueue(b,false)
+        this.searches.set(key,pages)
+      }
+    }
+    this.searches.clear()
+  }
+  private latest(b:BookText,details:boolean,enqueue:boolean,priority=true) {
     const title=b.title.trim(),source=details?summary(b):''
     const digest=source?hash(source):''
     const row=this.read(b.hid),same=row?.original===title
     const existing=(same?row.title:'')||nativeTitle(title)
     const synopsis=source&&same&&row.digest===digest?row.synopsis:source&&chinese(source)?traditional(source):''
-    const prev=this.active.get(b.hid)??this.waiting.get(b.hid)
+    const prev=this.waiting.get(b.hid)??this.active.get(b.hid)
     const task={hid:b.hid,title,synopsis:synopsis?'':source,existing,digest}
     if(existing&&(!source||synopsis)){
       if(!same||!row.title||source&&(row.digest!==digest||!row.synopsis))
         this.save({hid:b.hid,original:title,title:existing,digest,synopsis})
     }else if(enqueue&&this.available()&&
-      this.waiting.size<500&&(this.failed.get(b.hid)??0)<Date.now()&&(!prev||prev.title!==title||source&&prev.digest!==digest)){
+      (this.waiting.size<500||this.waiting.has(b.hid))&&(this.failed.get(b.hid)??0)<Date.now()&&(!prev||prev.title!==title||source&&prev.digest!==digest)){
       this.waiting.set(b.hid,task)
-      if(!this.work)this.work=Promise.resolve().then(()=>this.run()).finally(()=>{this.work=undefined})
+      this.start()
     }
+    if(enqueue&&priority&&this.waiting.has(b.hid))this.priority.add(b.hid)
     return {title:existing||b.title,originalTitle:b.title,...(details&&{synopsis:synopsis||b.synopsis}),
       ...((!existing||source&&!synopsis)&&this.available()&&{localizing:true,sourceDigest:digest})}
   }
-  private available(){return !!this.settings&&this.settings.end>Date.now()&&!this.stopping&&!this.paused}
+  private available(){return !!this.settings&&this.settings.end>Date.now()&&!this.stopping&&!this.paused&&this.retryAfter<=Date.now()}
   // Returning a list is free. Keep only server-sourced text, never browser submissions.
   card<T extends BookText>(item:T,details=false) {
     if(!validHid(item.hid)||!item.title.trim())return item
@@ -132,16 +173,28 @@ export class ChineseBooks {
     const match=this.store.db.prepare("SELECT DISTINCT original FROM chinese_books WHERE title IN (?,?) LIMIT 2").all(query.trim(),normalize(query)) as {original:string}[]
     return match.length===1&&match[0].original.length<=100?match[0].original:query
   }
+  private start(){
+    if(this.work)return
+    this.work=Promise.resolve().then(()=>this.run()).catch(()=>{
+      this.active.clear();this.waiting.clear();this.priority.clear()
+      console.warn('書目翻譯暫時未能完成')
+    }).finally(()=>{
+      this.work=undefined
+      if(this.available()&&this.waiting.size)this.start()
+    })
+  }
   private async run(){
     const opt=this.settings
     if(!opt)return
-    while(!this.stopping&&this.waiting.size&&opt.end>Date.now()){
+    while(this.available()&&this.waiting.size){
       const tasks:Task[]=[]
       let chars=0
-      for(const [hid,t] of this.waiting){
-        if(tasks.length>=20||chars+t.synopsis.length+t.title.length>5500)break
+      for(const hid of new Set([...this.priority,...this.waiting.keys()])){
+        const t=this.waiting.get(hid)!
+        if(tasks.length>=20||tasks.length&&chars+t.synopsis.length+t.title.length>5500)break
         const row=this.read(hid)
         this.waiting.delete(hid)
+        this.priority.delete(hid)
         if(row?.original===t.title&&row.title){
           if(!t.synopsis||row.digest===t.digest&&row.synopsis)continue
           t.existing=row.title
@@ -163,15 +216,16 @@ export class ChineseBooks {
         for(const [i,t] of tasks.entries()){
           const {title,synopsis}=translated.books[i]
           if(!title || t.synopsis&&!synopsis)this.failed.set(t.hid,Date.now()+3600_000)
+          else this.failed.delete(t.hid)
           if(title)this.save({hid:t.hid,original:t.title,title,digest:synopsis?t.digest:'',synopsis})
         }
-      }catch{
+      }catch(error){
         for(const t of tasks)this.failed.set(t.hid,Date.now()+600_000)
-        this.waiting.clear()
+        if(error instanceof CatalogueUnavailable)this.retryAfter=Date.now()+600_000
       }finally{this.active.clear()}
     }
-    this.active.clear();this.waiting.clear()
+    this.active.clear();this.waiting.clear();this.priority.clear()
   }
-  async idle(){await this.work}
+  async idle(){while(this.work||this.scanning)await Promise.all([this.work,this.scanning])}
   async stop(){this.stopping=true;await this.idle()}
 }

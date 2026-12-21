@@ -30,7 +30,7 @@ function setup(t:TestContext,limit=5) {
   })
   return {create,calls,store}
 }
-test('listing and polling are free, only viewed cards are batched, duplicate requests and a second account use one result',async t=>{
+test('listing and polling are free, explicit card requests batch and a second account uses the same result',async t=>{
   const {create,calls}=setup(t),catalogue=create()
   for(let i=0;i<24;i++)catalogue.card({...book,hid:'ab'+i})
   catalogue.poll(['ab1'])
