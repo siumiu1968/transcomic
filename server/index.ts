@@ -119,7 +119,7 @@ app.post(['/transcomic/api/premium/prepare','/transcomic/api/premium/translate']
     inputs.push({ position, image })
   }
   if (automatic) {
-    const result = await imageJobs.start(chapterId, inputs, request.body.includeUncertain===true)
+    const result = await imageJobs.start(chapterId, inputs, request.body.includeUncertain===true, request.body.combine===true)
     response.status(result.job?.status==='running'?202:200).json({...result,premium:imageJobs.status(true)})
     return
   }

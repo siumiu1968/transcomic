@@ -12,6 +12,17 @@ interface Size { width: number; height: number }
 interface Page extends PagePlan { position: number }
 interface Layout extends Size { rects: (Size & { left: number; top: number })[]; continuous: boolean }
 
+// GPT Image 2.5 at high quality. This is an estimate of output only, never
+// a balance or an invoice. The official calculator rounds ties to even.
+// https://developers.openai.com/api/docs/guides/image-generation#calculating-costs
+export function outputEstimate({width, height}: Size): number {
+  if (!validImageSize(width, height)) throw new RangeError('Unsupported image size')
+  const short = 48 * Math.min(width, height) / Math.max(width, height)
+  const nearest = Math.round(short)
+  const cells = short % 1 === 0.5 && nearest % 2 ? nearest - 1 : nearest
+  return Math.ceil(48 * cells * (2_000_000 + width * height) / 4_000_000)
+}
+
 // Pad up to a supported canvas. Never shrink the text to fit an arbitrary preset.
 function canvas(minWidth: number, minHeight: number): Size | undefined {
   let best: Size | undefined
@@ -21,6 +32,16 @@ function canvas(minWidth: number, minHeight: number): Size | undefined {
     if (best && width * minHeight >= best.width * best.height) break
   }
   return best
+}
+
+export function separateEstimate(pages: Page[]) {
+  if (pages.length !== 2) return
+  const together = bestLayout(pages)
+  const [a, b] = pages.map(p => bestLayout([p]))
+  if (!together || together.continuous || !a || !b) return
+  const combined = outputEstimate(together)
+  const separate = outputEstimate(a) + outputEstimate(b)
+  if (combined > separate) return { combined, separate }
 }
 
 export function bestLayout(pages: Page[]): Layout | undefined {
@@ -41,7 +62,13 @@ export function bestLayout(pages: Page[]): Layout | undefined {
     const sum = (k: keyof Size) => sizes.reduce((n, s) => n + s[k], gap)
     const max = (k: keyof Size) => Math.max(...sizes.map(s => s[k]))
     const size = canvas(vertical ? max('width') : sum('width'), vertical ? sum('height') : max('height'))
-    if (!size || best && size.width * size.height >= best.width * best.height) continue
+    if (!size) continue
+    if (best) {
+      // Keep continuous strips connected, never add white space just to change
+      // the aspect ratio. Compare the two naturally packed orientations only.
+      const delta = outputEstimate(size) - outputEstimate(best)
+      if (best.continuous || delta > 0 || (delta === 0 && size.width * size.height >= best.width * best.height)) continue
+    }
     let offset = 0
     const rects = sizes.map(s => {
       const left = vertical ? Math.floor((size.width - s.width) / 2) : offset

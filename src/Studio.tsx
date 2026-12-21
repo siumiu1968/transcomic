@@ -13,7 +13,7 @@ interface Edit {
   inputTokens?:number; outputTokens?:number
 }
 interface History { sheets:Sheet[]; jobs:Edit[]; premium:Status['premium'] }
-interface Submission { job?:Edit; uncertain?:number[]; skipped:number[]; reused:number[]; premium:Status['premium'] }
+interface Submission { job?:Edit; alternative?:{combined:number;separate:number}; uncertain?:number[]; skipped:number[]; reused:number[]; premium:Status['premium'] }
 interface Props {
   data:ChapterData; current:number; close:()=>void; refresh:()=>void
   viewImage:(page:number,urls:Record<number,string>)=>void
@@ -32,6 +32,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
   const [notice,setNotice]=useState('')
   const [copied,setCopied]=useState(false)
   const [uncertain,setUncertain]=useState<number[]>([])
+  const [alternative,setAlternative]=useState<Submission['alternative']>()
   const [reload,setReload]=useState(0)
   const lock=useRef(false)
   const latest=useRef('')
@@ -80,12 +81,12 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
     const positions=[...chosen].sort((a,b)=>a-b)
     try {
       if(kind==='auto'){
-        const result=await api<Submission>('/premium/translate',{method:'POST',body:JSON.stringify({chapterId:id,positions,includeUncertain:!!uncertain.length})})
+        const result=await api<Submission>('/premium/translate',{method:'POST',body:JSON.stringify({chapterId:id,positions,includeUncertain:!!uncertain.length,combine:!!alternative})})
         const messages=[]
         if(result.skipped.length)messages.push('第 '+numbers(result.skipped)+' 頁為空白，已保留原圖。')
         if(result.reused.length)messages.push('第 '+numbers(result.reused)+' 頁已有紀錄，未重複提交。')
         setNotice(messages.join(''))
-        setUncertain(result.uncertain??[])
+        setUncertain(result.uncertain??[]);setAlternative(result.alternative)
         if(result.job){
           latest.current=result.job.id
           setHistory(h=>h&&({...h,premium:result.premium,jobs:[result.job!,...h.jobs.filter(j=>j.id!==result.job!.id)]}))
@@ -97,7 +98,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
           await api<{sheet:Sheet}>('/premium/'+active.id+'/result',{method:'PUT',headers:{'Content-Type':file.type||'image/png'},body:file}):
           await api<{sheet:Sheet}>('/premium/prepare',{method:'POST',body:JSON.stringify({chapterId:id,positions})})
         setHistory(h=>h&&({...h,sheets:[sheet,...h.sheets.filter(s=>s.id!==sheet.id)]}))
-        setActiveId(sheet.id);setUncertain([])
+        setActiveId(sheet.id);setUncertain([]);setAlternative(undefined)
       }
     }catch(e){setError(errorText(e))}
     finally{setBusy(false);lock.current=false}
@@ -123,7 +124,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
     <div role="group" aria-label="選擇頁面" className="sheet-choose" onKeyDown={move}>
       {data.pages.map(p=><button key={p.position} disabled={busy||!!pending||(!chosen.includes(p.position)&&chosen.length>=2)}
         aria-label={'第 '+p.position+' 頁'} aria-pressed={chosen.includes(p.position)} onClick={()=>{
-          latest.current='';setUncertain([]);setError('');setNotice('');setActiveId('')
+          latest.current='';setUncertain([]);setAlternative(undefined);setError('');setNotice('');setActiveId('')
           setChosen(v=>v.includes(p.position)?v.filter(n=>n!==p.position):[...v,p.position])
         }}>{p.position}</button>)}
     </div>
@@ -131,19 +132,23 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
     {history&&<>
       {automatic&&<p className="sheet-budget">GPT Image 2.5 · 本期可提交 {remaining} 次</p>}
       {!!uncertain.length&&<Message>第 {numbers(uncertain)} 頁未辨認到對白，尚未扣額。確認有文字才繼續。</Message>}
+      {alternative&&<p role="status">分開譯兩頁預計共用 {alternative.separate.toLocaleString()} 個輸出 token，合圖約需 {alternative.combined.toLocaleString()} 個。尚未提交。</p>}
       {pending&&<Loading>正在翻譯第 {numbers(pending.positions)} 頁，可關閉視窗。</Loading>}
       {notice&&<p role="status">{notice}</p>}
       {done&&<Message>{done.error}</Message>}
       <div className="sheet-actions">
-        {automatic&&<button className="primary" disabled={!chosen.length||busy||!!pending||remaining<1} onClick={()=>void run('auto')}>
-          {busy?'處理中…':pending?'翻譯中…':uncertain.length?'仍要翻譯':'翻譯所選圖片'}
+        {alternative&&<button className="primary" disabled={busy||!!pending} onClick={()=>{
+          setChosen([Math.min(...chosen)]);setAlternative(undefined);setUncertain([]);setNotice('')
+        }}>只選第 {Math.min(...chosen)} 頁</button>}
+        {automatic&&<button className={alternative?'secondary':'primary'} disabled={!chosen.length||busy||!!pending||remaining<1} onClick={()=>void run('auto')}>
+          {busy?'處理中…':pending?'翻譯中…':alternative?'仍要合圖翻譯':uncertain.length?'仍要翻譯':'翻譯所選圖片'}
         </button>}
         <button className={automatic?'secondary':'primary'} disabled={!chosen.length||busy||!!pending} onClick={()=>void run('manual')}><Files/>手動合圖</button>
         {!!history.sheets.length&&<select aria-label="合圖及譯圖紀錄" value={active?.id??''} disabled={busy} onChange={e=>{
-          setActiveId(e.target.value);setCopied(false);setError('');setNotice('');setUncertain([])
+          setActiveId(e.target.value);setCopied(false);setError('');setNotice('');setUncertain([]);setAlternative(undefined)
         }}><option value="">查看紀錄</option>{history.sheets.map(s=><option value={s.id} key={s.id}>{description(s)}</option>)}</select>}
       </div>
-      {automatic&&<p className="edit-note">每次最多提交一張合圖至 OpenAI。已翻譯或全空白的頁面不重複計算。</p>}
+      {automatic&&!alternative&&<p className="edit-note">每次只向 OpenAI 提交一張圖。已譯過的頁面會重用，空白頁會略過。</p>}
     </>}
     {error&&<Message retry={checkAgain}>{error}</Message>}
     {active&&<section className="sheet-result">

@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import sharp from 'sharp'
-import { bestLayout, validImageSize } from './image-layout.js'
+import { bestLayout, outputEstimate, separateEstimate, validImageSize } from './image-layout.js'
 import { pagePlan } from './page-plan.js'
 import { PremiumStore } from './premium.js'
 
@@ -19,6 +19,20 @@ test('packs single and double spreads without downsampling or the large vertical
   assert.equal(packed.continuous,false)
   assert.equal(bestLayout([page(1,2500,2200),page(2,2500,2200)]),undefined)
   assert.equal(bestLayout([page(1,200,4000)]),undefined)
+})
+
+test('uses high output estimates, rounding ties to even, and chooses the lower-cost natural layout', () => {
+  assert.equal(outputEstimate({width:1024,height:1024}),1756)
+  assert.equal(outputEstimate({width:2384,height:1152}),1310)
+  assert.equal(outputEstimate({width:1568,height:2336}),2175)
+  assert.equal(outputEstimate({width:1536,height:720}),Math.ceil(48 * 22 * (2_000_000+1536*720)/4_000_000))
+  assert.throws(()=>outputEstimate({width:1023,height:512}),RangeError)
+  const pages=[page(4,800,1334),page(5,800,1334)]
+  const packed=bestLayout(pages)!
+  assert.equal(packed.rects[1].left,packed.rects[0].left)
+  assert.equal(separateEstimate(pages),undefined)
+  assert.deepEqual(separateEstimate([page(1,1280,2400),page(2,1280,2400)]),{combined:4341,separate:3166})
+  assert.equal(separateEstimate([page(1,1280,2400),page(2,1280,196)]),undefined)
 })
 
 test('joins adjacent compatible tall webtoon cuts in order, pads tiny strips safely', () => {

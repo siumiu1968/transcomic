@@ -3,6 +3,7 @@ import { sourceImageIdentity, type Store } from './db.js'
 import { editImage, imageModel, imageSettings } from './image-api.js'
 import { buildOcrHints, detectOcrWordsDetailed, type OcrDetection } from './ocr.js'
 import { findUncoveredDialogueHints } from './translator.js'
+import { separateEstimate } from './image-layout.js'
 import { pagePlan } from './page-plan.js'
 import { PremiumInputError, type PageInput, type PremiumSheet, type PremiumStore } from './premium.js'
 import type { PageRow } from './types.js'
@@ -88,7 +89,7 @@ export class ImageJobs {
     return urls
   }
 
-  async start(chapterId:number, inputs:PageInput[], includeUncertain = false) {
+  async start(chapterId:number, inputs:PageInput[], includeUncertain = false, combine = false) {
     const settings=this.settings
     if (!settings || settings.end<=Date.now() || this.stopping) throw new PremiumInputError('未啟用自動圖片翻譯或額度已到期。')
     if (this.preparing) throw new PremiumInputError('正在準備譯圖，請稍候。')
@@ -119,7 +120,9 @@ export class ImageJobs {
         keys.push({position:item.position,hash,source})
         pending.push({...item,...plan})
       }
-      if (uncertain.length) return { skipped, reused, uncertain }
+      pending.sort((a,b)=>a.position-b.position)
+      const alternative=combine ? undefined : separateEstimate(pending)
+      if (uncertain.length || alternative) return { skipped, reused, uncertain, alternative }
       if (!pending.length) return {skipped,reused,job:last&&display(last)}
       if (this.working || this.stopping) throw new PremiumInputError('圖片服務正處理另一組，請在完成後再試。')
       if (!this.status(true).remaining) throw new PremiumInputError('本期圖片翻譯次數已用完。')

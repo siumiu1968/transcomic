@@ -105,6 +105,23 @@ test('blank and ambiguous pages spend nothing. Mixed batches preserve the exact 
   assert.equal(jobs.history(101)[0].status,'completed')
 })
 
+test('expensive side-by-side scrolling strips pause before reservation and never silently split requests',async t=>{
+  const {store,sheets}=await fixture(t)
+  const image=await sharp(Buffer.from('<svg width="1280" height="2400"><rect width="1280" height="2399" fill="#367"/></svg>')).png().toBuffer()
+  const pages=[{position:2,image},{position:1,image}]
+  let calls=0
+  const jobs=new ImageJobs(store,sheets,opts,async(_s,image)=>{calls++;return {image}},text)
+  const advice=await jobs.start(101,pages)
+  assert.deepEqual(advice.alternative,{combined:4341,separate:3166})
+  assert.equal(calls,0)
+  assert.equal(jobs.status(true).remaining,1)
+  assert.equal(jobs.history(101).length,0)
+  await jobs.start(101,pages,false,true)
+  await jobs.stop()
+  assert.equal(calls,1)
+  assert.equal(jobs.status(true).remaining,0)
+})
+
 test('wrong-size result and upstream failures never overwrite an original, leak details or auto-retry',async t=>{
   const {store,sheets,page}=await fixture(t)
   const badImage=await sharp({create:{width:128,height:200,channels:3,background:'red'}}).png().toBuffer()
