@@ -131,12 +131,12 @@ export async function variant(root:string,page:PageRow,language:Language,title:s
     if(!current.regions.length&&!current.notes?.length)return {file:source,notes:[]}
     if(language!=='zh-Hans'&&!visionAvailable()) throw new Error('暫時未能提供此語言')
     const localized=await convert(current,language,title,translateLines,memory)
-    await protectArtwork(original,localized)
     let image:Buffer=original
     if (localized.regions.length) {
       const ocr=await detectOcrWordsDetailed(original)
       if(!ocr.successfulEngines.length) throw new Error('未能核對文字位置')
-      const render=()=>renderTranslationDetailed(original,localized,{ocrWordsOverride:ocr.words})
+      const colours=await protectArtwork(original,localized,ocr.words)
+      const render=()=>renderTranslationDetailed(original,localized,{ocrWordsOverride:ocr.words,colours})
       let finished=await render()
       if (finished.skippedRegionIds.length) {
         annotate(localized,finished.skippedRegionIds)
