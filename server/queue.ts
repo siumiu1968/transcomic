@@ -8,6 +8,9 @@ import { validLanguage, variant } from './variants.js'
 import { protectArtwork, annotate } from './lettering.js'
 import { soundBoxes, soundNotes } from './effects.js'
 import { noStoryText } from './story.js'
+import { visionAvailable } from './local-vision.js'
+import { adjacentStrips, jointDialogue, repairJoint, withJoinedNote } from './strip-dialogue.js'
+import { cachedOriginalPath } from './premium.js'
 import { reusablePage, type Store } from './db.js'
 import type { ComicSource } from './comix.js'
 import { isTranslationCompletenessError, parseTranslationOutput, type MangaTranslator, type TranslationContext } from './translator.js'
@@ -546,6 +549,33 @@ export class TranslationQueue {
         return
       }
       if (this.store.getJob(job.id)?.status === 'cancelled') return
+      activePosition=0
+      if (!needsRetranslation && reusedPages<pages.length && config.translationBackend==='openrouter' && visionAvailable()) {
+        const rows=this.store.listPages(chapter.id)
+        for (let i=0;i+1<rows.length;i++) {
+          const a=rows[i], b=rows[i+1]
+          if(!adjacentStrips(a,b) || (reusablePage(pages[i]) && reusablePage(pages[i+1]))) continue
+          if(this.stopping) { this.requeueAfterShutdown(job,chapter.id,0); return }
+          if(this.store.getJob(job.id)?.status==='cancelled') return
+          const first=JSON.parse(a.translation_json), second=JSON.parse(b.translation_json)
+          if (first.skipped==='solid' || second.skipped==='solid') continue
+          const files=[a,b].map(p=>cachedOriginalPath(config.dataDir,p.original_path))
+          if (!files[0] || !files[1]) continue
+          const [top,bottom]=await Promise.all(files.map(file=>fs.readFile(file!).catch(()=>undefined)))
+          if (!top || !bottom) continue
+          const lines=await jointDialogue(top,bottom,this.detectOcr)
+          if (!lines.length) continue
+          const edit=await repairJoint(lines,first,second,series?.title??'Comic',glossary['zh-Hant'])
+          if (this.stopping) { this.requeueAfterShutdown(job,chapter.id,0); return }
+          if (this.store.getJob(job.id)?.status==='cancelled') return
+          if (edit) {
+            this.store.joinPageNotes(a,b,withJoinedNote(edit.upper,b.position),withJoinedNote(edit.lower,a.position))
+            if(first.skipped==='no-text' && !reusablePage(pages[i]) && skippedPages>0) skippedPages--
+            if(second.skipped==='no-text' && !reusablePage(pages[i+1]) && skippedPages>0) skippedPages--
+            this.store.updateJob(job.id,{skipped_pages:skippedPages})
+          }
+        }
+      }
       const renderedLanguages = new Set<string>()
       let variantProblem=''
       while (!needsRetranslation) {
