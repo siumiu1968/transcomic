@@ -317,6 +317,13 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
   response.json({ chapter:{...chapter,premiumBusy:!!translated&&batch.busy(chapterId)}, series: chinese.card(store.getSeries(chapter.series_hid)!), pages })
 }))
 
+app.get('/transcomic/api/chapters/:id/preview/:position', asyncRoute(async (request,response)=>{
+  const preview=await media.preview(parseId(request.params.id),parseId(request.params.position))
+  if(!preview){response.sendStatus(404);return}
+  response.setHeader('Cache-Control','private, max-age=0, must-revalidate')
+  response.type('image/webp').send(preview)
+}))
+
 app.get('/transcomic/api/source-image', asyncRoute(async (request, response) => {
   const url = String(request.query.url ?? '')
   if (url && !media.acceptsCover(url)) { response.status(400).json({error:'無效封面。'}); return }

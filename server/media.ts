@@ -42,6 +42,18 @@ export class LibraryMedia {
     })
   }
 
+  // A directory must never trigger a download of the whole chapter.
+  async preview(chapterId:number,position:number) {
+    const page=this.store.listPages(chapterId).find(p=>p.position===position)
+    const file=page&&cachedOriginalPath(this.root,page.original_path)
+    if(!file)return
+    const stat=await fs.stat(file).catch(()=>undefined)
+    if(!stat?.isFile())return
+    const key=createHash('sha256').update(JSON.stringify([page.original_path,stat.size,stat.mtimeMs])).digest('hex')
+    return this.cached('preview-'+key,path.join('media',String(chapterId),'previews',key+'.webp'),()=>
+      sharp(file,{limitInputPixels:80_000_000}).rotate().resize({width:152,height:224,fit:'inside',withoutEnlargement:true}).webp({quality:74}).toBuffer())
+  }
+
   async original(chapterId: number, position: number) {
     const page = this.store.listPages(chapterId).find(p => p.position === position)
     const chapter = this.store.getChapter(chapterId)
