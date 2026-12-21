@@ -1,6 +1,7 @@
 import sharp from 'sharp'
 import { detectOcrWords, detectTesseractWords, dialogueEndings, type OcrWord } from './ocr.js'
 import type { TranslationRegion, TranslationResult } from './types.js'
+import type { ColouredBubble } from './coloured-bubble.js'
 
 const MIN_FONT_SIZE = 12
 const CJK_PATTERN = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/u
@@ -22,6 +23,8 @@ interface PixelRegion extends PixelBox {
   text: string
   kind: 'speech' | 'narration'
   captionPlate?: boolean
+  ink?: string
+  glow?: boolean
 }
 
 function escapeMarkup(value: string): string {
@@ -138,7 +141,7 @@ async function createTextLayer(region: PixelRegion, imageWidth: number): Promise
     const lines = balanceTranslationLines(region.text, width, fontSize)
     return sharp({
       text: {
-        text: `<span foreground="${region.captionPlate ? '#ffffff' : '#111111'}" weight="${/[!！]{2,}/u.test(region.source) ? 900 : region.kind==='narration' ? 500 : 700}">${escapeMarkup(lines.join('\n'))}</span>`,
+        text: `<span foreground="${region.ink ?? (region.captionPlate ? '#ffffff' : '#111111')}" weight="${/[!！]{2,}/u.test(region.source) ? 900 : region.kind==='narration' ? 500 : 700}">${escapeMarkup(lines.join('\n'))}</span>`,
         font: `Noto Sans CJK HK ${fontSize}`,
         align: 'centre',
         rgba: true,
@@ -166,6 +169,16 @@ async function createTextLayer(region: PixelRegion, imageWidth: number): Promise
   // Do not force an overflowing minimum-size layer into a small bubble. A
   // clipped/oversized translation is harder to read and can cover artwork.
   if (!best) return null
+  if (region.glow && region.ink) {
+    const extend = padding - 1
+    const base = sharp(best.data).extend({ top: extend, bottom: extend, left: extend, right: extend, background: '#00000000' })
+    const mask = await base.png().toBuffer()
+    // Blur inside the verified white space only. Composite sharp glyphs last.
+    const input = await sharp(await sharp(mask).blur(Math.max(1,extend*.46)).png().toBuffer())
+      .composite([{ input: mask }]).png().toBuffer()
+    return { input, left: region.x + padding - extend + Math.floor((width-best.info.width)/2),
+      top: region.y + padding - extend + Math.floor((height-best.info.height)/2) }
+  }
   return {
     input: best.data,
     left: Math.round(region.x + padding + Math.max(0, (width - best.info.width) / 2)),
@@ -1393,6 +1406,7 @@ export interface RenderTranslationResult {
 export interface RenderTranslationOptions {
   ocrWordsOverride?: OcrWord[]
   aggressiveRegionIds?: Iterable<number>
+  colours?: ReadonlyMap<number, ColouredBubble>
 }
 
 export async function renderTranslationDetailed(
@@ -1422,7 +1436,20 @@ export async function renderTranslationDetailed(
   }
   const ocrWords = options.ocrWordsOverride ?? await detectOcrWords(normalizedImage)
   const renderedRegions = await Promise.all(regions.map(async (region) => {
-    let prepared = await createLineCleanupLayer(normalizedImage, region, width, height, ocrWords, aggressiveRegionIds.has(region.id))
+    const style = options.colours?.get(region.id)
+    let prepared: PreparedLayer | null
+    if (style) {
+      const { x, y, width, height } = style
+      const input = await sharp({ create: { width, height, channels: 3, background: '#fff' } }).png().toBuffer()
+      // Erase the verified halo, but keep the new lettering in the bubble.
+      const left = Math.max(x,region.x), top = Math.max(y,region.y)
+      const layout = { ...region, ink: style.ink, glow: style.glow, x: left, y: top,
+        width: Math.min(x+width,region.x+region.width)-left,
+        height: Math.min(y+height,region.y+region.height)-top }
+      prepared = { layout, overlay: { input, left: x, top: y } }
+    } else {
+      prepared = await createLineCleanupLayer(normalizedImage, region, width, height, ocrWords, aggressiveRegionIds.has(region.id))
+    }
     if (!prepared) return null
     let textLayer = await createTextLayer(prepared.layout, width)
     if (!textLayer && prepared.fallback) {

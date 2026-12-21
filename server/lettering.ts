@@ -1,6 +1,8 @@
 import sharp from 'sharp'
 import type { TranslationRegion, TranslationResult } from './types.js'
 import { noteFor } from './local-vision.js'
+import { colouredBubble, type ColouredBubble } from './coloured-bubble.js'
+import type { OcrWord } from './ocr.js'
 
 // Preserve the source when type is part of an illustration or when a verified
 // line cannot be cleaned safely. The reader places the gloss outside the image.
@@ -15,8 +17,9 @@ export function annotate(result: TranslationResult, ids: Iterable<number>) {
   if (notes.length) result.notes = notes
 }
 
-export async function protectArtwork(original: Buffer, result: TranslationResult) {
-  if (!result.regions.length) return
+export async function protectArtwork(original: Buffer, result: TranslationResult, words: OcrWord[] = []) {
+  const colours = new Map<number, ColouredBubble>()
+  if (!result.regions.length) return colours
   const {data,info:{width,height}} = await sharp(original).rotate().flatten({background:'#fff'}).toColourspace('srgb')
     .removeAlpha().raw().toBuffer({resolveWithObject:true})
   const risky = (region:TranslationRegion) => {
@@ -32,7 +35,15 @@ export async function protectArtwork(original: Buffer, result: TranslationResult
       if (least>=219) paper++
       if (Math.max(r,g,blue)-least>30) color++
     }
+    if (total && color/total > .12 && words.length) {
+      const style = colouredBubble(data,width,height,region,words)
+      if (style) {
+        colours.set(region.id,style)
+        return false
+      }
+    }
     return !total || paper/total < .51 || color/total > .12
   }
   annotate(result,result.regions.filter(risky).map(r=>r.id))
+  return colours
 }

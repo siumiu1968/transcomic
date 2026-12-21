@@ -438,10 +438,11 @@ export class TranslationQueue {
           continue
         }
         providerFailures=0
-        await protectArtwork(original,translation)
+        const colours = await protectArtwork(original,translation,originalOcr)
         const translationJson = () => JSON.stringify({...translation,verified:true})
         const aggressiveRegionIds = new Set<number>()
-        let rendered = await renderTranslationDetailed(original, translation, { ocrWordsOverride: originalOcr })
+        const render = () => renderTranslationDetailed(original, translation, { ocrWordsOverride: originalOcr, aggressiveRegionIds, colours })
+        let rendered = await render()
         if (this.stopping) {
           this.requeueAfterShutdown(job, chapter.id, activePosition)
           return
@@ -452,14 +453,11 @@ export class TranslationQueue {
         }
         if (rendered.renderedRegions !== rendered.expectedRegions && rendered.skippedRegionIds.length > 0) {
           rendered.skippedRegionIds.forEach((id) => aggressiveRegionIds.add(id))
-          rendered = await renderTranslationDetailed(original, translation, {
-            ocrWordsOverride: originalOcr,
-            aggressiveRegionIds,
-          })
+          rendered = await render()
         }
         if (rendered.skippedRegionIds.length) {
           annotate(translation,rendered.skippedRegionIds)
-          rendered = await renderTranslationDetailed(original,translation,{ocrWordsOverride:originalOcr,aggressiveRegionIds})
+          rendered = await render()
         }
         if (rendered.expectedRegions > 0) {
           const dimensions = {
@@ -473,10 +471,7 @@ export class TranslationQueue {
             : findResidualSourceText(originalOcr, renderedDetection.words, translation.regions, dimensions)
           if (!ocrUnavailable && residual.length > 0) {
             residual.forEach(({ regionId }) => aggressiveRegionIds.add(regionId))
-            rendered = await renderTranslationDetailed(original, translation, {
-              ocrWordsOverride: originalOcr,
-              aggressiveRegionIds,
-            })
+            rendered = await render()
             if (rendered.renderedRegions === rendered.expectedRegions) {
               renderedDetection = await this.detectOcr(rendered.image)
               ocrUnavailable = renderedDetection.successfulEngines.length === 0
@@ -489,7 +484,7 @@ export class TranslationQueue {
             // Rebuild from the original. Do not leave an erased speech box
             // behind when a translation has been moved out of the artwork.
             annotate(translation,[...rendered.skippedRegionIds,...residual.map(r=>r.regionId)])
-            rendered = await renderTranslationDetailed(original,translation,{ocrWordsOverride:originalOcr,aggressiveRegionIds})
+            rendered = await render()
             if (rendered.expectedRegions) {
               renderedDetection = await this.detectOcr(rendered.image)
               ocrUnavailable = !renderedDetection.successfulEngines.length
