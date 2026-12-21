@@ -48,6 +48,7 @@ export function parseRoute(): Route {
     book: /^[a-z0-9]{2,24}$/.test(p.get('book') || '') ? p.get('book')! : undefined,
     read: /^\d{1,14}$/.test(p.get('read') || '') ? Number(p.get('read')) : undefined,
     shelf: p.get('shelf') || undefined,
+    imagePage: p.has('read') && /^\d{1,5}$/.test(p.get('image') || '') ? Number(p.get('image')) : undefined,
   }
 }
 export function hrefFor(route: Route) {
@@ -60,6 +61,7 @@ export function hrefFor(route: Route) {
   if (route.book) p.set('book',route.book)
   if (route.read) p.set('read',String(route.read))
   if (route.shelf) p.set('shelf',route.shelf)
+  if (route.read && route.imagePage) p.set('image',String(route.imagePage))
   return url.pathname + url.search
 }
 export const errorText = (error: unknown) => error instanceof Error && !/fetch failed|Failed to fetch|networkerror|Load failed/i.test(error.message) ? error.message : '暫時連不上漫畫服務，請檢查網絡後再試。'

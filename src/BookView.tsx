@@ -141,13 +141,14 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
       {matching.length>showCount?<button className="more" onClick={()=>setShowCount(n=>n+80)}>顯示更多章節 <ChevronDown/></button>:
         !book.complete && !query && book.nextPage && <button disabled={loading} className="more" onClick={()=>void fetchBook({page:book.nextPage!})}>{loading?'載入目錄中…':'載入更多章節'}{book.lastPage>0 && <span>（{book.loadedPages} / {book.lastPage} 頁）</span>}</button>}
       {selecting && !!chosen.length && <div className="selection-bar"><span>已選 {chosen.length} 話</span><button className="primary" onClick={()=>setBatch({whole:false,ids:chosen.map(c=>c.id)})}>翻譯所選章節</button><IconButton label="取消選擇" onClick={()=>{setSelecting(false);setPicked(new Set())}}><X/></IconButton></div>}
-      {batch && <TranslateDialog batch={batch} book={book} status={status} update={setBook} close={()=>setBatch(undefined)} done={count=>{setBatch(undefined);setPicked(new Set());setSelecting(false);refresh();notify('已加入 '+count+' 話，請到翻譯進度查看。')}}/>}
+      {batch && <TranslateDialog openImages={id=>go({...route,read:id,imagePage:1})} batch={batch} book={book} status={status} update={setBook} close={()=>setBatch(undefined)} done={count=>{setBatch(undefined);setPicked(new Set());setSelecting(false);refresh();notify('已加入 '+count+' 話，請到翻譯進度查看。')}}/>}
     </>}
   </>
 }
 
-function TranslateDialog({batch,book,status,close,done,update}:{batch:Batch;book:Book;status?:Status;close:()=>void;done:(n:number)=>void;update:(book:Book)=>void}) {
+function TranslateDialog({batch,book,status,close,done,update,openImages}:{openImages:(id:number)=>void;batch:Batch;book:Book;status?:Status;close:()=>void;done:(n:number)=>void;update:(book:Book)=>void}) {
   const [mode,setMode]=useState<TranslationMode>('balanced')
+  const [images,setImages]=useState(false)
   const [busy,setBusy]=useState(false)
   const [loading,setLoading]=useState(false)
   const [error,setError]=useState('')
@@ -156,7 +157,10 @@ function TranslateDialog({batch,book,status,close,done,update}:{batch:Batch;book
   const selected=batch.whole?book.chapters.filter(c=>!isBusy(c)&&c.status!=='completed'):eligibleSelection(book.chapters,new Set(batch.ids))
   const force=selected.filter(c=>c.status==='completed')
   const missing=batch.whole && !book.complete
+  const canOpenImages=!batch.whole && selected.length===1 && status?.premium.allowed
+  const imageMode=images && canOpenImages
   const submit=async()=>{
+    if(imageMode)return openImages(selected[0].id)
     if(busy||loading||!status?.configured)return
     const ctrl=ref.current=new AbortController()
     setError('')
@@ -188,14 +192,14 @@ function TranslateDialog({batch,book,status,close,done,update}:{batch:Batch;book
   return <Dialog title={batch.whole?'翻譯全套':'翻譯所選章節'} close={close} busy={busy}>
     <h3>{book.series.title}</h3>
     <p>{missing?'會先讀取完整目錄，再翻譯未完成的章節。':selected.length+' 話待翻譯'}{batch.whole && !missing?'，略過已完成及處理中的章節。':''}</p>
-    {!!force.length && <Message>會重新翻譯 {force.length} 話，取代現有譯文。</Message>}
+    {!imageMode && !!force.length && <Message>會重新翻譯 {force.length} 話，取代現有譯文。</Message>}
     <label className="form-row">目標語言<select aria-label="目標語言" value="zh-Hant" disabled><option value="zh-Hant">繁體中文</option></select></label>
-    <label className="form-row">翻譯方式<select aria-label="翻譯方式" defaultValue="standard" disabled={busy||loading}><option value="standard">{status?.freeOnly?'標準翻譯（免費）':'標準翻譯'}</option>{status?.premium.allowed&&<option value="image" disabled>圖片生成 · 尚未開放</option>}</select></label>
-    <label className="form-row">翻譯品質<select value={mode} onChange={e=>setMode(e.target.value as TranslationMode)} disabled={busy||loading}><option value="fast">快速</option><option value="balanced">標準</option><option value="quality">細緻</option></select></label>
-    {!status?.configured && <Message>翻譯服務暫未開放，仍可閱讀原文。</Message>}
+    <label className="form-row">翻譯方式<select aria-label="翻譯方式" value={imageMode?'image':'standard'} onChange={e=>setImages(e.target.value==='image')} disabled={busy||loading}><option value="standard">{status?.freeOnly?'標準翻譯（免費）':'標準翻譯'}</option>{canOpenImages&&<option value="image">{status?.premium.automatic?'圖片翻譯（Premium）':'手動合圖'}</option>}</select></label>
+    {!imageMode&&<label className="form-row">翻譯品質<select value={mode} onChange={e=>setMode(e.target.value as TranslationMode)} disabled={busy||loading}><option value="fast">快速</option><option value="balanced">標準</option><option value="quality">細緻</option></select></label>}
+    {!imageMode&&!status?.configured && <Message>翻譯服務暫未開放，仍可閱讀原文。</Message>}
     {error&&<Message>{error}</Message>}
     {loading && <Loading>正在核對目錄 {book.loadedPages} / {book.lastPage||'…'} 頁</Loading>}
     <div className="dialog-actions"><button className="secondary" disabled={busy} onClick={close}>{loading?'停止載入':'取消'}</button>
-      <button className="primary" disabled={!status?.configured||busy||loading||(!missing&&!selected.length)} onClick={()=>void submit()}>{busy?'提交中…':missing?'載入全套並翻譯':force.length?'確認重譯':'開始翻譯'}</button></div>
+      <button className="primary" disabled={(!imageMode&&!status?.configured)||busy||loading||(!missing&&!selected.length)} onClick={()=>void submit()}>{imageMode?'選擇頁面':busy?'提交中…':missing?'載入全套並翻譯':force.length?'確認重譯':'開始翻譯'}</button></div>
   </Dialog>
 }

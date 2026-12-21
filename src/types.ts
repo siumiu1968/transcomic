@@ -53,6 +53,8 @@ export interface Book {
   refreshed: number
 }
 export interface Job {
+  engine?: 'standard' | 'image'
+  positions?: number[]
   id: string
   chapter_id: number
   series_hid: string
@@ -72,6 +74,7 @@ export interface ReaderPage {
   status: string
   originalUrl: string
   translatedUrl: string | null
+  premiumUrl?: string
   needsRetranslation?: boolean
 }
 export interface ChapterData { chapter: Chapter; series: Series; pages: ReaderPage[] }
@@ -82,10 +85,10 @@ export interface Status {
   freeOnly: boolean
   model: string
   message?: string
-  premium: { allowed: boolean; automatic: boolean }
+  premium: { allowed: boolean; automatic: boolean; remaining?: number; model?: string; until?: string }
   source: { blocked: boolean; message?: string }
 }
 export interface Feed { trending: SearchSeries[]; updates: SearchSeries[]; newTitles: SearchSeries[]; updated: number; cached?: boolean }
 export interface Results { items: SearchSeries[]; meta: { page: number; lastPage: number; hasNext: boolean }; cached?: boolean; updated?: number }
-export type Route = { area: 'explore' | 'library' | 'jobs'; q?: string; page?: number; book?: string; read?: number; shelf?: string }
+export type Route = { area: 'explore' | 'library' | 'jobs'; q?: string; page?: number; book?: string; read?: number; shelf?: string; imagePage?: number }
 export type Go = (to: Route, replace?: boolean) => void

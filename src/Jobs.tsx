@@ -27,15 +27,15 @@ export function Jobs({ items,active,go,status,refresh }: { items:Job[];active:nu
     {error&&<Message>{error}</Message>}
     {!filtered.length && <div className="empty"><ListChecks/><h2>{!items.length?'未有翻譯紀錄':'沒有符合條件的翻譯紀錄'}</h2>{!items.length&&<button className="primary" onClick={()=>go({area:'explore'})}>探索漫畫</button>}</div>}
     <div className="jobs">{filtered.slice(0,limit).map(job=><article key={job.id} className="job">
-      <div className="job-title"><button onClick={()=>go({area:'jobs',book:job.series_hid})}>{job.series_title}</button><span>第 {job.chapter_number} 話</span></div>
+      <div className="job-title"><button onClick={()=>go({area:'jobs',book:job.series_hid})}>{job.series_title}</button><span>第 {job.chapter_number} 話{job.engine==='image'&&'，圖片翻譯第 '+job.positions?.join('、')+' 頁'}</span></div>
       <div className="job-bar">
         <strong className={'status '+job.status}>{job.status==='completed'&&<Check/>}{statusLabel(job.status)}</strong>
         {!!job.total_pages && <span>{job.current_page} / {job.total_pages} 頁</span>}
         {busy(job)&&!!job.total_pages&&<progress value={job.current_page} max={job.total_pages}/>}
       </div>
       <div className="job-actions">
-        {busy(job)?<IconButton label="取消翻譯" disabled={!!pending} onClick={()=>void update(job)}><X/></IconButton>:job.status!=='completed'&&<IconButton label="重新翻譯" disabled={!!pending||!status?.configured||items.some(j=>j.chapter_id===job.chapter_id&&busy(j))} onClick={()=>void update(job)}><RotateCw/></IconButton>}
-        <IconButton label={'閱讀第 '+job.chapter_number+' 話'} onClick={()=>go({area:'jobs',book:job.series_hid,read:job.chapter_id})}><ChevronRight/></IconButton>
+        {job.engine==='image'?null:busy(job)?<IconButton label="取消翻譯" disabled={!!pending} onClick={()=>void update(job)}><X/></IconButton>:job.status!=='completed'&&<IconButton label="重新翻譯" disabled={!!pending||!status?.configured||items.some(j=>j.chapter_id===job.chapter_id&&busy(j))} onClick={()=>void update(job)}><RotateCw/></IconButton>}
+        <IconButton label={'閱讀第 '+job.chapter_number+' 話'} onClick={()=>go({area:'jobs',book:job.series_hid,read:job.chapter_id,imagePage:job.positions?.[0]})}><ChevronRight/></IconButton>
       </div>
       {job.status==='failed'&&job.error&&<div className="job-error">{job.error}</div>}
     </article>)}</div>

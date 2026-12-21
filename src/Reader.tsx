@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
-import { ArrowLeft, BookOpen, ChevronLeft, ChevronRight, Columns2, Expand, GalleryVerticalEnd, ImageOff, Languages, LayoutGrid, LoaderCircle, Minimize2, Settings2, ZoomIn, ZoomOut } from 'lucide-react'
+import { ArrowLeft, BookOpen, ChevronLeft, ChevronRight, Columns2, Expand, GalleryVerticalEnd, ImageIcon, ImageOff, Languages, LayoutGrid, LoaderCircle, Minimize2, Settings2, ZoomIn, ZoomOut } from 'lucide-react'
 import { api, errorText, readingMarks, readLocal, saveMark, writeLocal } from './api'
 import { Back, Dialog, IconButton, Loading, Message } from './Shared'
 import { Studio } from './Studio'
@@ -33,9 +33,10 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const [layout,setLayout]=useState<Layout>(()=>readLocal<Layout>('layout','long'))
   const [rtl,setRtl]=useState(()=>readLocal('rtl',true))
   const [translated,setTranslated]=useState(()=>readLocal('translated',false))
+  const [edition,setEdition]=useState<'standard'|'image'>(()=>route.imagePage?'image':readLocal('edition','standard'))
   const [zoom,setZoom]=useState(1)
-  const [current,setCurrent]=useState(()=>Math.max(0,(readingMarks().find(m=>m.id===chapterId)?.page??1)-1))
-  const [modal,setModal]=useState<Modal>('')
+  const [current,setCurrent]=useState(()=>Math.max(0,(route.imagePage??readingMarks().find(m=>m.id===chapterId)?.page??1)-1))
+  const [modal,setModal]=useState<Modal>(route.imagePage?'studio':'')
   const [fullscreen,setFullscreen]=useState(false)
   const [clean,setClean]=useState(false)
   const [ready,setReady]=useState(new Set<number>())
@@ -46,8 +47,16 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const lock=useRef(false)
   const pageCount=data?.pages.length??0
   const step=layout==='double'?2:1
-  const any=!!data?.pages.some(p=>p.translatedUrl)
+  const standard=!!data?.pages.some(p=>p.translatedUrl)
+  const images=!!status?.premium.allowed&&!!data?.pages.some(p=>p.premiumUrl)
+  const useImages=images&&(edition==='image'||!standard)
+  const any=standard||images
   const showTranslation=translated&&any
+  const viewImage=(page:number,urls:Record<number,string>)=>{
+    setData(d=>d&&({...d,pages:d.pages.map(p=>urls[p.position]?{...p,premiumUrl:urls[p.position]}:p)}))
+    setEdition('image');setTranslated(true);writeLocal('edition','image');writeLocal('translated',true)
+    jump(page-1)
+  }
   const idx=book?.chapters.findIndex(c=>c.id===chapterId)??-1
   // A partial catalogue may contain only the first and latest chapters.
   const adjacent=(offset:number)=>{
@@ -74,6 +83,9 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     }).catch(e=>{if(!c.signal.aborted)setError(errorText(e))})
     return()=>c.abort()
   },[chapterId,reload])
+  useEffect(()=>{
+    if(modal==='studio' && status && !status.premium.allowed)setModal('')
+  },[modal,status])
   useEffect(()=>{
     const prev=document.body.style.overflow
     document.body.style.overflow='hidden'
@@ -129,7 +141,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     if(!any){setModal('translation');return}
     setTranslated(v=>{writeLocal('translated',!v);return !v})
   },[any])
-  const openChapter=useCallback((id:number)=>go({...route,book:data?.series.hid??route.book,read:id},true),[go,route,data])
+  const openChapter=useCallback((id:number)=>go({...route,book:data?.series.hid??route.book,read:id,imagePage:undefined},true),[go,route,data])
   const move=useCallback((delta:number)=>{
     if(delta>0 && current+step>=pageCount){if(next)openChapter(next.id);return}
     if(delta<0&&current===0){if(previous)openChapter(previous.id);return}
@@ -162,14 +174,16 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     finally{setSubmitting(false)}
   }
   if(!data)return <div className="reader waiting"><Back go={exit} label="返回"/>{error?<Message retry={()=>setReload(n=>n+1)}>{error}</Message>:<Loading>正在載入漫畫頁面…</Loading>}</div>
-  const visible=layout==='long'?data.pages:data.pages.slice(current,current+step)
+  const visible=(layout==='long'?data.pages:data.pages.slice(current,current+step))
+    .map(p=>useImages?{...p,translatedUrl:p.premiumUrl??p.translatedUrl}:p)
   const switcher=<div className="seg mode-choices" role="group" aria-label="閱讀模式">{modes.map(([id,label,Icon])=><button key={id} title={label} aria-label={label} aria-pressed={layout===id} onClick={()=>changeMode(id)}><Icon/><span>{label}</span></button>)}</div>
   const zoomer=<div className="zoom"><IconButton label="縮小" disabled={zoom<=.6} onClick={()=>setZoom(z=>Math.max(.6,z-.15))}><ZoomOut/></IconButton><button className="zoom-value" aria-label="重設縮放" onClick={()=>setZoom(1)}>{Math.round(zoom*100)}%</button><IconButton label="放大" disabled={zoom>=2} onClick={()=>setZoom(z=>Math.min(2,z+.15))}><ZoomIn/></IconButton></div>
   return <div ref={root} className={'reader'+(clean?' immersive':'')}>
     {!clean&&<header className="reader-header">
       <div className="reader-title"><IconButton label="返回" onClick={exit}><ArrowLeft/></IconButton><button onClick={()=>go({...route,read:undefined,book:data.series.hid})}><b>{data.series.title}</b><span>第 {data.chapter.number} 話</span></button></div>
       <div className="wide-tools">{switcher}{zoomer}</div>
-      <div className="read-actions"><button className="language" aria-pressed={showTranslation} onClick={translateToggle}><Languages/>{showTranslation?'譯文':any?'原文':'翻譯'}</button>
+      <div className="read-actions"><button className="language" aria-pressed={showTranslation} onClick={translateToggle}><Languages/>{showTranslation?useImages&&data.pages[current]?.premiumUrl?'譯圖':'譯文':any?'原文':'翻譯'}</button>
+        {status?.premium.allowed&&<IconButton label="圖片翻譯" onClick={()=>setModal('studio')}><ImageIcon/></IconButton>}
         <IconButton label="閱讀設定" onClick={()=>setModal('settings')}><Settings2/></IconButton>
         {document.fullscreenEnabled&&<IconButton label={fullscreen?'離開全螢幕':'全螢幕'} className="fs" onClick={()=>void full()}>{fullscreen?<Minimize2/>:<Expand/>}</IconButton>}
       </div>
@@ -186,7 +200,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
         if(layout!=='long'&&zoom<=1&&(x<.25||x>.75)){move((x<.25)===rtl?1:-1);return}
         setClean(v=>!v)
       }}>
-      <div className={'paper '+(layout==='double'&&rtl?'rtl':'')}>{visible.map(p=><PageImage key={p.position+'-'+showTranslation+'-'+(layout!=='long'||Math.abs(p.position-current-1)<=1)} page={p} enabled={Math.abs(p.position-current-1)<=1 || layout!=='long'} translated={showTranslation} onRead={()=>setReady(v=>new Set([...v,p.position]))}/>)}</div>
+      <div className={'paper '+(layout==='double'&&rtl?'rtl':'')}>{visible.map(p=><PageImage key={p.position+'-'+(showTranslation?p.translatedUrl:'original')+'-'+(layout!=='long'||Math.abs(p.position-current-1)<=1)} page={p} enabled={Math.abs(p.position-current-1)<=1 || layout!=='long'} translated={showTranslation} onRead={()=>setReady(v=>new Set([...v,p.position]))}/>)}</div>
       {layout==='long'&&<div className="end"><span>第 {data.chapter.number} 話完</span>{next?<button className="primary" onClick={()=>openChapter(next.id)}>第 {next.number} 話</button>:<button className="secondary" onClick={exit}>返回目錄</button>}</div>}
     </div>
     {!clean&&<nav aria-label="閱讀進度" className="reader-footer">
@@ -201,16 +215,21 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     {modal==='settings'&&<Dialog title="閱讀設定" close={()=>setModal('')}>
       <div className="form-row">閱讀模式{switcher}</div>
       <div className="form-row">縮放{zoomer}</div>
+      {images&&standard&&<label className="form-row">顯示譯文<select aria-label="顯示譯文" value={edition} onChange={e=>{
+        const v=e.target.value==='image'?'image':'standard'
+        setEdition(v);writeLocal('edition',v);setTranslated(true);writeLocal('translated',true)
+      }}><option value="standard">標準譯文</option><option value="image">優先顯示 Premium 譯圖</option></select></label>}
       {layout!=='long'&&<label className="form-row">翻頁方向<select value={rtl?'rtl':'ltr'} onChange={e=>{setRtl(e.target.value==='rtl');writeLocal('rtl',e.target.value==='rtl')}}><option value="rtl">從右至左</option><option value="ltr">從左至右</option></select></label>}
       <div className="sheet-actions"><button className="secondary" onClick={()=>{setReload(v=>v+1);setModal('')}}>更新譯文</button>
-        {status?.premium.allowed&&<button className="secondary" onClick={()=>setModal('studio')}>手動合圖</button>}
+        {status?.premium.allowed&&<button className="secondary" onClick={()=>setModal('studio')}>圖片翻譯</button>}
         <button className="secondary" onClick={()=>{setClean(true);setModal('')}}>隱藏工具列</button></div>
       <p>輕觸漫畫中央可顯示或隱藏工具列。</p>
     </Dialog>}
-    {modal==='studio'&&status?.premium.allowed&&<Studio data={data} current={current} close={()=>setModal('')}/>}
+    {modal==='studio'&&status?.premium.allowed&&<Studio data={data} current={current} refresh={refresh} viewImage={viewImage} close={()=>setModal('')}/>}
     {modal==='translation'&&<Dialog title="翻譯這一話" busy={submitting} close={()=>setModal('')}>
       <h3>{data.series.title}</h3><p>第 {data.chapter.number} 話 · {pageCount} 頁 · 繁體中文</p>
-      {!status?.configured&&<Message>翻譯服務暫未開放。</Message>}
+      {!status?.configured&&<Message>標準翻譯暫未開放。</Message>}
+      {status?.premium.allowed&&<button className="quiet" disabled={submitting} onClick={()=>setModal('studio')}>{status.premium.automatic?'選頁翻譯圖片':'手動合圖'}</button>}
       <div className="dialog-actions"><button className="secondary" disabled={submitting} onClick={()=>setModal('')}>取消</button><button className="primary" disabled={!status?.configured||submitting} onClick={()=>void submit()}>{submitting?'提交中…':'開始翻譯'}</button></div>
     </Dialog>}
   </div>
