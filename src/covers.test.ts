@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { coverSources, loadCover, queueCover } from './covers'
-import { api } from './api'
+import { AccessCheckError, api } from './api'
 
 const small='https://comix.ws/images/covers/21/3a/213a54c1362076bc19cfde4c6c6f95f52f630550@280.jpg'
 const large=small.replace('@280','')
@@ -84,6 +84,25 @@ test('a temporary identity gateway error can recover on a preview GET but never 
   await assert.rejects(api('/premium/batch',{method:'POST'}),/連接漫畫服務/)
   await assert.rejects(api('/library'),/已處理/)
   assert.equal(calls,4)
+})
+
+test('a denied comic request asks the shared identity service to check without assuming sign-out or replaying',async t=>{
+  const original=Object.getOwnPropertyDescriptor(globalThis,'window')
+  const events=new EventTarget()
+  Object.defineProperty(globalThis,'window',{configurable:true,value:events})
+  t.after(()=>{if(original)Object.defineProperty(globalThis,'window',original);else Reflect.deleteProperty(globalThis,'window')})
+  let checks=0,calls=0
+  events.addEventListener('aulama:check-session',()=>checks++)
+  t.mock.method(globalThis,'fetch',async()=>{
+    calls++
+    if(calls===3)return Object.defineProperty(new Response('sign in'), 'redirected', {value:true})
+    return Response.json({error:'denied'},{status:calls===1?401:403})
+  })
+  for(const path of ['/library','/premium/batch','/feed']){
+    await assert.rejects(api(path,{method:path==='/premium/batch'?'POST':'GET'}),
+      e=>e instanceof AccessCheckError&&e.message.includes('核實')&&!e.message.includes('登入'))
+  }
+  assert.equal(calls,3);assert.equal(checks,3)
 })
 
 test('an unmounted card stops retrying while offline',async()=>{
