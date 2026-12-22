@@ -228,10 +228,12 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
         {loading?'載入目錄中…':'載入更多章節'}
       </button>}
       {selecting && !!chosen.length && <div className="selection-bar"><span>已選 {chosen.length} 話</span><button className="primary" onClick={()=>setBatch({whole:false,ids:chosen.map(c=>c.id)})}>翻譯所選章節</button><IconButton label="取消選擇" onClick={()=>{setSelecting(false);setPicked(new Set())}}><X/></IconButton></div>}
-      {batch&&status?.premium.allowed&&<TranslationDialog title={batch.whole?(group?'翻譯此來源':'翻譯全套'):'翻譯所選章節'} name={(info?.title??s.title)+(group?' · '+group:'')}
-        chapters={batch.whole?primary:chapters.filter(c=>batch.ids.includes(c.id))} whole={batch.whole?book:undefined} group={group}
-        openImages={!batch.whole&&batch.ids.length===1?()=>go({...route,read:batch.ids[0],imagePage:1}):undefined}
-        status={status} update={setBook} close={()=>setBatch(undefined)} done={message=>{
+      {batch&&status?.premium.allowed&&<TranslationDialog title={batch.whole?(group?'翻譯此來源':'翻譯全套'):'翻譯所選章節'} name={info?.title??s.title}
+        chapters={batch.whole?book.chapters:chapters.filter(c=>batch.ids.includes(c.id))} book={book} whole={batch.whole} group={group}
+        read={c=>{writeLocal('translated',true);if(c.group)writeLocal('group:'+hid,c.group);go({...route,read:c.id,imagePage:undefined})}}
+        openImages={id=>go({...route,read:id,imagePage:1})}
+        status={status} update={setBook} close={()=>setBatch(undefined)} done={(message,_single,source)=>{
+          if(source!==undefined){setPreferred(source);writeLocal('group:'+hid,source)}
           writeLocal('translated',true);setBatch(undefined);setPicked(new Set());setSelecting(false)
           refresh();notify(message);void fetchBook({init:true,view:{ascending,filter,goal:showCount,query}})
         }}/>}
