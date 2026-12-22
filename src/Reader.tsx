@@ -1,4 +1,5 @@
-import { readingSequence } from './workbench'
+import { editionRows, readingSequence } from './workbench'
+import { existingTranslations } from './translationSources'
 import { ChromeImport } from './ChromeImport'
 import { PageDirectory } from './PageDirectory'
 import { captureAnchor, readingWindow, restoreAnchor, translatedPage, type Anchor, type NotesMode } from './reading'
@@ -8,9 +9,9 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProp
 import { ArrowLeft, BookOpen, ChevronLeft, ChevronRight, Columns2, Expand, GalleryVerticalEnd, ImageIcon, ImageOff, Languages, LayoutGrid, LoaderCircle, Minimize2, Settings2, ZoomIn, ZoomOut } from 'lucide-react'
 import { api, errorText, readingMarks, readLocal, saveMark, writeLocal } from './api'
 import { Segments, Back, Dialog, IconButton, Loading, Message } from './Shared'
-import { TranslationDialog } from './TranslationDialog'
+import { ExistingTranslations, TranslationDialog } from './TranslationDialog'
 import { Studio } from './Studio'
-import type { Book, ChapterData, Go, ReaderPage, Route, Status } from './types'
+import type { Book, Chapter, ChapterData, Go, ReaderPage, Route, Status } from './types'
 
 type Layout = 'long' | 'single' | 'double'
 type Modal = '' | 'settings' | 'index' | 'studio' | 'translation'
@@ -100,16 +101,21 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   },[chapterId,watch])
   useEffect(()=>{
     const c=new AbortController()
-    void api<ChapterData>('/chapters/'+chapterId+'/pages',{signal:c.signal}).then(async d=>{
+    const catalogue=async(hid:string)=>{
+      const res=await api<{book:Book}>('/books/'+hid+'?local=1',{signal:c.signal})
+      if(!c.signal.aborted)setBook(res.book)
+    }
+    // Show local translations even when another source has not loaded.
+    if(route.book)void catalogue(route.book).catch(()=>{})
+    void api<ChapterData>('/chapters/'+chapterId+'/pages',{signal:c.signal}).then(d=>{
       if(c.signal.aborted)return
       setError('')
       setCurrent(n=>Math.min(n,d.pages.length-1))
       setData(d)
-      const res=await api<{book:Book}>('/books/'+d.series.hid+'?local=1',{signal:c.signal})
-      if(!c.signal.aborted)setBook(res.book)
+      if(d.series.hid!==route.book)void catalogue(d.series.hid).catch(()=>{})
     }).catch(e=>{if(!c.signal.aborted)setError(errorText(e))})
     return()=>c.abort()
-  },[chapterId,reload])
+  },[chapterId,reload,route.book])
   useEffect(()=>{
     const prev=document.body.style.overflow
     document.body.style.overflow='hidden'
@@ -226,11 +232,21 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     catch{setNotice('此瀏覽器暫時不支援全螢幕。')}
   }
   const retrySource=()=>{setError('');setImageFailure(false);setReload(n=>n+1);setRetryImage(n=>n+1)}
+  const readEdition=(c:Chapter)=>{
+    writeLocal('translated',true)
+    if(c.group)writeLocal('group:'+c.series_hid,c.group)
+    if(c.id===chapterId){setTranslated(true);setModal('');return}
+    openChapter(c.id)
+  }
+  const alternatives=!data&&book&&status?.premium.allowed?existingTranslations(book,editionRows(book).filter(c=>c.id===chapterId)):[]
   if(!data)return <div className="reader waiting"><Back go={exit} label="返回"/>
+    <div className="reader-waiting-content">
+    <ExistingTranslations items={alternatives} read={readEdition}/>
     {error?status?.premium.allowed&&/Comix|章節未有可用圖片/.test(error)&&!error.includes('次數已達上限')
       ?<ChromeImport message={error} chapter={chapterId} retry={retrySource}/>
       :<Message retry={retrySource}>{error}</Message>
       :<Loading>正在載入漫畫頁面…</Loading>}
+    </div>
   </div>
   const visible=(layout==='long'?data.pages:data.pages.slice(spread.first,spread.after))
     .map(p=>translatedPage(p,notesMode))
@@ -316,10 +332,13 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     </Dialog>}
     {modal==='studio'&&status?.premium.allowed&&<Studio data={data} current={current} refresh={refresh} viewImage={viewImage} close={()=>setModal('')}/>}
     {modal==='translation'&&status?.premium.allowed&&<TranslationDialog title="翻譯這一話" name={name||data.series.title}
-      chapters={[{...data.chapter,group}]} status={status} close={()=>setModal('')} openImages={()=>setModal('studio')}
-      done={message=>{
+      chapters={[{...data.chapter,group}]} book={book} update={setBook} status={status} close={()=>setModal('')} read={readEdition}
+      openImages={id=>id===chapterId?setModal('studio'):go({...route,book:data.series.hid,read:id,imagePage:1},true)}
+      done={(message,chosen)=>{
+        refresh()
+        if(chosen&&chosen.id!==chapterId){readEdition(chosen);return}
         setTranslated(true);writeLocal('translated',true);setModal('')
-        refresh();setReload(n=>n+1);setNotice(message)
+        setReload(n=>n+1);setNotice(message)
       }}/>}
   </div>
 }

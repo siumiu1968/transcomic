@@ -137,7 +137,16 @@
 .chapter[aria-pressed=true]{background:var(--highlight);box-shadow:none}
 .check{width:19px;height:19px;border-radius:50%;border:1px solid var(--muted);display:grid;place-items:center;flex:none}
 .check svg{width:15px;height:15px;color:var(--on-accent)}
-.translation .form-row span{color:var(--muted)}
+.translation .form-row>span{color:var(--muted)}
+.available-translations{max-height:min(24dvh,194px);overflow:auto;margin:0 0 12px;background:var(--highlight);border-radius:14px}
+.available-translations button{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:48px;padding:10px 13px;font-size:14px;line-height:1.5}
+.available-translations button+button{border-top:1px solid var(--line)}
+.available-translations span{overflow-wrap:anywhere}
+.available-translations .edition-label{white-space:nowrap}
+.available-translations strong{display:flex;align-items:center;gap:6px;flex:none;color:var(--active)}
+.available-translations svg{width:17px;height:17px}
+.tc[data-keyboard=true] .available-translations button:focus-visible{outline-offset:-4px;border-radius:12px}
+@media(hover:hover){.available-translations button:hover strong{text-decoration:underline;text-underline-offset:3px}}
 .redo-option{position:relative;display:flex;align-items:center;gap:10px;min-height:46px;font-size:14px;cursor:pointer;border-top:1px solid var(--line)}
 .redo-option input{position:absolute;width:21px;height:21px;margin:0;opacity:0;cursor:pointer}
 .redo-option .check{border-radius:6px;width:20px;height:20px}
