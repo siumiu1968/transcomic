@@ -118,21 +118,41 @@ export function progressOf(jobs:Job[]){
   return {completed,total,done,percent,unit:byPage?'頁':'話'}
 }
 
-// Count each requested chapter once, irrespective of retries, status filters or pagination.
-// Individual page corrections are separate from chapter translations.
-export function groupJobs(items:Job[]){
+export const jobSource=(job:Job)=>job.group?.trim()||'Unknown Group'
+export const sourceLabel=(source:string)=>source==='Unknown Group'?'未標示來源':source
+
+// The API returns current attempts first. Keep releases with the same chapter
+// number separate, but put page corrections under the same cover.
+export function groupJobs(items:Job[],filter='all',selected:ReadonlyMap<string,string>=new Map()){
   const groups=new Map<string,Job[]>()
   const seen=new Set<string>()
   for(const job of items){
-    const key=job.series_hid+'/'+job.engine
-    const unit=key+'/'+job.chapter_id+(job.engine==='image'?'/'+job.positions?.join(','):'')
+    const key=job.series_hid
+    const unit=key+'/'+job.engine+'/'+job.chapter_id+(job.engine==='image'?'/'+job.positions?.join(','):'')
     if(seen.has(unit))continue
     seen.add(unit)
     if(!groups.has(key))groups.set(key,[])
     groups.get(key)!.push(job)
   }
-  return [...groups].map(([key,rows])=>{
-    if(rows[0].engine==='gpt')rows.sort((a,b)=>a.chapter_number-b.chapter_number)
-    return {key,rows,summary:progressOf(rows)}
+  return [...groups].flatMap(([key,all])=>{
+    const matches=(j:Job)=>filter==='all'||(filter==='active'?jobBusy(j):j.status===filter)
+    const available=all.filter(matches)
+    if(!available.length)return []
+    const sources=[...new Set(all.map(jobSource))].sort((a,b)=>a.localeCompare(b,'en'))
+    const matchingSources=new Set(available.map(jobSource))
+    const choice=selected.get(key)
+    const source=sources.length===1?sources[0]:choice&&matchingSources.has(choice)?choice:''
+    const scoped=source?all.filter(j=>jobSource(j)===source):all
+    const chapters=scoped.filter(j=>j.engine==='gpt').sort((a,b)=>a.chapter_number-b.chapter_number)
+    const edits=scoped.filter(j=>j.engine==='image')
+    const rows=chapters.filter(matches)
+    const corrections=edits.filter(matches)
+    // Filtering by status must not turn a half-finished book into a 100% one.
+    const summary=progressOf(chapters.length?chapters:edits)
+    const versions=new Set(chapters.map(j=>j.chapter_number)).size<chapters.length
+    return [{key,first:all[0],sources,matchingSources,source,rows,corrections,summary,versions,
+      count:chapters.length,editCount:edits.length,running:scoped.filter(j=>j.status==='running').length,
+      queued:scoped.filter(j=>j.status==='queued').length,review:scoped.filter(j=>j.status==='review').length,
+      failed:scoped.filter(j=>j.status==='failed').length}]
   })
 }

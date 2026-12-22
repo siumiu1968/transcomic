@@ -1,15 +1,31 @@
-import { useState } from 'react'
-import { ChevronDown, ChevronRight, ListChecks, LoaderCircle, RotateCw, X } from 'lucide-react'
+import { Fragment, useState } from 'react'
+import { Check, ChevronDown, ListChecks, LoaderCircle, RotateCw, X } from 'lucide-react'
 import { api, errorText, writeLocal } from './api'
-import { Segments, IconButton, Message, Dialog } from './Shared'
+import { Cover, Segments, IconButton, Message, Dialog } from './Shared'
+import { GlassSelect } from './GlassSelect'
 import { dialogueModels, type Go, type Job, type Status } from './types'
-import { groupJobs, jobBusy, progressOf, statusLabel } from './workbench'
+import { groupJobs, jobBusy, jobSource, progressOf, sourceLabel, statusLabel } from './workbench'
 
-function Meter({label,value}:{label:string;value:ReturnType<typeof progressOf>}){
-  return <div className="job-bar">
-    <span>{value.unit==='話'&&'已完成 '}{value.done}/{value.total} {value.unit}</span>
-    <progress aria-label={label} value={value.percent} max={100}/>
-    <strong>{value.unit==='話'&&value.percent>0&&'約 '}{value.percent}%</strong>
+type SeriesJobs=ReturnType<typeof groupJobs>[number]
+function JobSummary({group,stale}:{group:SeriesJobs;stale:boolean}){
+  const {summary,first,count,versions,running,queued,review,failed}=group
+  const unit=!count?'項校訂':versions?'個版本':'話'
+  const active=running||queued
+  return <div className="job-overview">
+    <div className="job-totals">
+      <span>{summary.completed}/{count||group.editCount} {unit}</span>
+      <strong>{summary.unit==='話'&&summary.percent>0&&'約 '}{summary.percent}%</strong>
+    </div>
+    <progress aria-label={first.series_title+(count?'翻譯進度':'校訂進度')} value={summary.percent} max={100}/>
+    <div className="job-metrics">
+      {active&&stale?<span>等待同步</span>:<>
+        {!!running&&<span className="status running"><LoaderCircle aria-hidden="true" className="spin"/>{running} 項處理中</span>}
+        {!!queued&&<span>{queued} 項等候中</span>}
+      </>}
+      {!!review&&<span className="status review">{review} 項待核對</span>}
+      {!!failed&&<span className="status failed">{failed} 項失敗</span>}
+      {!active&&!review&&!failed&&summary.unit==='頁'&&<span>{summary.done}/{summary.total} 頁</span>}
+    </div>
   </div>
 }
 
@@ -27,14 +43,13 @@ function JobState({job,stale}:{job:Job;stale:boolean}){
 
 export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:boolean; items:Job[];active:number;go:Go;status?:Status;refresh:()=>void }) {
   const [filter,setFilter]=useState('all')
-  const [expanded,setExpanded]=useState<Set<string>>(()=>new Set())
+  const [openBook,setOpenBook]=useState('')
+  const [sources,setSources]=useState(new Map<string,string>())
   const [error,setError]=useState('')
   const [pending,setPending]=useState('')
   const [retry,setRetry]=useState<{job:Job;page?:number}>()
   const [limit,setLimit]=useState(60)
-  const groups=groupJobs(items)
-  const filtered=groups.map(g=>({...g,visible:g.rows.filter(j=>filter==='all'||(filter==='active'?jobBusy(j):j.status===filter))}))
-    .filter(g=>g.visible.length)
+  const groups=groupJobs(items,filter,sources)
   const filters=[['all','全部'],['active','處理中'],['completed','已完成']]
   if(filter==='review'||items.some(j=>j.status==='review'))filters.push(['review','待核對'])
   filters.push(['failed','失敗'])
@@ -50,72 +65,105 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
       refresh()
     }catch(e){setError(errorText(e))}finally{setPending('');setRetry(undefined)}
   }
-  const visible=new Set(filtered.flatMap(g=>g.visible).slice(0,limit))
+  const read=(job:Job,page=job.positions?.[0])=>{
+    writeLocal('translated',true)
+    if(job.group)writeLocal('group:'+job.series_hid,job.group)
+    go({area:'jobs',book:job.series_hid,read:job.chapter_id,imagePage:page})
+  }
+  const chapter=(job:Job,showSource:boolean)=>{
+    const sheets=job.engine==='image'
+    const name='第 '+job.chapter_number+' 話'+(sheets&&job.positions?.length?' · 第 '+job.positions?.join('、')+' 頁':'')
+    const source=showSource?sourceLabel(jobSource(job)):''
+    const label=name+(source?' · '+source:'')
+    const count=job.problems?.length??0
+    const busy=jobBusy(job)
+    const done=job.status==='completed'
+    const canUpdate=!sheets&&status?.premium.allowed
+    return <article key={job.id} className="job">
+      <button className="job-read" aria-label={'閱讀'+label+' · '+statusLabel(job.status)} onClick={()=>read(job)}>
+        <span className="job-number"><b>{name}</b>
+          {done?<Check className="job-done" aria-label="已完成"/>:<JobState job={job} stale={stale}/>}
+        </span>
+        {source&&<span className="job-edition">{source}</span>}
+        {!sheets&&<span className="job-pages">{job.total_pages?
+          (done?job.total_pages:job.current_page+'/'+job.total_pages)+' 頁':'等候頁數'}
+          {!!job.target_page&&busy&&' · 第 '+job.target_page+' 頁'}
+          {!!job.total_pages&&job.reused_pages===job.total_pages&&' · 沿用譯文'}
+          {job.dialogue_model&&job.dialogue_model!=='gpt-6-luna'&&' · '+dialogueModels[job.dialogue_model]}
+        </span>}
+        {!done&&!!job.total_pages&&<progress aria-label={label+'進度'} max={100} value={progressOf([job]).percent}/>}
+      </button>
+      {canUpdate&&(busy?job.canCancel!==false&&
+        <IconButton label={'取消翻譯'+label} disabled={!!pending} onClick={()=>void update(job)}><X/></IconButton>:
+        !done&&(job.status!=='review'||!count)&&<IconButton label={'重新翻譯'+label} disabled={!!pending||!status.premium.automatic} onClick={()=>setRetry({job})}><RotateCw/></IconButton>)}
+      {!!job.error&&(job.status!=='review'||!count)&&<div className="job-error">{job.error}</div>}
+      {!!count&&<details className="job-problems">
+        <summary>{count} 頁待核對 <ChevronDown aria-hidden="true"/></summary>
+        {job.problems?.map(({position,reason})=><div key={position}>
+          <button className="job-jump" onClick={()=>read(job,position)}>第 {position} 頁</button>
+          <span>{reason}</span>
+          {(job.status==='review'||job.status==='cancelled')&&job.canCancel&&status?.premium.allowed&&
+            <button className="quiet" aria-label={label+'重試第 '+position+' 頁'} disabled={!!pending||!status.premium.automatic}
+              onClick={()=>setRetry({job,page:position})}><RotateCw/>重試此頁</button>}
+        </div>)}
+      </details>}
+    </article>
+  }
   return <>
     <div className="title-line"><h1>翻譯進度</h1>
       <Segments label="翻譯狀態">{filters.map(([key,label])=><button key={key} aria-pressed={filter===key} onClick={()=>{setLimit(60);setFilter(key)}}>{label}{key==='active'&&active>0&&<b>{active}</b>}</button>)}</Segments>
     </div>
     {error&&<Message>{error}</Message>}
-    {!filtered.length && <div className="empty"><ListChecks/><h2>{!items.length?'未有翻譯紀錄':'沒有符合條件的翻譯紀錄'}</h2>{!items.length&&<button className="primary" onClick={()=>go({area:'explore'})}>探索漫畫</button>}</div>}
-    <div className="jobs">{filtered.map(group=>{
-      if(!visible.has(group.visible[0]))return null
-      const first=group.rows[0], sheets=first.engine==='image'
-      const running=group.rows.filter(j=>j.status==='running').length
-      const pages=group.rows.reduce((sum,j)=>sum+j.current_page,0)
-      return <section className="job-group" key={group.key}>
-        <header className="job-summary">
-          <div className="job-title">
-            <button onClick={()=>go({area:'jobs',book:first.series_hid})}>{first.series_title}</button>
-            <span>{sheets?'選頁校訂':group.summary.unit==='話'?'已完成 '+pages+' 頁':'已完成 '+group.summary.completed+'/'+group.rows.length+' 話'}
-              {!!running&&!stale&&' · '+running+' 話處理中'}</span>
+    {!groups.length && <div className="empty"><ListChecks/><h2>{!items.length?'未有翻譯紀錄':'沒有符合條件的翻譯紀錄'}</h2>{!items.length&&<button className="primary" onClick={()=>go({area:'explore'})}>探索漫畫</button>}</div>}
+    <div className={'jobs'+(groups.length===1?' single':'')}>{groups.map(group=>{
+      const {key,first,sources,source,rows,corrections}=group
+      const open=openBook===key
+      const title=first.series_title
+      const panel='job-list-'+key
+      const toggle=(open?'收合':'展開')+(rows.length?'章節':'校訂紀錄')
+      const showSource=sources.length>1&&!source
+      const openSeries=()=>{
+        writeLocal('group:'+key,source)
+        go({area:'jobs',book:key})
+      }
+      return <Fragment key={key}>
+        <section className="job-group" aria-label={title}>
+          <button className="card" data-hid={key} data-poster={first.poster_url} title={title} aria-label={'開啟'+title} onClick={openSeries}>
+            <Cover title={title} url={first.poster_url} alternate={first.poster_medium}/>
+          </button>
+          <div className="job-info">
+            <div className="job-heading">
+              <h2><button className="job-title" title={title} onClick={openSeries}>{title}</button></h2>
+              {sources.length>1?<GlassSelect label={title+'翻譯來源'} value={source} onChange={value=>{
+                setSources(prev=>new Map(prev).set(key,value))
+                if(open)setLimit(60)
+              }}>
+                <option value="">全部來源</option>
+                {sources.map(name=><option key={name} value={name} disabled={!group.matchingSources.has(name)}>{sourceLabel(name)}</option>)}
+              </GlassSelect>:<span className="job-source" title={sourceLabel(source)}>{sourceLabel(source)}</span>}
+            </div>
+            <JobSummary group={group} stale={stale}/>
+            <button className="job-toggle" aria-expanded={open} aria-controls={panel} aria-label={toggle+' · '+title}
+              onClick={()=>{setLimit(60);setOpenBook(open?'':key)}}>
+              {toggle}<ChevronDown aria-hidden="true"/>
+            </button>
           </div>
-          <Meter label={first.series_title+(sheets?'校訂進度':'翻譯進度')} value={group.summary}/>
-        </header>
-        {group.visible.filter(j=>visible.has(j)).map(job=>{
-          const name='第 '+job.chapter_number+' 話'
-          const count=job.problems?.length??0
-          const open=expanded.has(job.id)
-          return <article key={job.id} className="job">
-            <div className="job-name"><b>{name}{sheets&&' · 第 '+job.positions?.join('、')+' 頁'}</b>
-              <JobState job={job} stale={stale}/>
-              {job.dialogue_model&&job.dialogue_model!=='gpt-6-luna'&&<small>{dialogueModels[job.dialogue_model]}</small>}
-              {!!job.target_page&&jobBusy(job)&&<small>第 {job.target_page} 頁</small>}
-              {!!job.total_pages&&job.reused_pages===job.total_pages&&<small>沿用譯文</small>}
-              {count>1&&<button className="job-toggle" aria-expanded={open} aria-label={name+' · '+count+' 頁待核對'}
-                onClick={()=>setExpanded(current=>{
-                  const next=new Set(current)
-                  if(next.has(job.id))next.delete(job.id)
-                  else next.add(job.id)
-                  return next
-                })}>{count} 頁待核對<ChevronDown aria-hidden="true"/></button>}
-            </div>
-            {!job.total_pages?<span className="job-unknown">等候頁數</span>:<Meter label={name+'進度'} value={progressOf([job])}/>}
-            <div className="job-actions">
-              {!sheets&&status?.premium.allowed&&(jobBusy(job)?job.canCancel!==false&&
-                <IconButton label="取消翻譯" disabled={!!pending} onClick={()=>void update(job)}><X/></IconButton>:
-                job.status!=='completed'&&(job.status!=='review'||!job.problems?.length)&&<IconButton label="重新翻譯" disabled={!!pending||!status.premium.automatic} onClick={()=>setRetry({job})}><RotateCw/></IconButton>)}
-              <IconButton label={'閱讀'+name} onClick={()=>{
-                writeLocal('translated',true)
-                go({area:'jobs',book:job.series_hid,read:job.chapter_id,imagePage:job.positions?.[0]})
-              }}><ChevronRight/></IconButton>
-            </div>
-            {!!job.error&&(job.status!=='review'||!job.problems?.length)&&<div className="job-error">{job.error}</div>}
-            {!!job.problems?.length&&(count===1||open)&&<div className="job-problems">
-              {job.problems.map(({position,reason})=><div key={position}>
-                <button className="job-jump" onClick={()=>go({area:'jobs',book:job.series_hid,read:job.chapter_id,imagePage:position})}>第 {position} 頁</button>
-                <span>{reason}</span>
-                {(job.status==='review'||job.status==='cancelled')&&job.canCancel&&status?.premium.allowed&&
-                  <button className="quiet" aria-label={name+'重試第 '+position+' 頁'} disabled={!!pending||!status.premium.automatic}
-                    onClick={()=>setRetry({job,page:position})}><RotateCw/>重試此頁</button>}
-              </div>)}
-            </div>}
-          </article>
-        })}
-      </section>
+        </section>
+        <section id={panel} className="job-detail" aria-label={title+'翻譯紀錄'} hidden={!open}>
+          {open&&<>
+            {groups.length>1&&<h3>{title}</h3>}
+            {!!rows.length&&<div className="job-chapters">{rows.slice(0,limit).map(j=>chapter(j,showSource))}</div>}
+            {rows.length>limit&&<button className="more" onClick={()=>setLimit(v=>v+60)}>顯示更多章節</button>}
+            {!!corrections.length&&(rows.length?<details className="job-edits">
+              <summary>選頁校訂（{corrections.length}）<ChevronDown aria-hidden="true"/></summary>
+              <div className="job-chapters">{corrections.map(j=>chapter(j,showSource))}</div>
+            </details>:<div className="job-chapters">{corrections.map(j=>chapter(j,showSource))}</div>)}
+          </>}
+        </section>
+      </Fragment>
     })}</div>
-    {limit<filtered.reduce((n,g)=>n+g.visible.length,0)&&<button className="more" onClick={()=>setLimit(v=>v+30)}>顯示更多紀錄</button>}
     {retry&&<Dialog title={retry.page?'重試此頁':'重新翻譯'} close={()=>setRetry(undefined)} busy={!!pending}>
-      <h3>{retry.job.series_title} · 第 {retry.job.chapter_number} 話</h3>
+      <h3>{retry.job.series_title} · 第 {retry.job.chapter_number} 話{retry.job.group&&' · '+sourceLabel(retry.job.group)}</h3>
       <p>{retry.page?'只翻譯第 '+retry.page+' 頁。':retry.job.retranslate?'重新翻譯整話，通過校對後才會取代現有譯文。':'只翻譯未完成的頁面。'}會使用 GPT API 額度。</p>
       <div className="dialog-actions"><button className="secondary" disabled={!!pending} onClick={()=>setRetry(undefined)}>取消</button>
         <button className="primary" disabled={!!pending} onClick={()=>void update(retry.job,retry.page)}>{retry.page?'重試此頁':'重新翻譯'}</button></div>

@@ -189,6 +189,22 @@ export class Books {
     return { progress, saved: entry ? !!entry.saved : !!this.store.getSeries(hid), details: JSON.parse(entry?.details || '{}') as Partial<SourceSeries> }
   }
 
+  // Read only catalogues for visible jobs, once per series. Historical
+  // releases need their own ID, even when the chapter numbers match.
+  withJobDetails<T extends {series_hid:string;chapter_id:number}>(jobs:T[]) {
+    if(!jobs.length)return []
+    const ids=[...new Set(jobs.map(j=>j.series_hid))]
+    const rows=this.store.db.prepare(`SELECT hid, poster_url, json_extract(catalogue,'$.groups') AS groups,
+      json_extract(details,'$.poster.medium') AS medium
+      FROM series LEFT JOIN book_state USING(hid) WHERE hid IN (SELECT value FROM json_each(?))`)
+      .all(JSON.stringify(ids)) as {hid:string;poster_url:string;medium:string|null;groups:string|null}[]
+    const books=new Map(rows.map(r=>[r.hid,{...r,groups:JSON.parse(r.groups||'{}') as Progress['groups']}]))
+    return jobs.map(j=>{
+      const book=books.get(j.series_hid)
+      return {...j,group:book?.groups?.[j.chapter_id],poster_url:book?.poster_url,poster_medium:book?.medium??undefined}
+    })
+  }
+
   info(hid: string) {
     const row = this.store.getSeries(hid)
     if (!row) return

@@ -537,7 +537,8 @@ app.get('/transcomic/api/jobs', (request, response) => {
   const items=[...chapters,...adopted,...sheets].sort((a,b)=>Number(busy(b))-Number(busy(a)) ||
     (busy(a)?a.created_at.localeCompare(b.created_at):b.created_at.localeCompare(a.created_at)))
   const active=items.filter(busy).length
-  response.json({active,items:(full?items:items.slice(0,Math.max(160,active))).map(j=>({...j,series_title:chinese.label(j.series_hid,j.series_title)}))})
+  const visible=books.withJobDetails(full?items:items.slice(0,Math.max(160,active)))
+  response.json({active,items:visible.map(j=>({...j,series_title:chinese.label(j.series_hid,j.series_title)}))})
 })
 
 app.post('/transcomic/api/jobs/:id/cancel', (request, response) => {

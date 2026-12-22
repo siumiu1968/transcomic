@@ -42,7 +42,7 @@
 .tc .page-counter{padding:7px 14px;min-width:78px}
 .tc .dialog header .ico{margin-right:0;width:36px;height:36px}
 .dialog-actions>.primary{min-width:126px}
-.tc .quiet:not(.sort,.see-all),.tc .job-title button,.tc .notice button,.tc .saved-note button{
+.tc .quiet:not(.sort,.see-all),.tc .notice button,.tc .saved-note button{
   color:var(--active);text-decoration:none;border-radius:12px
 }
 .tc .selection-line .quiet{padding-inline:12px;background:var(--tint);border-radius:999px}

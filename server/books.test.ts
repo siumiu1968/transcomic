@@ -90,6 +90,22 @@ test('the first grouped import reindexes legacy pages but keeps their chapter da
   assert.ok(last.editions.every(c=>c.group==='Harbour'))
 })
 
+test('job sources follow the exact saved edition and only decorate the given account rows',t=>{
+  const {books}=setup(t)
+  const data=makePage(1,2)
+  const poster={large:'https://comix.li/images/covers/a.jpg',medium:'https://comix.li/images/covers/m.jpg'}
+  data.series={...series,poster}
+  data.chapters[0].group='Harbour'
+  data.chapters.push(parseChapter(series.hid,{href:'/title/ab12-harbour/202-chapter-3',group:'Moon'})!)
+  books.record(data)
+  const job={series_hid:series.hid,chapter_id:202,id:'shared-202'}
+  assert.deepEqual(books.withJobDetails([]),[])
+  assert.deepEqual(books.withJobDetails([job]),[{...job,group:'Moon',poster_url:poster.large,poster_medium:poster.medium}])
+  const rows=books.withJobDetails([job,{...job,chapter_id:201},{...job,series_hid:'other'},{...job,chapter_id:203}])
+  assert.equal(rows[2].poster_url,undefined)
+  assert.deepEqual(rows.map(j=>j.group),['Moon','Harbour',undefined,undefined])
+})
+
 test('legacy library entries stay saved, duplicate chapters prefer completed translations',t=>{
   const {store,books}=setup(t)
   store.upsertSeries(series)

@@ -111,7 +111,10 @@ test('series progress weights pages, counts the newest retry once, and preserves
   const running=job(2,19,28,'running'),done=job(1,34,34,'completed')
   const groups=groupJobs([running,done,job(3,0,28,'queued'),job(2,18,28,'failed'),
     {...done,engine:'image',positions:[1]}, {...done,series_hid:'another'}])
-  assert.equal(groups.length,3)
+  assert.equal(groups.length,2)
+  assert.equal(groups[0].corrections.length,1)
+  assert.equal(groups[0].rows.length,3)
+  assert.deepEqual(groups[0].rows.map(j=>j.chapter_number),[1,2,3])
   assert.deepEqual(groups[0].summary,{completed:1,total:90,done:53,percent:59,unit:'頁'})
   assert.equal(progressOf([running]).percent,68)
   assert.equal(progressOf([job(1,28,28,'review')]).percent,99)
@@ -123,6 +126,41 @@ test('series progress weights pages, counts the newest retry once, and preserves
   assert.equal(progressOf([job(1,96,97,'review'),job(2,104,106,'running'),...waiting]).percent,4)
   assert.equal(progressOf(waiting).percent,0)
   assert.equal(progressOf([done,job(2,28,28,'completed'),job(3,28,28,'completed')]).percent,100)
+})
+
+test('a cover groups releases by series ID and scopes chapter links, corrections and progress by source',async()=>{
+  const {groupJobs}=await import('./workbench')
+  const a:import('./types').Job={
+    id:'a',series_hid:'one',series_title:'A',engine:'gpt',chapter_number:1,chapter_id:10,group:'A',
+    current_page:20,total_pages:20,status:'completed',model:'gpt',error:'',created_at:'',
+  }
+  const b={...a,id:'b',chapter_id:11,group:'B',status:'running' as const,current_page:5,total_pages:40}
+  const edit={...a,id:'c',engine:'image' as const,positions:[3],current_page:1,total_pages:1}
+  const items=[b,a,edit,{...b,id:'old',status:'failed' as const},{...a,series_hid:'two'}]
+  const all=groupJobs(items)
+  assert.equal(all.length,2)
+  assert.deepEqual(all[0].sources,['A','B'])
+  assert.equal(all[0].versions,true)
+  assert.equal(all[0].summary.total,60)
+  assert.equal(all[0].summary.done,25)
+  assert.equal(all[0].failed,0)
+  const picked=new Map([['one','B']])
+  const [first,second]=groupJobs(items,'all',picked)
+  assert.deepEqual(first.rows.map(j=>j.chapter_id),[11])
+  assert.equal(first.corrections.length,0)
+  assert.equal(first.summary.percent,13)
+  assert.equal(first.summary.total,40)
+  assert.equal(second.source,'A')
+  assert.equal(second.summary.total,20)
+  assert.equal(second.summary.percent,100)
+  const [completed]=groupJobs(items,'completed',picked)
+  assert.equal(completed.source,'')
+  assert.deepEqual(completed.rows.map(j=>j.chapter_id),[10])
+  assert.deepEqual([...completed.matchingSources],['A'])
+  assert.equal(completed.summary.percent,42)
+  assert.deepEqual(completed.corrections,[edit])
+  assert.deepEqual(groupJobs(items,'failed'),[])
+  assert.equal(groupJobs([edit,edit])[0].editCount,1)
 })
 
 const numbers=(book:Book,ascending=false)=>chapterList(book,ascending,'all','').matching.map(c=>c.number)
