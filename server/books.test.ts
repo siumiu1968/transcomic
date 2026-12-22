@@ -195,6 +195,71 @@ test('search jump goes straight to the required source pages and maintains a com
 })
 
 const catalogueOptions={key:'test',until:'period',end:Infinity,limit:null,edits:0,imageKey:'test'}
+test('filters split search pages but a shared work only needs one translation',async t=>{
+  const calls:string[]=[],translated:string[]=[]
+  const all=Array.from({length:80},(_,i)=>({...series,hid:'b'+i,title:'Harbour '+i}))
+  const {books,store}=setup(t,{search:async(q,n=1,f={})=>{
+    calls.push(q+'-'+f.types+'-'+n)
+    const hits=f.types==='manga'?all.slice(0,54):all.slice(26)
+    return {items:hits.slice((n-1)*28,n*28),meta:{total:hits.length,page:n,lastPage:2}}
+  }})
+  const c=new ChineseBooks(store,catalogueOptions,async tasks=>{
+    translated.push(...tasks.map(t=>t.hid))
+    return {books:tasks.map(t=>({title:'海港'+t.hid,synopsis:''})),input:2,output:3}
+  })
+  const a={types:'manga',genres_in:'7,6'},b={types:'manhwa'}
+  const run=(f:typeof b)=>books.results('C',1,false,false,f)
+  const [first,second,same]=await Promise.all([run(a),run(b),run({...a,genres_in:'6,7'})])
+  assert.deepEqual(first.items,same.items)
+  assert.equal(second.items[0].hid,'b26')
+  c.pretranslate('C',first,books,a)
+  c.pretranslate('C',second,books,b)
+  await c.idle()
+  assert.deepEqual(calls.sort(),['C-manga-1','C-manga-2','C-manhwa-1','C-manhwa-2'])
+  assert.equal(translated.length,80)
+  assert.equal(new Set(translated).size,80)
+  assert.deepEqual((await books.results('C',2,false,false,a)).items,all.slice(24,48))
+  assert.deepEqual((await books.results('C',2,false,false,b)).items,all.slice(50,74))
+  assert.equal(calls.length,4)
+})
+
+test('category-only browsing translates the visible results without scanning the whole catalogue',async t=>{
+  let calls=0,translated=0
+  const {books,store}=setup(t,{search:async()=>{
+    calls++
+    return {items:Array.from({length:28},(_,i)=>({...series,hid:'z'+i})),meta:{page:1,total:5000}}
+  }})
+  const c=new ChineseBooks(store,catalogueOptions,async tasks=>{
+    translated+=tasks.length
+    return {books:tasks.map(()=>({title:'海港',synopsis:''})),input:1,output:2}
+  })
+  const filters={types:'manga'}
+  c.pretranslate('',await books.results('',1,false,false,filters),books,filters)
+  await c.idle()
+  assert.equal(calls,1)
+  assert.equal(translated,24)
+})
+
+test('offline results respect selected ratings and never silently discard filters',async t=>{
+  let online=true
+  const {books,store}=setup(t,{
+    search:async()=>{
+      if(!online)throw Error('offline')
+      return {items:[{...series,contentRating:'erotica'}],meta:{page:1,total:1}}
+    },
+    book:async()=>({...makePage(1),series:{...series,contentRating:'erotica'}}),
+  })
+  const f={content_rating:'erotica'}
+  await books.load(series.hid)
+  await books.search('Harbour',1,false,f)
+  online=false
+  assert.equal((await books.search('Harbour',1,true,f)).cached,true)
+  await assert.rejects(books.search('Harbour',1),/offline/)
+  store.upsertSeries({...series,hid:'ac45'})
+  assert.deepEqual((await books.search('Harbour',1)).items.map(x=>x.hid),['ac45'])
+  await assert.rejects(books.search('Harbour',1,false,{types:'manga'}),/offline/)
+})
+
 test('page one alone translates all 12 result screens, including the source overflow, and reuses work across keywords and restarts',async t=>{
   const requests:string[]=[],translated:string[]=[]
   const titles=Array.from({length:267},(_,i)=>({...series,hid:'id'+i,title:'ABC '+i,synopsis:i?'A traveller.':''}))

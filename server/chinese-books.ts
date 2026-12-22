@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { setImmediate } from 'node:timers/promises'
+import { filterKey, type Filters } from './filters.js'
 import type { Books } from './books.js'
 import { Converter } from 'opencc-js'
 import { validHid } from './catalog.js'
@@ -93,12 +94,15 @@ export class ChineseBooks {
   }
   // A search can outlive the page that started it. One producer fetches one
   // page per query in turn. User-visible books always lead the model queue.
-  pretranslate(query:string,results:Awaited<ReturnType<Books['results']>>,books:Books){
+  pretranslate(query:string,results:Awaited<ReturnType<Books['results']>>,books:Books,filters:Filters={}){
     if(!this.available()||results.stale)return
     for(const b of results.items)this.enqueue(b,true)
-    const key=query.toLowerCase()
+    // Category-only browsing can cover the entire catalogue. Prefetch later
+    // pages only when the reader has actually searched for a keyword.
+    if(!query.trim())return
+    const key=JSON.stringify([query.toLowerCase(),filterKey(filters)])
     if(results.meta.page!==1||results.meta.lastPage<2||this.searches.has(key))return
-    this.searches.set(key,books.searchPages(query,results.meta.total))
+    this.searches.set(key,books.searchPages(query,results.meta.total,filters))
     if(!this.scanning)this.scanning=this.scan().catch(()=>{
       this.searches.clear()
       console.warn('搜尋書目暫時未能全部載入')

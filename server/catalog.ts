@@ -1,3 +1,4 @@
+import { menus, parseFilters, ratingsFor, type Filters, type TermLabels } from './filters.js'
 import type { SourceChapter, SourceSeries } from './types.js'
 
 export const COMIX = 'https://comix.ws'
@@ -31,17 +32,18 @@ function cover(value: unknown) {
   return undefined
 }
 
-export function parseSeries(input: unknown): SourceSeries | null {
+export function parseSeries(input: unknown, ratings = ratingsFor({})): SourceSeries | null {
   if (!input || typeof input !== 'object') return null
   const data = input as Record<string, unknown>
   const hid = string(data.hid)
   const title = string(data.title, 400)
-  if (!validHid(hid) || !title || !['safe', 'suggestive'].includes(string(data.contentRating))) return null
+  const contentRating = string(data.contentRating)
+  if (!validHid(hid) || !title || !Object.hasOwn(menus.content_rating,contentRating) || !ratings.includes(contentRating)) return null
   const poster = data.poster as Record<string, unknown> | undefined
   const url = string(data.url)
   const first = string(data.firstChapterUrl), last = string(data.latestChapterUrl)
   return {
-    hid, title, url: url.startsWith('/title/' + hid + '-') && !/[?#\\]/.test(url) ? url : '/title/' + hid,
+    hid, title, contentRating, url: url.startsWith('/title/' + hid + '-') && !/[?#\\]/.test(url) ? url : '/title/' + hid,
     altTitles: list(data.altTitles), synopsis: string(data.synopsis, 3500),
     status: string(data.status), type: string(data.type), originalLanguage: string(data.originalLanguage, 12),
     poster: { medium: cover(poster?.medium), large: cover(poster?.large) },
@@ -53,11 +55,11 @@ export function parseSeries(input: unknown): SourceSeries | null {
   }
 }
 
-export function parseShelf(value: unknown): SourceSeries[] {
+export function parseShelf(value: unknown, ratings = ratingsFor({})): SourceSeries[] {
   if (!Array.isArray(value)) throw new Error('Comix 暫時未能提供作品清單')
   const items = new Map<string, SourceSeries>()
   for (const row of value) {
-    const item = parseSeries(row)
+    const item = parseSeries(row,ratings)
     if (item && !items.has(item.hid)) items.set(item.hid, item)
   }
   return [...items.values()]
@@ -94,6 +96,7 @@ export interface BookPage {
 }
 export interface Discover { trending: SourceSeries[]; updates: SourceSeries[]; newTitles: SourceSeries[] }
 export interface SearchPage {
+  labels?: TermLabels
   items: SourceSeries[]
   meta: { page?: number; lastPage?: number; total?: number; hasNext?: boolean }
 }
@@ -111,7 +114,14 @@ export function discoverFrom(queries: Record<string, unknown>): Discover {
   return result
 }
 
-export function browsePath(query: string, page: number) {
-  const params = new URLSearchParams({ q: query.trim(), sort: 'relevance:desc', page: String(page) })
+export function browsePath(query: string, page: number, filters:Filters={}) {
+  const values=parseFilters(filters)
+  const params=new URLSearchParams()
+  if(query.trim())params.set('q',query.trim())
+  if(query.trim()&&!values.sort)params.set('sort','relevance:desc')
+  // The Browse UI uses the absence of sort for latest chapter updates.
+  if(values.sort==='chapter_updated_at:desc')delete values.sort
+  for(const [key,value] of Object.entries(values))params.set(key,value)
+  params.set('page',String(page))
   return '/browse?' + params.toString()
 }

@@ -17,7 +17,7 @@ interface Props { hid: string; preview?: { title: string; url?: string }; go: Go
 function relativeLabel(route:Route) {
   if(route.area==='library')return '我的書庫'
   if(route.area==='jobs')return '翻譯進度'
-  return route.q?'搜尋結果':'探索'
+  return route.q||Object.keys(route.filters??{}).length?'搜尋結果':'探索'
 }
 export function BookView({ hid, preview, go, route, status, jobs, refresh, notify }:Props) {
   const [book,setBook]=useState<Book>()
@@ -33,13 +33,13 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   const [saving,setSaving]=useState(false)
   const [showCount,setShowCount]=useState(chapterBatch)
   const active=useRef<AbortController | null>(null)
-  const retry=useRef<FetchOptions>({})
+  const [retry,setRetry]=useState<FetchOptions>()
   const fetchBook=useCallback(async (options:FetchOptions={})=>{
-    retry.current=options
+    let pending=options
     active.current?.abort()
     const controller = active.current = new AbortController()
     const init={signal:controller.signal}
-    setLoading(true);setError('')
+    setLoading(true);setError('');setRetry(undefined)
     try {
       const load=async(page:number)=>{
         controller.signal.throwIfAborted()
@@ -68,12 +68,12 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
       if(view.query?.trim())return
       const follow=async(page:number)=>{
         const next=await load(page)
-        retry.current={more:next,view}
+        pending={more:next,view}
         return next
       }
-      retry.current={more:current,view}
+      pending={more:current,view}
       await moreChapters(current,view.ascending,view.filter,view.goal,follow)
-    } catch(e){if(!controller.signal.aborted)setError(errorText(e))}
+    } catch(e){if(!controller.signal.aborted){setRetry(pending);setError(errorText(e))}}
     finally{if(!controller.signal.aborted)setLoading(false)}
   },[hid])
   useEffect(()=>{
@@ -122,7 +122,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   const toggleSaved=async()=>{
     if(!book||saving)return
     try{
-      setSaving(true)
+      setSaving(true);setRetry(undefined);setError('')
       await api('/library/'+hid,{method:book.saved?'DELETE':'POST'})
       setBook(prev=>prev?{...prev,saved:!book.saved}:prev)
       notify(book.saved?'已移出書庫，閱讀進度及譯圖會保留。':'已加入書庫')
@@ -146,7 +146,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
     setPicked(prev=>{const next=new Set(prev);if(next.has(c.id))next.delete(c.id);else next.add(c.id);return next})
   }
   return <>
-    <div className="detail-back"><Back go={back} label={relativeLabel(route)}/>{book&&<a className="source-link" href={'https://comix.ws/title/'+hid} target="_blank" rel="noreferrer">Comix <ExternalLink/></a>}</div>
+    <div className="detail-back"><Back go={back} label={relativeLabel(route)}/>{(book||error)&&<a className="source-link" href={'https://comix.ws/title/'+hid} target="_blank" rel="noreferrer">Comix <ExternalLink/></a>}</div>
     {(s || preview) && <div className="detail">
       <Cover backdrop title={s?.title??preview!.title} url={d?.poster?.large??s?.poster_url??preview?.url}
         alternate={d?.poster?.medium??preview?.url??s?.poster_url} thumbnail={preview?.url} eager/>
@@ -179,7 +179,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
           <button className="quiet sort" aria-label="章節排序" aria-pressed={ascending} onClick={sort}><ArrowDownUp/>{ascending?'最早':'最新'}</button>
         </div>
       </div>
-      {error&&!retry.current.more && <Message retry={()=>void fetchBook(retry.current)}>{error}</Message>}
+      {error&&!retry?.more && <Message retry={()=>retry?void fetchBook(retry):void toggleSaved()}>{error}</Message>}
       {selecting && <div className="selection-line"><button className="quiet" onClick={()=>setPicked(new Set(matching.filter(c=>!isBusy(c)&&!translatedChapter(c)).map(c=>c.id)))}>選取符合條件的未譯章節</button><button className="quiet" onClick={()=>setPicked(new Set())}>清除</button></div>}
       {fetchNumber && <button className="more" disabled={loading} onClick={()=>void fetchBook({number:queryNumber})}>{loading?'搜尋中…':'在 Comix 搜尋第 '+queryNumber+' 話'}</button>}
       {!listed.length&&!fetchNumber&&!loading&&!error&&!nextPage && <div className="empty"><p>{!chapters.length?'目前未有章節。':'沒有符合條件的章節。'}</p></div>}
@@ -195,7 +195,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
           c.status!=='ready' && <span className={'status '+c.status}>{statusLabel(c.status)}</span>}
         {!selecting&&<ChevronRight/>}
       </button>)}</div>
-      {error&&retry.current.more ? <Message retry={()=>void fetchBook(retry.current)}>{error}</Message> :
+      {error&&retry?.more ? <Message retry={()=>void fetchBook(retry)}>{error}</Message> :
       (matching.length>showCount||nextPage!==null)&&<button disabled={loading} className="more"
         onClick={loadMore}>
         {loading?'載入目錄中…':'載入更多章節'}

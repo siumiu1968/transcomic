@@ -1,3 +1,4 @@
+import { filterKey, readFilters } from '../server/filters'
 import type { Mark, Route, Series } from './types'
 const base = '/transcomic/api'
 
@@ -67,6 +68,7 @@ export function parseRoute(): Route {
   return {
     area: area === 'library' || area === 'jobs' ? area : 'explore',
     q: p.get('q')?.slice(0, 100).trim() || undefined,
+    filters: readFilters(p),
     page: Math.max(1, Math.min(1000, Math.trunc(Number(p.get('page'))) || 1)),
     book: /^[a-z0-9]{2,24}$/.test(p.get('book') || '') ? p.get('book')! : undefined,
     read: /^\d{1,14}$/.test(p.get('read') || '') ? Number(p.get('read')) : undefined,
@@ -80,6 +82,7 @@ export function hrefFor(route: Route) {
   const p = url.searchParams
   if (route.area !== 'explore') p.set('view',route.area)
   if (route.q) p.set('q',route.q)
+  if (route.filters) new URLSearchParams(filterKey(route.filters)).forEach((v,k)=>p.set(k,v))
   if (route.page && route.page > 1) p.set('page',String(route.page))
   if (route.book) p.set('book',route.book)
   if (route.read) p.set('read',String(route.read))

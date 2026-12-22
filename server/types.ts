@@ -1,6 +1,7 @@
 export type TranslationMode = 'fast' | 'balanced' | 'quality'
 
 export interface SourceSeries {
+  contentRating?: string
   hid: string
   title: string
   altTitles: string[]
