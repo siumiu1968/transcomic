@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { androidTapStep, captureAnchor, observeStrip, readingWindow, restoreAnchor, translatedPage } from './reading.ts'
+import { androidTapStep, captureAnchor, observeStrip, pinchPoints, pinchScale, readingWindow, restoreAnchor, translatedPage } from './reading.ts'
 
 test('Android strips advance vertically, regardless of horizontal reading order',()=>{
   for(const rtl of [true,false]){
@@ -26,6 +26,42 @@ test('Android taps never turn a page while zoomed in',()=>{
   for(const layout of ['long','single','double'] as const){
     for(const at of [.1,.9])assert.equal(androidTapStep(layout,true,2,at,at),0)
   }
+})
+
+test('pinching uses the midpoint regardless of touch order and ignores other finger counts',()=>{
+  const a={clientX:15,clientY:40},b={clientX:45,clientY:80}
+  assert.deepEqual(pinchPoints([a,b]),{x:30,y:60,distance:50})
+  assert.deepEqual(pinchPoints([b,a]),pinchPoints([a,b]))
+  for(const touches of [[],[a],[a,b,a]])assert.equal(pinchPoints(touches),undefined)
+})
+
+test('pinching returns to fit and respects an explicit smaller zoom',()=>{
+  assert.equal(pinchScale(1,40,66),1.65)
+  assert.equal(pinchScale(1.5,50,100),2)
+  assert.equal(pinchScale(2,80,20),1)
+  assert.equal(pinchScale(2,80,40.5),1)
+  assert.equal(pinchScale(.7,80,20),.7)
+  assert.equal(pinchScale(1.3,0,30),1.3)
+})
+
+test('a point on a scrolled page stays under the fingers as they spread and move',()=>{
+  let factor=1,left=-20,top=-750
+  const image={getBoundingClientRect:()=>({left,top,width:400*factor,height:2000*factor})}
+  const view={
+    classList:{contains:()=>true},clientWidth:400,clientHeight:750,
+    getBoundingClientRect:()=>({top:12,left:8}),
+    querySelector:()=>({querySelector:()=>image}),
+    scrollBy:(delta:{top:number;left:number})=>{left-=delta.left;top-=delta.top}
+  } as unknown as HTMLElement
+  const anchor=captureAnchor(view,3,{x:240,y:340})
+  assert.ok(anchor)
+  const u=anchor.u,v=anchor.v
+  factor=2
+  anchor.x=(200-8)/400
+  anchor.y=(380-12)/750
+  restoreAnchor(view,anchor)
+  assert.equal(left+800*u,200)
+  assert.equal(top+4000*v,380)
 })
 
 test('a strip loads all visible pages plus neighbours, even after a distant jump',t=>{

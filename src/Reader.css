@@ -177,8 +177,8 @@
 .reader.android .translation :is(h3,p){overflow-wrap:anywhere}
 .reader.android .reader-footer{gap:4px}
 .reader.android .reader-footer input{flex:1 1 44px;min-width:44px}
-.reader.android .reader-body{padding-block:var(--bar-height);scroll-padding-block:var(--bar-height);touch-action:manipulation}
-.reader.android :is(.single,.double):not(.zoomed){touch-action:pan-y pinch-zoom}
+.reader.android .reader-body{padding-block:var(--bar-height);scroll-padding-block:var(--bar-height);touch-action:pan-x pan-y}
+.reader.android :is(.single,.double):not(.zoomed){touch-action:pan-y}
 .reader.android.immersive :is(.single,.double){padding-block:0;scroll-padding-block:0}
 .reader.android .end{flex-wrap:wrap;gap:12px}
 @media(max-width:380px){
