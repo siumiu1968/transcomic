@@ -76,6 +76,10 @@ export function parseRoute(): Route {
     imagePage: p.has('read') && /^\d{1,5}$/.test(p.get('image') || '') ? Number(p.get('image')) : undefined,
   }
 }
+export function searchParams({q='',page=1,filters}:Route) {
+  const options=filterKey(filters)
+  return new URLSearchParams({q,page:String(page)}).toString()+(options?'&'+options:'')
+}
 export function hrefFor(route: Route) {
   const url = new URL(location.href)
   url.search = ''

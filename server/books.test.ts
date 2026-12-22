@@ -223,6 +223,38 @@ test('filters split search pages but a shared work only needs one translation',a
   assert.equal(calls.length,4)
 })
 
+test('a filtered result opens its saved synopsis across a page boundary, without making up a book or calling the source again',async t=>{
+  let calls=0
+  const titles=Array.from({length:63},(_,i)=>({...series,hid:'b'+i,title:'Harbour '+i,synopsis:'A traveller at night.'}))
+  const {books,store}=setup(t,{search:async(_q,n=1)=>{
+    calls++
+    return {items:titles.slice((n-1)*28,n*28),meta:{total:63,page:n,lastPage:3}}
+  },book:async()=>{throw Error('Comix 暫時拒絕連線（403）')}})
+  const filters={types:'manhwa',content_rating:'erotica',authors:'51'}
+  await books.results('C',2,false,false,filters)
+  const c=new ChineseBooks(store,catalogueOptions,async tasks=>({
+    books:tasks.map(()=>({title:'海港',synopsis:'旅人在夜裡來到港口。'})),input:3,output:3,
+  }))
+  c.pretranslate('C',await books.results('C',2,false,false,filters),books,filters)
+  await c.idle()
+  await assert.rejects(books.load('b28'),/403/)
+  assert.equal(books.preview('b23','c',2,filters),undefined)
+  assert.equal(books.preview('b24','c',2,filters)?.title,'Harbour 24')
+  assert.equal(books.preview('b27','c',2,filters)?.title,'Harbour 27')
+  assert.equal(books.preview('b47','c',2,filters)?.title,'Harbour 47')
+  assert.equal(books.preview('b48','c',2,filters),undefined)
+  const preview=books.preview('b28','C',2,filters)!
+  assert.equal(preview.title,'Harbour 28')
+  assert.equal(c.card(preview,true).synopsis,'旅人在夜裡來到港口。')
+  assert.equal(books.preview('b28','C',2,{}),undefined)
+  assert.equal(books.preview('b28','C',1,filters),undefined)
+  assert.equal(books.preview('b28','different',2,filters),undefined)
+  assert.equal(books.preview('b28','C',0,filters),undefined)
+  assert.equal(books.info('b28'),undefined)
+  assert.equal(c.pending('b28'),false)
+  assert.equal(calls,2)
+})
+
 test('category-only browsing translates the visible results without scanning the whole catalogue',async t=>{
   let calls=0,translated=0
   const {books,store}=setup(t,{search:async()=>{

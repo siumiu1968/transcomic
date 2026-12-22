@@ -79,6 +79,25 @@ export class Books {
     })
   }
 
+  // The detail page may load before the chapter endpoint is available.
+  // Reuse only the two source pages behind the requested result grid. A
+  // search card is not a recorded book and must never invent a chapter.
+  preview(hid:string,query:string,page:number,filters:Filters) {
+    if(!validHid(hid)||!Number.isInteger(page)||page<1||page>1000)return
+    if(!query&&!filterKey(filters)){
+      const shelf=this.read<Shelf>('discover')
+      return shelf&&[...shelf.trending,...shelf.updates,...shelf.newTitles].find(b=>b.hid===hid)
+    }
+    const offset=(page-1)*24
+    const first=Math.floor(offset/28)+1,last=Math.floor((offset+23)/28)+1
+    for(let n=first;n<=last;n++){
+      const results=this.read<Search>(searchKey(query,n,filters))
+      const start=offset-(n-1)*28
+      const found=results?.items.slice(Math.max(0,start),start+24).find(b=>b.hid===hid)
+      if(found)return found
+    }
+  }
+
   // A Comix search page holds 28 titles. Preserve absolute offsets, including
   // direct links, without fetching every page between the first and the target.
   async results(query:string, page:number, fresh=false, snapshot=false, filters:Filters={}) {

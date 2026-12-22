@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { hrefFor, parseRoute } from './api'
+import { hrefFor, parseRoute, searchParams } from './api'
 import { seriesStatusLabel } from './workbench'
 
 test('a shared search link keeps the applied filters through a book and back to the same page',t=>{
@@ -13,6 +13,8 @@ test('a shared search link keeps the applied filters through a book and back to 
   const link=hrefFor(route)
   location.href=new URL(hrefFor({...route,book:'abc12',read:41,imagePage:4}),location).href
   assert.equal(hrefFor({...parseRoute(),book:undefined,read:undefined}),link)
+  assert.equal(searchParams(parseRoute()),searchParams(route))
+  assert.equal(searchParams(route),'q=summer&page=5&types=manhwa&genres_in=6%2C27&genres_ex=23&authors=51')
   assert.equal(hrefFor({area:'explore'}),'/transcomic/')
   location.href=new URL(hrefFor({area:'explore',filters:{types:'manga'}}),location).href
   assert.equal(parseRoute().q,undefined)
