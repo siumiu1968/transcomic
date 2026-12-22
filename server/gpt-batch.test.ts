@@ -481,3 +481,14 @@ test('the queue can ramp to ten chapters, while all model work shares the config
   assert.equal(jobs.filter(j=>j.status==='completed').length,44)
   assert.equal(store.db.prepare('SELECT COUNT(*) n FROM gpt_requests').get()!.n,44*4)
 })
+
+test('queued chapters restored from a descending catalogue restart in reading order',async t=>{
+  const {store,batch,config,images,dir,sourcePages,model}=await setup(t,{blank:true})
+  await batch.stop()
+  store.db.exec("INSERT INTO gpt_jobs(id,chapter_id,status) VALUES('three',103,'queued'),('two',102,'queued'),('one',101,'queued')")
+  const visited:number[]=[]
+  const fresh=new GptBatch(store,dir,{...sourcePages,prepare:async id=>{visited.push(id)}},images,config,model,{chapters:1,requests:1})
+  await fresh.idle()
+  assert.deepEqual(visited,[101,102,103])
+  await fresh.stop()
+})

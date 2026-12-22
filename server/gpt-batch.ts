@@ -108,7 +108,8 @@ export class GptBatch {
       UPDATE gpt_jobs SET status='queued' WHERE status='running';
     `)
     this.waiting=store.db.prepare(`SELECT j.* FROM gpt_jobs j JOIN chapters c ON j.chapter_id=c.id
-      WHERE j.status='queued' ORDER BY j.rowid`).all() as unknown as Job[]
+      WHERE j.status='queued' ORDER BY (j.target_page>0) DESC,(j.current_page>0) DESC,
+        min(j.rowid) OVER (PARTITION BY c.series_hid),c.number,j.rowid`).all() as unknown as Job[]
     for(const j of this.waiting)if(/限流|暫停存取|來源連線|服務中斷/.test(j.error))this.pauseUntil=Math.max(this.pauseUntil,j.retry_at)
     this.start()
   }
