@@ -18,6 +18,7 @@ import { presentJobError } from './queue.js'
 import { validLanguage, savedVariant } from './variants.js'
 import { cachedOriginalPath, canUsePremium, PremiumInputError, PremiumStore } from './premium.js'
 import { ImageJobs } from './image-jobs.js'
+import { inlineLettering } from './inline-lettering.js'
 import { GptBatch } from './gpt-batch.js'
 
 const app = express()
@@ -263,6 +264,12 @@ app.post('/transcomic/api/premium/jobs/:id/retry-page',(request,response)=>{
   batch.retryPage(id,request.body?.position)
   response.status(202).json({ok:true})
 })
+app.get('/transcomic/api/premium/lettering/:chapter/:position',asyncRoute(async(request,response)=>{
+  const record=batch.lettering(parseId(request.params.chapter),parseId(request.params.position),String(request.query.v??''))
+  const file=record&&cachedOriginalPath(config.dataDir,record.file||record.original||'')
+  if(!record||!file||!fs.existsSync(file)){response.status(404).end();return}
+  response.type('png').send(await inlineLettering(file,record.notes,record.dialogue))
+}))
 app.get('/transcomic/api/premium/batch/:chapter/:position',(request,response)=>{
   const file=batch.file(parseId(request.params.chapter),parseId(request.params.position),String(request.query.v??''))
   if(!file){response.status(404).end();return}
@@ -407,8 +414,7 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
     status: auto||manual?'completed':'pending',
     originalUrl,
     translatedUrl: null,
-    premiumUrl: manual??(auto&&(auto.url??originalUrl)),
-    premiumNotes: manual?undefined:auto?.notes,
+    premiumUrl: manual??(auto&&(auto.inlineUrl??auto.url??originalUrl)),
   }})
   const premiumBusy=!!translated&&batch.busy(chapterId)
   const count=automatic?.size??0

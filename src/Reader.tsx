@@ -2,7 +2,7 @@ import { editionRows, readingSequence } from './workbench'
 import { existingTranslations } from './translationSources'
 import { ChromeImport } from './ChromeImport'
 import { PageDirectory } from './PageDirectory'
-import { captureAnchor, readingWindow, restoreAnchor, translatedPage, type Anchor, type NotesMode } from './reading'
+import { captureAnchor, readingWindow, restoreAnchor, translatedPage, type Anchor } from './reading'
 import { GlassSelect } from './GlassSelect'
 import { useChinese } from './useChinese'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
@@ -23,17 +23,13 @@ function PageImage({page,translated,enabled,advance,onRead,onMissing}:{onMissing
   const show=translated && !!page.translatedUrl
   const url=show?page.translatedUrl!:page.originalUrl
   const start=enabled
-  const notes=show?page.notes:undefined
-  const caption=!!notes?.length||translated&&!show
   const ratio=(page.width||2)+' / '+(page.height||3)
-  return <figure className={'page '+state+(caption?' annotated':'')} data-index={page.position-1} style={{'--ratio':ratio} as CSSProperties}>
+  return <figure className={'page '+state} data-index={page.position-1} style={{'--ratio':ratio} as CSSProperties}>
     {start && <img src={url+(retry?(url.includes('?')?'&':'?')+'retry='+retry:'')} alt={'第 '+page.position+' 頁'+(show?'譯文':'原文')} width={page.width||undefined} height={page.height||undefined} decoding="async" draggable="false"
       onLoad={()=>{setState('ready');onRead?.()}} onError={()=>{setState('error');if(!show&&url.includes('/source-image?'))onMissing()}} onClick={advance}/>}
     {state==='loading' && enabled && <div className="page-state"><LoaderCircle className="spin"/>第 {page.position} 頁</div>}
     {state==='error' && <div className="page-state" role="status"><ImageOff/><span>第 {page.position} 頁未能載入</span><button className="secondary" onClick={()=>{setState('loading');setRetry(Date.now())}}>重試</button></div>}
-    {caption&&<figcaption className="page-notes">
-      {!show?'這頁只有原文':notes?.map((n,i)=><span key={i}><b>{n.position}</b><span>{n.translation}</span></span>)}
-    </figcaption>}
+    {translated&&!show&&<figcaption className="original-only">這頁只有原文</figcaption>}
   </figure>
 }
 
@@ -49,7 +45,6 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const [layout,setLayout]=useState<Layout>(()=>readLocal<Layout>('layout','long'))
   const [rtl,setRtl]=useState(()=>readLocal('rtl',true))
   const [translated,setTranslated]=useState(()=>readLocal('translated',true))
-  const [notesMode,setNotesMode]=useState(()=>readLocal<NotesMode>('notesMode','auto'))
   const [zoom,setZoom]=useState(1)
   const [current,setCurrent]=useState(()=>Math.max(0,(route.imagePage??readingMarks().find(m=>m.id===chapterId)?.page??1)-1))
   const [requestedModal,setModal]=useState<Modal>(route.imagePage?'studio':'')
@@ -172,7 +167,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     observer.observe(viewport)
     document.addEventListener('visibilitychange',restore)
     return()=>{observer.disconnect();document.removeEventListener('visibilitychange',restore)}
-  },[zoom,clean,layout,showTranslation,notesMode,data,pageCount,rtl,modal])
+  },[zoom,clean,layout,showTranslation,data,pageCount,rtl,modal])
   useEffect(()=>{
     const viewport=view.current
     // Scroll and focus restoration behind a dialog must not overwrite a saved place.
@@ -249,10 +244,8 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     </div>
   </div>
   const visible=(layout==='long'?data.pages:data.pages.slice(spread.first,spread.after))
-    .map(p=>translatedPage(p,notesMode))
-  const currentPage=data.pages[current]
-  const textOnly=currentPage?.premiumNotes?.length&&currentPage.premiumUrl===currentPage.originalUrl
-  const translationLabel=!any?'翻譯':!showTranslation?'原文':textOnly?(notesMode==='hide'?'原文':'旁譯'):'譯圖'
+    .map(translatedPage)
+  const translationLabel=!any?'翻譯':!showTranslation?'原文':'譯圖'
   const imageDialog=()=>setModal('translation')
   const switcher=<Segments label="閱讀模式" className="mode-choices">{modes.map(([id,label,Icon])=><button key={id} title={label} aria-label={label} aria-pressed={layout===id} onClick={()=>changeMode(id)}><Icon/><span>{label}</span></button>)}</Segments>
   const zoomer=<div className="zoom"><IconButton label="縮小" disabled={zoom<=.6} onClick={()=>setZoom(z=>Math.max(.6,z-.15))}><ZoomOut/></IconButton><button className="zoom-value" aria-label="重設縮放" onClick={()=>setZoom(1)}>{Math.round(zoom*100)}%</button><IconButton label="放大" disabled={zoom>=2} onClick={()=>setZoom(z=>Math.min(2,z+.15))}><ZoomIn/></IconButton></div>
@@ -316,14 +309,6 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
       <div className="form-row">閱讀模式{switcher}</div>
       <div className="form-row">縮放{zoomer}</div>
       {layout!=='long'&&<div className="form-row">翻頁方向<GlassSelect label="翻頁方向" value={rtl?'rtl':'ltr'} onChange={v=>{setRtl(v==='rtl');writeLocal('rtl',v==='rtl')}}><option value="rtl">從右至左</option><option value="ltr">從左至右</option></GlassSelect></div>}
-      {status?.premium.allowed&&<div className="form-row">頁底旁譯<GlassSelect label="頁底旁譯" value={notesMode} onChange={value=>{
-        if(view.current)anchor.current=captureAnchor(view.current,current)
-        setNotesMode(value as NotesMode);writeLocal('notesMode',value)
-      }}>
-        <option value="auto">只在沒有譯圖時顯示</option>
-        <option value="show">全部顯示</option>
-        <option value="hide">全部隱藏</option>
-      </GlassSelect></div>}
       {status?.premium.allowed&&!imageFailure&&<ChromeImport chapter={chapterId} retry={()=>{setModal('');retrySource()}} message=""/>}
       <div className="sheet-actions"><button className="secondary" onClick={()=>{setReload(v=>v+1);setModal('')}}>更新譯文</button>
         {status?.premium.allowed&&<button className="secondary" onClick={imageDialog}>圖片翻譯</button>}

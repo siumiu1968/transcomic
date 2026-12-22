@@ -80,7 +80,6 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
               <JobState job={job} stale={stale}/>
               {!!job.target_page&&jobBusy(job)&&<small>第 {job.target_page} 頁</small>}
               {!!job.total_pages&&job.reused_pages===job.total_pages&&<small>沿用譯文</small>}
-              {!!job.printed&&<small>旁譯 {job.printed} 頁</small>}
               {count>1&&<button className="job-toggle" aria-expanded={open} aria-label={name+' · '+count+' 頁待核對'}
                 onClick={()=>setExpanded(current=>{
                   const next=new Set(current)

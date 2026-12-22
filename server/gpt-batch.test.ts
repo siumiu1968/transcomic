@@ -154,6 +154,9 @@ test('a declined spread uses checked text once, including when adopted or resume
   for(const n of [1,2]){
     assert.equal(pages.get(n)?.url,undefined)
     assert.deepEqual(pages.get(n)?.notes,[{source:'',position:'右上',translation:'船長，出發吧！'}])
+    assert.equal(pages.get(n)?.inlineUrl,'/transcomic/api/premium/lettering/101/'+n+'?v='+job.id)
+    assert.equal(batch.lettering(101,n,job.id)?.dialogue,1)
+    assert.equal(batch.lettering(101,n,'outdated'),undefined)
   }
   assert.deepEqual(batch.enqueue([101]).reused,[101])
   assert.equal(batch.adopted([{chapter_id:101,used_at:'2026-01-01'}])[0].printed,2)
