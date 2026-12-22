@@ -5,7 +5,7 @@ import { existingTranslations, translationPlan, translationScope, translationSel
 import { api, errorText } from './api'
 import { Dialog, Loading, Message } from './Shared'
 import { gptReady } from './workbench'
-import type { Book, Chapter, Status } from './types'
+import { dialogueModels, type Book, type Chapter, type Status } from './types'
 
 interface Props {
   title:string
@@ -39,6 +39,7 @@ export function TranslationDialog({title,name,chapters:requested,book,whole=fals
   const {skipped}=plan
   const chapters=translationSelection(plan,skip)
   const single=!whole&&plan.chapters.length===1?plan.chapters[0]:undefined
+  const [dialogueModel,setModel]=useState('gpt-6-luna')
   const [redo,setRedo]=useState(false)
   const [busy,setBusy]=useState(false)
   const [loading,setLoading]=useState(false)
@@ -94,7 +95,7 @@ export function TranslationDialog({title,name,chapters:requested,book,whole=fals
       }
       const scope=translationScope(book,whole,plan.value,chapters)
       const {jobs,reused,joined}=await api<{jobs:unknown[];reused:number[];joined:number[]}>('/premium/batch',{
-        method:'POST',body:JSON.stringify({...scope,language:'zh-Hant',retranslate,reuseOnly}),
+        method:'POST',body:JSON.stringify({...scope,language:'zh-Hant',retranslate,reuseOnly,dialogueModel}),
       })
       const count=jobs.length-joined.length
       done([count&&((retranslate?'已加入重譯 ':'已加入翻譯 ')+count+' 話'),joined.length&&('正在處理 '+joined.length+' 話'),
@@ -116,7 +117,14 @@ export function TranslationDialog({title,name,chapters:requested,book,whole=fals
       <input type="checkbox" checked={skip} disabled={busy} onChange={e=>{setSkip(e.target.checked);setRedo(false);setError('')}}/>
       <span className="check" aria-hidden="true">{skip&&<Check/>}</span>略過其他來源已有譯本的 {skipped.size} 話
     </label>}
-    <div className="form-row"><strong>GPT 圖片翻譯</strong><span>繁體中文</span></div>
+    {needsCredit&&active<chapters.length&&<>
+      <div className="form-row"><strong>判讀及翻譯</strong>
+        <GlassSelect label="判讀及翻譯模型" value={dialogueModel} disabled={busy||loading} onChange={setModel}>
+          {Object.entries(dialogueModels).map(([id,label])=><option key={id} value={id}>{label}</option>)}
+        </GlassSelect>
+      </div>
+      <p>繁體中文書面語 · Sunburst 高畫質出圖另計。每日免費額度視乎 OpenAI 專案及用量。</p>
+    </>}
     {!missing&&hasPages&&<label className="redo-option">
       <input type="checkbox" checked={redo} disabled={busy||!!active} onChange={e=>{setRedo(e.target.checked);setError('')}}/>
       <span className="check" aria-hidden="true">{redo&&<Check/>}</span>再次翻譯已經翻譯的內容

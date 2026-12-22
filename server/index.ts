@@ -249,7 +249,7 @@ app.post('/transcomic/api/premium/batch', (request,response)=>{
   if(request.body?.reuseOnly===true&&(request.body?.retranslate===true||ids.some(id=>!Number.isSafeInteger(id)||!batch.complete(id)))){
     response.status(409).json({error:'譯文已變更，請重新載入後再試。未有使用額度。'});return
   }
-  const result=batch.enqueue(ids,request.body?.retranslate===true)
+  const result=batch.enqueue(ids,request.body?.retranslate===true,request.body?.dialogueModel)
   const mine=shelf(response)
   const joined=new Set(result.joined)
   for(const job of result.jobs)mine.follow(job.id,!joined.has(job.chapter_id))

@@ -8,7 +8,8 @@ import { Store } from './db.js'
 import { PageProblem, RetryLater } from './gpt-errors.js'
 import { batchLimits, GptBatch } from './gpt-batch.js'
 import { reviewSpread, sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
-import { proofread, translatePanels, type Lettering } from './gpt-lettering.js'
+import { proofread, translatePanels, letteringPrompt, type Lettering } from './gpt-lettering.js'
+import { hasDialect, notebook } from './gpt-continuity.js'
 import { editImage, ImageContentDeclined, imageModel, imageSettings } from './image-api.js'
 import { ImageJobs } from './image-jobs.js'
 import { PremiumStore } from './premium.js'
@@ -229,11 +230,15 @@ test('no paid replays on timeout, cancellation or exhaustion, and no silent swit
 
 test('translation, proof and review constrain output to the actual batch, including a single resumed page',async()=>{
   const image=await sharp({create:{width:90,height:135,channels:3,background:'white'}}).png().toBuffer()
-  const context:StoryContext={story,number:1,terms:[]}
+  const context:StoryContext={story,number:1,terms:[],model:'gpt-5.4-mini',edges:[{side:'previous',image}]}
   for(const positions of [[6],[17,18]]){
     const originals=positions.map(position=>({position,width:90,height:135,image,blank:false}))
     const send=async(_url:unknown,init?:RequestInit)=>{
-      const {name,schema}=JSON.parse(String(init?.body)).text.format
+      const body=JSON.parse(String(init?.body))
+      const {name,schema}=body.text.format
+      assert.equal(body.model,context.model)
+      assert.match(body.instructions,/vernacular Cantonese/)
+      if(name!=='review_spread')assert.match(JSON.stringify(body.input),/referenceOnly/)
       const {minItems,maxItems,items}=schema.properties.pages
       assert.equal(minItems,positions.length)
       assert.equal(maxItems,positions.length)
@@ -496,7 +501,7 @@ test('queued chapters restored from a descending catalogue restart in reading or
   await fresh.stop()
 })
 
-test('a failed source page gives another chapter a turn immediately and never loses a later position',async t=>{
+test('a failed source page yields to another chapter and recovers once without retranslating',async t=>{
   const {store,batch,sourcePages,blank}=await setup(t,{blank:true})
   store.upsertPages(101,Array.from({length:10},(_,i)=>source(i+1)))
   const visits:number[][]=[]
@@ -520,13 +525,15 @@ test('a failed source page gives another chapter a turn immediately and never lo
   }finally{release()}
   await batch.idle()
   assert.notEqual(visits[1][0],first)
-  assert.equal(visits.length,13)
+  assert.equal(visits.length,14)
   for(const row of batch.recent(ids)){
     assert.equal(row.phase,undefined)
-    assert.equal(row.status,row.chapter_id===first?'review':'completed')
-    assert.equal(row.current_page,row.total_pages-(row.chapter_id===first?1:0))
-    assert.deepEqual(row.problems.map(p=>p.position),row.chapter_id===first?[1]:[])
-    assert.deepEqual(visits.filter(([id])=>id===row.chapter_id).map(v=>v[1]),Array.from({length:row.total_pages},(_,i)=>i+1))
+    assert.equal(row.status,'completed')
+    assert.equal(row.current_page,row.total_pages)
+    assert.deepEqual(row.problems,[])
+    const positions=visits.filter(([id])=>id===row.chapter_id).map(v=>v[1])
+    assert.equal(positions.filter(n=>n===1).length,row.chapter_id===first?2:1)
+    assert.deepEqual([...new Set(positions)],Array.from({length:row.total_pages},(_,i)=>i+1))
   }
 })
 
@@ -556,4 +563,56 @@ test('source restriction pauses readers already waiting their turn without sendi
   assert.ok(jobs.every(j=>j.status==='queued'))
   assert.ok(jobs[0].retry_at>Date.now()+290_000)
   assert.equal(batch.recent(new Map(jobs.map(j=>[j.id,true]))).filter(j=>j.phase).length,0)
+})
+
+test('per-job translation models are validated, retained and billed separately from the image model',async t=>{
+  const {store,batch,log}=await setup(t)
+  for(const id of ['other','gpt-image-2.6-sunburst',null,0,{}])assert.throws(()=>batch.enqueue([101],false,id))
+  const a=batch.enqueue([101],false,'gpt-5.4-mini').jobs[0]
+  const b=batch.enqueue([102],false,'gpt-5.4').jobs[0]
+  assert.equal(batch.enqueue([101],false,'gpt-5.4').jobs[0].dialogue_model,'gpt-5.4-mini')
+  await batch.idle()
+  for(const j of [a,b]){
+    assert.equal(j.status,'completed')
+    const recorded=store.db.prepare('SELECT DISTINCT model FROM gpt_requests WHERE job_id=?').all(j.id)
+    assert.deepEqual(new Set(recorded.map(r=>r.model)),new Set([j.dialogue_model,imageModel]))
+    assert.equal(log.contexts.find(c=>c.number===j.chapter_id-100)?.model,j.dialogue_model)
+  }
+  assert.equal(batch.enqueue([103]).jobs[0].dialogue_model,'gpt-6-luna')
+  await batch.idle()
+})
+
+test('written Chinese checks preserve ordinary text and never publish a persistent dialect error',async t=>{
+  for(const line of ['唔好','佢哋','係！','幾時','我咪話咗囉','鍾意','嗰個'])assert.equal(hasDialect(line),true,line)
+  for(const line of ['很有關係','聯繫','咯噔','唔……','嗯？','係數','沒有關係。'])assert.equal(hasDialect(line),false,line)
+  const {batch,model,log,store}=await setup(t)
+  const translate=model.translate
+  model.translate=async(...args)=>{
+    const result=await translate(...args)
+    result.pages[0].lines=['上方・我哋要走了！']
+    return result
+  }
+  const j=batch.enqueue([101]).jobs[0]
+  await batch.idle()
+  assert.equal(log.edits,1)
+  assert.equal(batch.progress('captain').get(101),2)
+  assert.match(String(store.db.prepare('SELECT reason FROM gpt_problems WHERE job_id=?').get(j.id)?.reason),/粵語/)
+  assert.ok(!store.db.prepare('SELECT * FROM gpt_scripts WHERE chapter_id=101 AND position=1').get())
+})
+
+test('only supported choices enter long-term name memory, with aliases, unchanged across blank pages and later conflicts',()=>{
+  const name={number:9,position:10,anchor:'Syra',choice:'西拉',context:'城名',confirmed:true,category:'place' as const,aliases:['Seera']}
+  const {journal,recent}=notebook([{number:9,position:10,lines:['左上・前往西拉。'],journal:[name,{...name,choice:'錯誤'},
+    {...name,anchor:'no evidence',confirmed:false},{...name,anchor:'wrong position',position:11}]},
+    {number:10,position:1,lines:[]},{number:10,position:2,lines:[]}])
+  assert.deepEqual(journal,[name]);assert.deepEqual(recent,['前往西拉。'])
+  const context={story:{...story,journal:[...journal,{...name,number:10,anchor:'SYRA',choice:'小城'},
+    {...name,number:11,anchor:'Future',choice:'將來',aliases:[]}]},number:10,position:20,terms:[]}
+  const result=sceneContext(context)
+  assert.equal(result.glossary.find(([s])=>s==='Syra')?.[1],'西拉')
+  assert.equal(result.glossary.find(([s])=>s==='Seera')?.[1],'西拉')
+  assert.ok(!result.glossary.some(([,v])=>v==='將來'||v==='小城'))
+  assert.ok(!result.journal.some(([,v])=>v==='將來'||v==='小城'))
+  const prompt=letteringPrompt([{position:10,kind:'letter',lines:['左上・抵達西拉。'],effects:[]}],true,context)
+  assert.match(prompt,/Syra/);assert.doesNotMatch(prompt,/亞里|Future/)
 })

@@ -1,21 +1,23 @@
 import { randomUUID } from 'node:crypto'
+import sharp from 'sharp'
+import { hasDialect, notebook } from './gpt-continuity.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Store } from './db.js'
 import { editionTerms } from './glossary.js'
 import { identity, type ImageJobs } from './image-jobs.js'
-import { dialogueModel, editImage, imageModel, imageSettings, ImageContentDeclined } from './image-api.js'
+import { dialogueModel, translationModel, type DialogueModel, editImage, imageModel, imageSettings, ImageContentDeclined } from './image-api.js'
 import { chapterPreview, readStory, type ChapterPreview, type Story } from './gpt-story.js'
 import { letteringPrompt, translatePanels, proofread, type Lettering } from './gpt-lettering.js'
 import { inspectPage, prepareSpread, splitSpread, reviewSpread, fits, type DirectPage, type StoryContext } from './gpt-direct.js'
 import { PageProblem, RetryLater, sourcePause } from './gpt-errors.js'
-import { PremiumInputError } from './premium.js'
+import { cachedOriginalPath, PremiumInputError } from './premium.js'
 import type { PageNote, PageRow } from './types.js'
 
 type Status='queued'|'running'|'failed'|'review'|'cancelled'|'completed'
 interface Job {
   id:string;chapter_id:number;status:Status;current_page:number;total_pages:number;error:string
-  target_page:number;retry_at:number;attempts:number;
+  target_page:number;retry_at:number;attempts:number;dialogue_model:DialogueModel
   created_at:string;retranslate:number;reused_pages:number;skipped_pages:number;generated:number;printed:number
 }
 interface Saved {
@@ -98,6 +100,8 @@ export class GptBatch {
       if(!store.db.prepare("SELECT 1 FROM pragma_table_info('gpt_jobs') WHERE name=?").get(field))
         store.db.exec('ALTER TABLE gpt_jobs ADD COLUMN '+field+' INTEGER NOT NULL DEFAULT 0')
     }
+    if(!store.db.prepare("SELECT 1 FROM pragma_table_info('gpt_jobs') WHERE name='dialogue_model'").get())
+      store.db.exec(`ALTER TABLE gpt_jobs ADD COLUMN dialogue_model TEXT NOT NULL DEFAULT '${dialogueModel}'`)
     // A replacement is staged in memory. Never replace the published edition
     // with a partial one or replay an already-billed replacement on startup.
     store.db.exec(`
@@ -217,7 +221,8 @@ export class GptBatch {
     return !!this.completeRecords(id,this.store.getChapter(id)?.page_count??0)
   }
 
-  enqueue(ids:number[],retranslate=false) {
+  enqueue(ids:number[],retranslate=false,model?:unknown) {
+    const dialogue_model=translationModel(model)
     const unique=[...new Set(ids)]
     if(this.closed||!unique.length||unique.length>5000||unique.some(n=>!Number.isSafeInteger(n)||n<1||!this.store.getChapter(n)))
       throw new PremiumInputError('請核對章節後再試。')
@@ -230,13 +235,13 @@ export class GptBatch {
       const quota=this.images.status(true)
       if(!this.settings||!quota.automatic||quota.remaining===0||(quota.editsRemaining===0&&
         (replace||!this.store.db.prepare('SELECT 1 FROM gpt_drafts WHERE chapter_id=?').get(chapter))))throw new PremiumInputError('GPT 本期額度已用完或尚未啟用。')
-      fresh.push({id:randomUUID(),chapter_id:chapter,status:'queued',created_at:new Date().toISOString(),error:'',
+      fresh.push({id:randomUUID(),dialogue_model,chapter_id:chapter,status:'queued',created_at:new Date().toISOString(),error:'',
         target_page:0,retry_at:0,attempts:0,total_pages:this.store.getChapter(chapter)!.page_count,retranslate:Number(replace),current_page:0,skipped_pages:0,reused_pages:0,generated:0,printed:0})
     }
-    const insert=this.store.db.prepare("INSERT INTO gpt_jobs(id,chapter_id,status,retranslate,total_pages,created_at) VALUES(?,?,'queued',?,?,?)")
+    const insert=this.store.db.prepare("INSERT INTO gpt_jobs(id,chapter_id,status,retranslate,total_pages,created_at,dialogue_model) VALUES(?,?,'queued',?,?,?,?)")
     this.store.db.exec('BEGIN IMMEDIATE')
     try{
-      for(const j of fresh)insert.run(j.id,j.chapter_id,j.retranslate,j.total_pages,j.created_at)
+      for(const j of fresh)insert.run(j.id,j.chapter_id,j.retranslate,j.total_pages,j.created_at,j.dialogue_model)
       this.store.db.exec('COMMIT')
     }catch(e){this.store.db.exec('ROLLBACK');throw e}
     fresh.sort((a,b)=>this.store.getChapter(a.chapter_id)!.number-this.store.getChapter(b.chapter_id)!.number)
@@ -463,7 +468,7 @@ export class GptBatch {
     const opening=previews.length>0&&previews[0].number===chapters[0].number&&chapters[0].number<=1
     if(!previews.length)await read({id:c.job.chapter_id,number:c.number})
     if(!previews.length)return {summary:'',terms:[],chapters:[]}
-    const guide=await this.call(c.job,dialogueModel,key=>this.model.readStory(book.title,book.synopsis??'',previews,c.terms,key))
+    const guide=await this.call(c.job,c.job.dialogue_model,key=>this.model.readStory(book.title,book.synopsis??'',previews,c.terms,key,fetch,undefined,c.job.dialogue_model))
     this.check(c.job)
     if(opening)this.store.db.prepare('INSERT OR IGNORE INTO gpt_story(hid,content) VALUES (?,?)').run(c.hid,JSON.stringify(guide.story))
     return guide.story
@@ -471,30 +476,41 @@ export class GptBatch {
 
   // Only already translated, still current source pages can supply earlier choices.
   private before(c:Context,story:Story,position:number):StoryContext{
-    const prior=`SELECT s.content,s.source,s.chapter_id,s.position,p.source_url,p.scramble,p.width,p.height
+    const sql=`SELECT s.content,s.source,s.chapter_id,s.position,ch.number,p.source_url,p.scramble,p.width,p.height
       FROM gpt_scripts s JOIN chapters ch ON ch.id=s.chapter_id
       JOIN pages p ON p.chapter_id=s.chapter_id AND p.position=s.position
-      WHERE ch.series_hid=? AND (ch.number<? OR (ch.id=? AND s.position<?))
-    `
-    const select=(order:string)=>{
-      const rows=this.store.db.prepare(prior+order)
-        .all(c.hid,c.number,c.job.chapter_id,position) as unknown as (PageRow & {content:string;source:string})[]
-      return rows.filter(p=>p.source===identity(p)).map(p=>
-        (p.chapter_id===c.job.chapter_id&&c.revision?.scripts.get(p.position))||JSON.parse(p.content) as Lettering)
+      WHERE ch.series_hid=? AND (ch.number<? OR (ch.id=? AND s.position<?))`
+    const select=(where:string)=>this.store.db.prepare(sql+where).all(c.hid,c.number,c.job.chapter_id,position) as unknown as
+      (PageRow & {content:string;source:string;number:number})[]
+    const earlier=select(" AND json_array_length(s.content,'$.journal')>0")
+    const tail=select(" AND json_array_length(s.content,'$.lines')>0 ORDER BY ch.number DESC,s.position DESC LIMIT 12")
+    const unique=new Map(earlier.concat(tail).map(p=>[p.chapter_id+'/'+p.position,p]))
+    const history=[...unique.values()].filter(p=>p.source===identity(p)&&(!c.revision||p.chapter_id!==c.job.chapter_id))
+      .map(p=>({...JSON.parse(p.content) as Lettering,position:p.position,number:p.number}))
+    if(c.revision)for(const [n,row] of c.revision.scripts)if(n<position)history.push({...row,number:c.number})
+    const {journal,recent}=notebook(history.sort((a,b)=>a.number-b.number||a.position-b.position))
+    return {model:c.job.dialogue_model,number:c.number,terms:c.terms,story:{...story,journal:[...story.journal??[],...journal]},position,recent}
+  }
+
+  // Only a focused reread needs neighboring pixels. Never load another chapter
+  // or make a network request for these optional strips.
+  private async nearby(c:Context,position:number){
+    const edges:NonNullable<StoryContext['edges']>=[]
+    for(const row of this.store.listPages(c.job.chapter_id)){
+      if(Math.abs(row.position-position)!==1||identity(row)!==c.sources.get(row.position))continue
+      const file=cachedOriginalPath(this.root,row.original_path)
+      if(!file)continue
+      const previous=row.position<position
+      try{
+        const original=sharp(file,{limitInputPixels:40_000_000}).rotate()
+        const {width,height}= (await original.metadata()).autoOrient
+        const h=Math.min(340,Math.ceil(height*.28))
+        const image=await original.extract({left:0,top:previous?height-h:0,width,height:h})
+          .resize({width:780,withoutEnlargement:true}).jpeg({quality:90}).toBuffer()
+        edges.push({side:previous?'previous':'next',image})
+      }catch{ /* A cached neighbor may have been evicted. */ }
     }
-    const history=select('ORDER BY ch.number DESC,s.position DESC LIMIT 96').reverse()
-    // Retain foundational choices when the current volume has moved beyond the recent window.
-    const opening=history.length===96
-      ? select("AND json_array_length(s.content,'$.journal')>0 ORDER BY ch.number,s.position LIMIT 12")
-      : []
-    const seen=new Set<string>()
-    const journal=[...opening,...history].flatMap(s=>s.journal??[]).filter(j=>{
-      const key=j.anchor.toLowerCase()+'|'+j.context
-      if(!j.confirmed||seen.has(key))return false
-      seen.add(key);return true
-    })
-    const recent=history.slice(-2).flatMap(s=>s.lines.map(l=>l.split('・').slice(1).join('・'))).slice(-5)
-    return {number:c.number,terms:c.terms,story:{...story,journal:[...story.journal??[],...journal]},position,recent}
+    return edges
   }
 
   private async script(c:Context,panels:DirectPage[]){
@@ -510,19 +526,35 @@ export class GptBatch {
     const missing=panels.filter(p=>!scripts.has(p.position))
     if(missing.length){
       if(this.images.status(true).editsRemaining===0)throw new PremiumInputError('GPT 本期圖片額度已用完。')
-      const draft=await this.call(job,dialogueModel,key=>this.model.translate(missing,context,key))
-      const response=draft.pages.every(p=>p.kind==='art')?draft:
-        await this.call(job,dialogueModel,key=>this.model.proofread(missing,draft.pages,context,key))
+      const draft=await this.call(job,job.dialogue_model,key=>this.model.translate(missing,context,key))
+      const written=draft.pages.filter(row=>row.kind==='letter'&&row.lines.length)
+      const verified=written.length?await this.call(job,job.dialogue_model,key=>this.model.proofread(
+        missing.filter(p=>written.some(r=>r.position===p.position)),written,context,key)):undefined
       const save=this.store.db.prepare('INSERT OR REPLACE INTO gpt_scripts(chapter_id,position,source,content) VALUES (?,?,?,?)')
-      for(let row of response.pages){
+      for(const original of draft.pages){
+        let row=verified?.pages.find(r=>r.position===original.position)??original
+        if(written.includes(original)&&!verified?.pages.some(r=>r.position===original.position))throw new PageProblem('校對頁碼不符。')
         const page=missing.find(p=>p.position===row.position)
         if(!page)throw new PageProblem('譯稿頁碼不符。')
-        if(row.kind==='unclear'){
-          const retry=await this.call(job,dialogueModel,key=>this.model.translate([page],context,key,fetch,true))
-          const check=await this.call(job,dialogueModel,key=>this.model.proofread([page],retry.pages,context,key))
-          row=check.pages[0]
-          if(row.position!==page.position)throw new PageProblem('校對頁碼不符。')
+        if(row.kind==='unclear'||[...row.lines,...row.effects].some(hasDialect)){
+          const focus={...this.before(c,story,page.position),edges:await this.nearby(c,page.position)}
+          try{
+            const retry=await this.call(job,job.dialogue_model,key=>this.model.translate([page],focus,key,fetch,true))
+            row=retry.pages[0]
+            if(row.kind==='letter'&&row.lines.length){
+              const check=await this.call(job,job.dialogue_model,key=>this.model.proofread([page],retry.pages,focus,key))
+              row=check.pages[0]
+            }
+            if(row.position!==page.position)throw new PageProblem('校對頁碼不符。')
+            // Never let a later blank guess erase readable dialogue.
+            if(original.lines.length&&row.kind==='art')row={...original,kind:'unclear'}
+          }catch(e){
+            if(!(e instanceof PageProblem)||e.unavailable)throw e
+            this.flag(c,page.position,e.message)
+            row={...original,kind:'unclear'}
+          }
         }
+        if([...row.lines,...row.effects].some(hasDialect))row={...row,kind:'unclear'}
         scripts.set(row.position,row)
         if(row.kind!=='unclear'){
           if(c.revision)c.revision.scripts.set(row.position,row)
@@ -565,7 +597,11 @@ export class GptBatch {
     const edit:DirectPage[]=[],text:Lettering[]=[]
     for(const [i,page] of panels.entries()){
       const row=rows[i]
-      if(row.kind==='unclear'){this.flag(c,page.position);continue}
+      const dialect=[...row.lines,...row.effects].some(hasDialect)
+      if(row.kind==='unclear'||dialect){
+        if(!c.warnings.has(page.position))this.flag(c,page.position,dialect?'譯文仍含粵語口語。':'未能完整核對對白，請檢查跨頁或細字。')
+        continue
+      }
       if(row.kind==='art'||!row.lines.length){await this.save(c,page,notes(row.effects));continue}
       edit.push(page);text.push(row)
     }
@@ -600,7 +636,7 @@ export class GptBatch {
     }
     const check=edit.filter((_,i)=>staged[i]),script=text.filter((_,i)=>staged[i])
     for(const path of staged)if(path){edited.push(await fs.promises.readFile(path));paths.push(path)}
-    const qa=await this.call(job,dialogueModel,k=>this.model.review(check,edited,context,k,fetch,script.map(row=>row.lines)))
+    const qa=await this.call(job,job.dialogue_model,k=>this.model.review(check,edited,context,k,fetch,script.map(row=>row.lines)))
     this.check(job)
     for(const [i,p] of check.entries()){
       const detection=qa.pages[i]
@@ -609,11 +645,11 @@ export class GptBatch {
       let issue=detection.problem.trim().slice(0,350)
       let effects=detection.notes
       if(issue){
-        const checked=await this.call(job,dialogueModel,key=>this.model.proofread([p],[row],context,key,fetch,issue))
+        const checked=await this.call(job,job.dialogue_model,key=>this.model.proofread([p],[row],context,key,fetch,issue))
         row=checked.pages[0]
         if(row.position!==p.position)throw new PageProblem('校對頁碼不符。')
         if(row.kind!=='letter'||!row.lines.length){
-          this.flag(c,p.position)
+          this.flag(c,p.position,'譯稿與原圖未能核對。')
           if(!c.revision)this.store.db.prepare('DELETE FROM gpt_scripts WHERE chapter_id=? AND position=?').run(id,p.position)
         }else{
           if(c.revision)c.revision.scripts.set(p.position,row)
@@ -624,14 +660,14 @@ export class GptBatch {
           if(status.automatic&&status.editsRemaining!==0&&(status.remaining??Infinity)>=2&&fits([p])){
             const [corrected]=await this.render(c,[p],[row],context,issue)??[]
             if(corrected){
-              const review=await this.call(job,dialogueModel,k=>this.model.review([p],[corrected],context,k,fetch,[row.lines]))
+              const review=await this.call(job,job.dialogue_model,k=>this.model.review([p],[corrected],context,k,fetch,[row.lines]))
               if(review.pages[0].position!==p.position)throw new PageProblem('校對頁碼不符。')
               issue=review.pages[0].problem.trim().slice(0,350)
               if(!issue){edited[i]=corrected;effects=review.pages[0].notes}
             }
           }
           if(issue){
-            if(c.revision)this.flag(c,p.position)
+            if(c.revision)this.flag(c,p.position,'譯圖與已核對的譯稿不符。')
             else await this.save(c,p,notes([...row.lines,...row.effects]))
           }
         }
@@ -763,8 +799,18 @@ export class GptBatch {
           if(i===todo.length)batch.push(...missing.splice(0))
           return batch
         })
-        for(const {position,image} of pages){
+        for(const item of pages){
           check()
+          const {position}=item
+          let image=item.image
+          if(!image){
+            // Give another reader a turn, then retry this missing source once.
+            // No model call has been made. Shared access pauses still apply.
+            image=await this.serialRead(job,async()=>{
+              try{return await this.source.original(id,position)}
+              catch(error){if(sourcePause(error))throw error}
+            })
+          }
           const p=image&&await inspectPage(position,image).catch(()=>undefined)
           if(!p){this.flag(c,position,'原圖未能載入。');continue}
           if(p.blank){await this.save(c,p,[]);continue}
