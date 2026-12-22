@@ -133,7 +133,8 @@ export default function App({android}: {android:boolean}) {
   },[route.area,route.book,version])
 
   return <div ref={root} onClickCapture={remember} className={'tc '+(dark?'dark ':'light ')+'standalone'+(android?' android':'')} data-keyboard={keyboard?'true':'false'}>
-    {loading&&!error?<div className="empty" role="status">載入書庫中…</div>:route.read&&!blocked?<Reader android={android} key={route.read} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:
+    {/* The loading animation must not transform the next screen's fixed navigation. */}
+    {loading&&!error?<div key="loading" className="empty" role="status">載入書庫中…</div>:route.read&&!blocked?<Reader android={android} key={route.read} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:
       <div className="inner">
         <header className="mast">
           <a className="brand" aria-label="TransComic" href={hrefFor({area:'explore'})} onClick={e=>{if(!e.metaKey&&!e.ctrlKey){e.preventDefault();go({area:'explore'})}}}>
