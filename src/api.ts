@@ -11,15 +11,45 @@ export function waitForRetry(delay: number, signal?: AbortSignal | null) {
   })
 }
 
-let activeScope=''
+const changedAccount='帳戶已變更，請重新載入。'
+const returnScope='transcomic:return-scope'
+// An empty scope is still loading. A detached page must never accept a late response.
+let activeScope:string|null=''
 let marks:Mark[]=[]
-function setAccount(value:string) {
-  if(!value)return
-  if(activeScope && activeScope!==value){
-    marks=[]
-    document.documentElement.style.visibility='hidden'
-    location.reload()
-    throw new Error('帳戶已變更，請重新載入。')
+export function clearAccount(){
+  activeScope=null
+  marks=[]
+  document.documentElement.style.visibility='hidden'
+}
+export function accountReturnPath(){
+  if(activeScope===null)return '/transcomic/'
+  // An expired session may resume a chapter, but only for its original reader.
+  if(activeScope&&location.search){
+    try{sessionStorage.setItem(returnScope,activeScope)}
+    catch{return '/transcomic/'}
+  }
+  return location.pathname+location.search
+}
+function setAccount(value:string,changed:boolean) {
+  if(activeScope===null)throw new Error(changedAccount)
+  if(!value&&!changed)return
+  let expected=activeScope
+  if(!expected){
+    try{
+      expected=sessionStorage.getItem(returnScope)??''
+      sessionStorage.removeItem(returnScope)
+    }catch{ /* No stored return path. */ }
+  }
+  // A full history restore can recreate an old reader without a pageshow cache hit.
+  const entry=typeof history!=='undefined'&&location.search?history:undefined
+  const owner=entry?.state?.transcomicScope
+  if(changed||expected&&expected!==value||owner&&owner!==value){
+    clearAccount()
+    location.replace('/transcomic/')
+    throw new Error(changedAccount)
+  }
+  if(entry&&!owner){
+    try{entry.replaceState({...entry.state,transcomicScope:value},'')}catch{ /* Inactive document. */ }
   }
   activeScope=value
 }
@@ -29,10 +59,13 @@ export class AccessCheckError extends Error {
 }
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const request = () => fetch(base + path, {
-    ...init, credentials: 'same-origin',
-    headers: { Accept: 'application/json', ...(activeScope?{'X-Transcomic-Scope':activeScope}:{}), ...(init?.body ? { 'Content-Type': 'application/json' } : {}), ...init?.headers },
-  })
+  const request = () => {
+    if(activeScope===null)throw new Error(changedAccount)
+    return fetch(base + path, {
+      ...init, credentials: 'same-origin',
+      headers: { Accept: 'application/json', ...(activeScope?{'X-Transcomic-Scope':activeScope}:{}), ...(init?.body ? { 'Content-Type': 'application/json' } : {}), ...init?.headers },
+    })
+  }
   let response = await request()
   // A gateway can briefly lose the upstream. Never replay mutations, an
   // authentication response or an error returned by the app itself.
@@ -51,8 +84,9 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     throw new AccessCheckError()
   }
   if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('未能連接漫畫服務，請稍後再試。')
-  setAccount(response.headers.get('X-Transcomic-Scope')??'')
   const body = await response.json() as { error?: string }
+  // The gateway returns a scope mismatch before adding its normal scope header.
+  setAccount(response.headers.get('X-Transcomic-Scope')??'',response.status===409&&body.error===changedAccount)
   if (!response.ok) throw new Error(body.error ?? '未能完成操作，請再試。')
   if(path==='/library') {
     const list=(body as {marks?:Mark[]}).marks
@@ -95,11 +129,19 @@ export function hrefFor(route: Route) {
   return url.pathname + url.search
 }
 export const errorText = (error: unknown) => error instanceof Error && !/fetch failed|Failed to fetch|networkerror|Load failed/i.test(error.message) ? error.message : '暫時連不上漫畫服務，請檢查網絡後再試。'
+function localKey(key:string){
+  if(!key.startsWith('group:'))return 'transcomic:'+key
+  if(activeScope)return 'transcomic:'+activeScope+':'+key
+}
 export function readLocal<T>(key: string, fallback: T): T {
-  try { return JSON.parse(localStorage.getItem('transcomic:' + key) ?? 'null') ?? fallback } catch { return fallback }
+  const name=localKey(key)
+  if(!name)return fallback
+  try { return JSON.parse(localStorage.getItem(name) ?? 'null') ?? fallback } catch { return fallback }
 }
 export function writeLocal(key: string, value: unknown) {
-  try { localStorage.setItem('transcomic:' + key, JSON.stringify(value)) } catch { /* Private browsing can disable storage. */ }
+  const name=localKey(key)
+  if(!name)return
+  try { localStorage.setItem(name, JSON.stringify(value)) } catch { /* Private browsing can disable storage. */ }
 }
 export function readingMarks() { return marks }
 // Old Translate tabs recorded a chapter, never an exact page. Keep the original data intact.
@@ -119,6 +161,7 @@ export function withLegacyMarks(marks: Mark[], library: SavedTitle[], legacy: un
 export function resumeMarks(_library: SavedTitle[]) { return readingMarks() }
 let saving=Promise.resolve()
 export function saveMark(mark: Mark) {
+  if(!activeScope)return
   const first=marks[0]
   if(first?.id===mark.id&&first.page===mark.page)return
   marks = [mark,...marks.filter(m=>m.hid!==mark.hid)].slice(0,80)

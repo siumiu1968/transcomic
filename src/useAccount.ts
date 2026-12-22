@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { AulamaID, type AulamaUser } from './aulama-id'
+import { clearAccount } from './api'
 
 interface MemberWindow extends Window {
   AulamaMembership?: {
@@ -16,14 +17,14 @@ export function useAccount() {
     let previous: AulamaUser | undefined
     return AulamaID.watch(me => {
       if (me.role !== 'super_admin' && !me.is_super_admin) {
-        document.documentElement.style.visibility = 'hidden'
+        clearAccount()
         location.replace('/translate/')
         return
       }
       const key=(value:AulamaUser)=>value.uid||value.account_id||value.email?.trim().toLowerCase()
       if (previous && (membership()?.sameAccount(previous,me) === false || key(previous)!==key(me))) {
-        document.documentElement.style.visibility = 'hidden'
-        location.reload()
+        clearAccount()
+        location.replace('/transcomic/')
         return
       }
       previous = me
