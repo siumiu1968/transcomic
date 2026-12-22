@@ -16,9 +16,11 @@ function Meter({label,value}:{label:string;value:ReturnType<typeof progressOf>})
 function JobState({job,stale}:{job:Job;stale:boolean}){
   const offline=stale&&jobBusy(job)
   const status=offline?'offline':job.status==='queued'&&job.retry_at?'retrying':job.status
-  const label=offline?'等待同步':status==='retrying'?'等候重試':statusLabel(job.status)
+  const source=status==='running'&&job.phase
+  const label=offline?'等待同步':status==='retrying'?'等候重試':source==='waiting_source'?'等候原圖':
+    source==='loading_source'?(job.total_pages?'讀取原圖':'讀取章節'):statusLabel(job.status)
   return <span className={'status '+status}>
-    {status==='running'?<LoaderCircle aria-hidden="true" className="spin"/>:<i className="job-light" aria-hidden="true"/>}
+    {status==='running'&&source!=='waiting_source'?<LoaderCircle aria-hidden="true" className="spin"/>:<i className="job-light" aria-hidden="true"/>}
     {job.retranslate?'重譯 · ':''}{label}
   </span>
 }
@@ -65,7 +67,7 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
           <div className="job-title">
             <button onClick={()=>go({area:'jobs',book:first.series_hid})}>{first.series_title}</button>
             <span>{sheets?'選頁校訂':group.summary.unit==='話'?'已完成 '+pages+' 頁':'已完成 '+group.summary.completed+'/'+group.rows.length+' 話'}
-              {!!running&&!stale&&' · '+running+' 話翻譯中'}</span>
+              {!!running&&!stale&&' · '+running+' 話處理中'}</span>
           </div>
           <Meter label={first.series_title+(sheets?'校訂進度':'翻譯進度')} value={group.summary}/>
         </header>

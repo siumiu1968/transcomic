@@ -62,6 +62,7 @@ export interface Book {
   refreshed: number
 }
 export interface Job {
+  phase?: 'waiting_source' | 'loading_source'
   target_page?: number
   retry_at?: number
   problems?: {position:number;reason:string}[]
