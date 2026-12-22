@@ -55,7 +55,7 @@ export class PremiumStore {
     }
     return sheets.sort((a, b) => b.createdAt.localeCompare(a.createdAt))
   }
-  async prepareAuto(chapterId: number, inputs: (PageInput & PagePlan)[], model: string, terms: [string,string][] = []): Promise<PremiumSheet> {
+  async prepareAuto(chapterId: number, inputs: (PageInput & PagePlan)[], model: string, terms: [string,string][] = [], id:string=crypto.randomUUID()): Promise<PremiumSheet> {
     const ordered = [...inputs].sort((a,b) => a.position - b.position)
     const layout = bestLayout(ordered)
     if (!layout) throw new PremiumInputError('合圖超過圖片尺寸限制，請逐頁翻譯。')
@@ -72,7 +72,7 @@ export class PremiumStore {
         layers.push({ input, left:p.left, top:p.top + top })
       }
     }
-    return this.save({ id:crypto.randomUUID(), chapterId, width, height, pages, state:'prepared', createdAt:new Date().toISOString(),
+    return this.save({ id, chapterId, width, height, pages, state:'prepared', createdAt:new Date().toISOString(),
       prompt:sheetPrompt({width,height,pages,continuous},terms), provider:'openai', model, continuous }, layers)
   }
   async prepare(chapterId: number, inputs: PageInput[]): Promise<PremiumSheet> {

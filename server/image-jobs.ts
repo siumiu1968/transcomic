@@ -64,9 +64,9 @@ async function checkPage(original:Buffer, translated:Buffer, before:OcrDetection
   return ''
 }
 
-type PageKey = { position: number; hash: string; source: string }
+type PageKey = { position: number; hash: string; source: string; baseJob?:string }
 interface Edit {
-  id: string; chapter_id: number; pages: string; status: 'running' | 'completed' | 'review' | 'failed'
+  id: string; chapter_id: number; pages: string; status: 'queued' | 'running' | 'completed' | 'review' | 'failed'
   error: string; created_at: string; input_tokens?: number; output_tokens?: number
 }
 
@@ -123,6 +123,11 @@ export class ImageJobs {
     return this.store.db.prepare('SELECT * FROM premium_edits WHERE chapter_id=? ORDER BY rowid DESC').all(chapterId) as unknown as Edit[]
   }
 
+  correcting(chapterId:number){
+    return !!this.store.db.prepare("SELECT 1 FROM premium_edits WHERE chapter_id=? AND status IN ('queued','running')")
+      .get(chapterId)
+  }
+
   published(id:string) {
     const row=this.store.db.prepare("SELECT chapter_id FROM premium_edits WHERE id=? AND status='completed'").get(id) as {chapter_id:number}|undefined
     if(!row)return false
@@ -157,6 +162,11 @@ export class ImageJobs {
       for (const key of pageKeys(job)) {
         if (urls.has(key.position)) continue
         const page=pages.find(p=>p.position===key.position)
+        if(key.baseJob!==undefined){
+          const base=this.store.db.prepare('SELECT job_id FROM gpt_pages WHERE chapter_id=? AND position=? AND source=?')
+            .get(chapterId,key.position,key.source)
+          if((base?.job_id??'')!==key.baseJob)continue
+        }
         if (page && key.source===identity(page)) urls.set(key.position,'/transcomic/api/premium/'+job.id+'/pages/'+key.position)
       }
     }
@@ -181,7 +191,7 @@ export class ImageJobs {
         const page=pages.find(p=>p.position===item.position)!
         const hash=createHash('sha256').update(item.image).digest('hex')
         const source=identity(page)
-        const prior=jobs.find(j=>j.status!=='failed' && pageKeys(j).some(k=>k.position===item.position && k.hash===hash && k.source===source))
+        const prior=jobs.find(j=>j.status!=='failed' && pageKeys(j).some(k=>k.baseJob===undefined&&k.position===item.position && k.hash===hash && k.source===source))
         if (prior) {
           reused.push(item.position)
           if (last?.status!=='running') last=prior
@@ -202,7 +212,7 @@ export class ImageJobs {
       const alternative=combine ? undefined : separateEstimate(pending)
       if (uncertain.length || alternative) return { skipped, reused, uncertain, alternative }
       if (!pending.length) return {skipped,reused,job:last&&display(last)}
-      if (this.working || this.stopping) throw new PremiumInputError('圖片服務正處理另一組，請在完成後再試。')
+      if (this.working || this.stopping || this.correcting(chapterId)) throw new PremiumInputError('圖片服務正處理另一組，請在完成後再試。')
       if (this.status(true).editsRemaining===0) throw new PremiumInputError('本期圖片翻譯次數已用完。')
       const book=this.store.getChapter(chapterId)!
       const lines=pending.map(p=>originals.get(p.position)!.ocr.words.map(w=>w.text).join(' ').slice(0,8000))

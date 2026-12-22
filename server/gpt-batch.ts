@@ -177,6 +177,7 @@ export class GptBatch {
 
   pages(id:number,rows:PageRow[]) {
     return new Map([...this.records(id,rows)].map(([n,r])=>[n,{
+      version:r.job_id,
       url:r.file?'/transcomic/api/premium/batch/'+id+'/'+n+'?v='+r.job_id:undefined,
       inlineUrl:JSON.parse(r.notes).length?'/transcomic/api/premium/lettering/'+id+'/'+n+'?v='+r.job_id:undefined,
       notes:JSON.parse(r.notes) as PageNote[],
@@ -231,6 +232,7 @@ export class GptBatch {
       const current=this.store.db.prepare("SELECT * FROM gpt_jobs WHERE chapter_id=? AND status IN ('queued','running')").get(chapter) as unknown as Job|undefined
       if(current){jobs.push(current);joined.push(chapter);continue}
       if(!retranslate&&this.complete(chapter)){reused.push(chapter);continue}
+      if(this.images.correcting(chapter))throw new PremiumInputError('這一話正在修圖，請完成後再翻譯。')
       const replace=retranslate&&this.records(chapter,this.store.listPages(chapter)).size>0
       const quota=this.images.status(true)
       if(!this.settings||!quota.automatic||quota.remaining===0||(quota.editsRemaining===0&&
@@ -251,7 +253,7 @@ export class GptBatch {
   }
   retryPage(id:string,position:number){
     const j=this.store.db.prepare('SELECT * FROM gpt_jobs WHERE id=?').get(id) as unknown as Job|undefined
-    if(!j||!Number.isSafeInteger(position)||position<1||position>j.total_pages||j.retranslate||this.closed||
+    if(!j||this.images.correcting(j.chapter_id)||!Number.isSafeInteger(position)||position<1||position>j.total_pages||j.retranslate||this.closed||
       !['review','cancelled'].includes(j.status)||!this.problems(id).some(p=>p.position===position)||
       this.store.db.prepare('SELECT id FROM gpt_jobs WHERE chapter_id=? ORDER BY rowid DESC LIMIT 1').get(j.chapter_id)?.id!==id||
       this.records(j.chapter_id,this.store.listPages(j.chapter_id)).has(position))
@@ -511,6 +513,24 @@ export class GptBatch {
       }catch{ /* A cached neighbor may have been evicted. */ }
     }
     return edges
+  }
+
+  async correctionContext(chapterId:number,position:number){
+    const chapter=this.store.getChapter(chapterId)!
+    const hid=chapter.series_hid
+    const editorial=await editionTerms(this.root,hid)
+    const terms:[string,string][]=[...editorial['zh-Hant']??[],...this.store.seriesMemory(hid)]
+      .filter(t=>t.category!=='voice'&&!!t.translation).slice(0,30).map(t=>[t.source,t.translation])
+    const saved=this.store.db.prepare('SELECT content FROM gpt_story WHERE hid=?').get(hid)
+    const story:Story=saved?JSON.parse(String(saved.content)):{summary:'',terms:[],chapters:[]}
+    const active=this.store.db.prepare('SELECT * FROM gpt_jobs WHERE chapter_id=? ORDER BY rowid DESC LIMIT 1').get(chapterId) as unknown as Job|undefined
+    const source=this.store.listPages(chapterId).find(p=>p.position===position)
+    const script=source&&this.store.db.prepare('SELECT content FROM gpt_scripts WHERE chapter_id=? AND position=? AND source=?')
+      .get(chapterId,position,identity(source))
+    const row:Lettering|undefined=script&&JSON.parse(String(script.content))
+    const context=active?this.before({job:active,hid,number:chapter.number,terms,sources:new Map(),warnings:new Set()},story,position)
+      :{story,terms,number:chapter.number,position}
+    return {context,lines:[...row?.lines??[],...row?.effects??[]]}
   }
 
   private async script(c:Context,panels:DirectPage[]){

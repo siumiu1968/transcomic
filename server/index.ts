@@ -20,6 +20,7 @@ import { cachedOriginalPath, canUsePremium, PremiumInputError, PremiumStore } fr
 import { ImageJobs } from './image-jobs.js'
 import { inlineLettering } from './inline-lettering.js'
 import { GptBatch } from './gpt-batch.js'
+import { ReaderCorrections } from './reader-corrections.js'
 
 const app = express()
 const store = new Store(config.dataDir)
@@ -63,6 +64,7 @@ const batch = new GptBatch(store,config.dataDir,{
     return book.chapters
   },
 },imageJobs)
+const corrections=new ReaderCorrections(store,config.dataDir,premium,imageJobs,batch,(id,n)=>media.original(id,n))
 const isPremiumAdmin = (request: Request) => config.authMode === 'proxy' && request.headers['x-aulama-role']==='super_admin' && canUsePremium(request.headers, config.trustedHeader, config.trustedValue)
 
 app.disable('x-powered-by')
@@ -172,7 +174,7 @@ app.get('/transcomic/api/translation-status', (request, response) => {
 })
 
 const incoming=new ChapterImport(store,config.dataDir,id=>batch.busy(id)||!!store.db.prepare(
-  "SELECT 1 FROM premium_edits WHERE chapter_id=? AND status='running' UNION SELECT 1 FROM jobs WHERE chapter_id=? AND status IN ('queued','running')"
+  "SELECT 1 FROM premium_edits WHERE chapter_id=? AND status IN ('queued','running') UNION SELECT 1 FROM jobs WHERE chapter_id=? AND status IN ('queued','running')"
 ).get(id,id))
 const chromeApi='/transcomic/api/chrome'
 app.use(chromeApi,(request,response,next)=>{
@@ -233,6 +235,14 @@ app.use('/transcomic/api/premium', (request, response, next) => {
   if (request.method !== 'GET' && request.headers['sec-fetch-site'] === 'cross-site') { response.status(403).json({ error: '請喺工作台提交' }); return }
   next()
 })
+app.post('/transcomic/api/premium/chapters/:id/corrections',(request,response)=>{
+  if(!request.is('application/json')){response.status(415).json({error:'請使用閱讀器提交修圖。'});return}
+  const id=parseId(request.params.id)
+  const jobs=corrections.enqueue(id,request.body?.pages,request.body?.instruction)
+  const mine=shelf(response)
+  for(const job of jobs)mine.follow(job.id,true)
+  response.status(202).json({jobs})
+})
 app.post('/transcomic/api/premium/batch', (request,response)=>{
   const {chapterIds,wholeSeries,language}=request.body??{}
   if(language!==undefined&&language!=='zh-Hant'){response.status(422).json({error:'GPT 譯圖目前支援繁體中文。'});return}
@@ -280,6 +290,7 @@ app.get('/transcomic/api/premium/chapters/:id', asyncRoute(async (request, respo
   const chapterId = parseId(request.params.id)
   const mine=shelf(response).history()
   const jobs=imageJobs.history(chapterId).filter(j=>j.status==='completed'||mine.has(j.id))
+  if(request.query.jobs==='1'){response.json({jobs});return}
   const sheets=(await imageJobs.results(chapterId)).filter(s=>mine.has(s.id)||jobs.some(j=>j.id===s.id))
   response.json({sheets,jobs,premium:imageJobs.status(true)})
 }))
@@ -401,6 +412,7 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
   const rows = store.listPages(chapterId)
   const translated = isPremiumAdmin(request) ? imageJobs.pageUrls(chapterId,rows) : undefined
   const automatic = translated?batch.pages(chapterId,rows):undefined
+  const versions=translated&&corrections.versions(chapterId,rows,translated,automatic)
   const pages = rows.map(page => {
     const manual=translated?.get(page.position)
     const auto=automatic?.get(page.position)
@@ -414,9 +426,10 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
     status: auto||manual?'completed':'pending',
     originalUrl,
     translatedUrl: null,
+    editVersion:versions?.get(page.position),
     premiumUrl: manual??(auto&&(auto.inlineUrl??auto.url??originalUrl)),
   }})
-  const premiumBusy=!!translated&&batch.busy(chapterId)
+  const premiumBusy=!!translated&&(batch.busy(chapterId)||imageJobs.correcting(chapterId))
   const count=automatic?.size??0
   response.json({ chapter:{...chapter,premiumBusy,premiumPages:count,translated_pages:count,
     status:premiumBusy?'translating':count&&count===rows.length?'completed':count?'needs_retranslation':'ready'}, series: chinese.card(store.getSeries(chapter.series_hid)!), pages })
@@ -574,7 +587,7 @@ function shutdown(): Promise<void> {
     const closeServer = new Promise<void>((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve())
     })
-    await Promise.all([closeServer, imageJobs.stop(), batch.stop(), chinese.stop()])
+    await Promise.all([closeServer, corrections.stop(), imageJobs.stop(), batch.stop(), chinese.stop()])
     await shutdownOcrWorkers()
     await comix.close()
     accounts.close()

@@ -10,7 +10,7 @@ interface Sheet {
   prompt:string; provider:'codex-imagegen'|'openai'; model:string
 }
 interface Edit {
-  id:string; positions:number[]; status:'running'|'completed'|'review'|'failed'; error:string
+  id:string; positions:number[]; status:'queued'|'running'|'completed'|'review'|'failed'; error:string
   inputTokens?:number; outputTokens?:number
 }
 interface History { sheets:Sheet[]; jobs:Edit[]; premium:Status['premium'] }
@@ -39,7 +39,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
   const latest=useRef('')
   const id=data.chapter.id
   const active=history?.sheets.find(s=>s.id===activeId)
-  const pending=history?.jobs.find(j=>j.status==='running')
+  const pending=history?.jobs.find(j=>j.status==='running'||j.status==='queued')
   const automatic=history?.premium.automatic
   const usage=history?.jobs.find(j=>j.id===active?.id)
   const remaining=history?.premium.editsRemaining??history?.premium.remaining
@@ -55,7 +55,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
         const result=await api<History>('/premium/chapters/'+id,{signal:c.signal})
         if(c.signal.aborted)return
         setHistory(result)
-        const running=result.jobs.find(j=>j.status==='running')
+        const running=result.jobs.find(j=>j.status==='running'||j.status==='queued')
         if(initial.current) {
           initial.current=false
           const match=result.jobs.find(j=>j.positions.includes(current+1))

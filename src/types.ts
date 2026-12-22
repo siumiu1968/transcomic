@@ -100,6 +100,7 @@ export interface ReaderPage {
   originalUrl: string
   translatedUrl: string | null
   premiumUrl?: string
+  editVersion?: string
   needsRetranslation?: boolean
 }
 export interface ChapterData { chapter: Chapter; series: Series; pages: ReaderPage[] }

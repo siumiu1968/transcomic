@@ -7,6 +7,8 @@ import sharp from 'sharp'
 import { Store } from './db.js'
 import { editImage, imageSettings, imageModel } from './image-api.js'
 import { ImageJobs } from './image-jobs.js'
+import { ReaderCorrections } from './reader-corrections.js'
+import { GptBatch } from './gpt-batch.js'
 import { type OcrDetection } from './ocr.js'
 import { PremiumStore } from './premium.js'
 
@@ -26,7 +28,7 @@ async function fixture(t:TestContext) {
   store.upsertPages(101,[source(1),source(2),source(3)])
   store.updatePage(101,1,{translated_path:'kept.webp',translation_json:'{"regions":[]}',status:'completed'})
   const image=await sharp(Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="920" height="1210"><rect width="100%" height="100%" fill="#fff"/><text x="200" y="200" font-size="22">Where is the station?</text><circle cx="500" cy="750" r="290" fill="#e33"/></svg>')).png().toBuffer()
-  return {store,sheets,page:{position:1,image},other:{position:2,image}}
+  return {dir,store,sheets,page:{position:1,image},other:{position:2,image}}
 }
 
 test('image credentials require an explicit limit and expiry, never a standard backend key',async t=>{
@@ -195,4 +197,109 @@ test('restart never replays an interrupted operation or releases a possibly bill
   assert.equal(after.history(101)[0].status,'failed')
   assert.equal(after.status(true).remaining,0)
   await assert.rejects(after.start(101,[page]),/次數已用完/)
+})
+
+const budget={...opts,limit:30,edits:12}
+const approved=async()=>({result:{verdict:'pass',reason:''},inputTokens:27,outputTokens:5})
+async function correctionFixture(t:TestContext,cfg=budget){
+  const {store,sheets,page,dir}=await fixture(t)
+  const original=async()=>page.image
+  const images=new ImageJobs(store,sheets,cfg)
+  const batch=new GptBatch(store,dir,{prepare:async()=>{},original},images,cfg)
+  t.after(async()=>{await batch.stop()})
+  const reader=(edit:typeof editImage,review?:ConstructorParameters<typeof ReaderCorrections>[8])=>
+    new ReaderCorrections(store,dir,sheets,images,batch,original,cfg,edit,review??approved)
+  const selection=(r:ReaderCorrections,ns=[1,2])=>ns.map(position=>({position,version:r.versions(101,store.listPages(101)).get(position)!}))
+  return {store,sheets,images,batch,reader,selection}
+}
+
+const stamp=async(buf:Buffer,x=80)=>({image:await sharp(buf).composite([{
+  input:Buffer.from('<svg width="140" height="60"><rect width="140" height="60" fill="#345"/></svg>'),left:x,top:123,
+}]).png().toBuffer(),inputTokens:102,outputTokens:405})
+
+test('reader corrections reserve all pages, publish individually only after QA, and work from the version on screen',async t=>{
+  const {store,images,batch,reader,selection}=await correctionFixture(t)
+  const prompts:string[]=[],reviews:number[]=[]
+  let release=()=>{}
+  const wait=new Promise<void>(resolve=>{release=resolve})
+  const worker=reader(async(s,input,key)=>{
+    assert.equal(key,budget.imageKey)
+    prompts.push(s.prompt)
+    await wait
+    return stamp(input,prompts.length===3?280:80)
+  },async(_original,before,_after,n,feedback,model)=>{
+    assert.equal(model,'gpt-6-luna')
+    assert.match(feedback,/書面語/u)
+    reviews.push(n)
+    if(reviews.length===3)assert.deepEqual([...(await sharp(before).removeAlpha().raw().toBuffer()).subarray((130*920+90)*3,(130*920+90)*3+3)],[51,68,85])
+    return {...await approved(),result:{verdict:n===2?'uncertain':'pass',reason:''}}
+  })
+  const picked=selection(worker),old=picked[0]
+  const jobs=worker.enqueue(101,picked,' 對白改為書面語。 ')
+  assert.deepEqual(jobs.map(j=>j.position),[1,2])
+  assert.equal(images.status(true).remaining,26)
+  assert.equal(images.status(true).editsRemaining,10)
+  assert.equal(images.pageUrls(101,store.listPages(101)).size,0)
+  assert.throws(()=>worker.enqueue(101,picked,'重複'),/處理/)
+  assert.throws(()=>batch.enqueue([101],true),/修圖/u)
+  release();await worker.idle()
+  assert.deepEqual(reviews,[1,2])
+  assert.equal(images.published(jobs[0].id),true)
+  assert.equal(images.published(jobs[1].id),false)
+  assert.equal(prompts.length,2)
+  assert.match(prompts[0],/書面語/)
+  assert.ok(prompts.every(p=>p.includes('editorNote')))
+  assert.equal(images.pageUrls(101,store.listPages(101)).size,1)
+  assert.deepEqual(images.history(101).map(j=>j.status),['failed','completed'])
+  assert.equal(store.db.prepare('SELECT count(*) n FROM reader_corrections').get()?.n,0)
+  assert.throws(()=>worker.enqueue(101,[picked[1],old],'錯版'),/更新/)
+  assert.equal(images.status(true).remaining,26)
+  const again=worker.enqueue(101,selection(worker,[1]),'改正書面語標點。')
+  await worker.idle()
+  assert.equal(images.published(again[0].id),true)
+  assert.equal(images.published(jobs[0].id),false)
+  assert.equal(store.getChapter(101)?.number,1)
+  assert.equal(store.listPages(101)[0].translated_path,'kept.webp')
+  assert.equal(store.db.prepare('SELECT sum(input_tokens) total FROM gpt_requests').get()?.total,81)
+})
+
+test('reader rejects invalid selections and shortages atomically and never sends unchanged results to QA',async t=>{
+  const {store,images,reader,selection}=await correctionFixture(t,{...budget,limit:3,edits:3})
+  let sends=0,reviews=0
+  const worker=reader(async(_,input)=>{sends++;return {image:input}},async()=>{reviews++;return approved()})
+  const picked=selection(worker)
+  for(const invalid of [[],null,[picked[0],picked[0]],[{position:0,version:''}],Array(13).fill(picked[0])])
+    assert.throws(()=>worker.enqueue(101,invalid,'修改'),/選取/u)
+  for(const invalid of ['',{},'  ','多'.repeat(801)])assert.throws(()=>worker.enqueue(101,[picked[0]],invalid),/描述/u)
+  assert.throws(()=>worker.enqueue(101,picked,'需四次請求'),/額度/u)
+  assert.equal(images.status(true).remaining,3)
+  worker.enqueue(101,[picked[0]],'不要改動')
+  await worker.idle()
+  assert.equal(sends,1)
+  assert.equal(reviews,0)
+  assert.equal(images.status(true).remaining,2)
+  assert.match(images.history(101)[0].error,/有效改動/)
+  assert.equal(images.pageUrls(101,store.listPages(101)).size,0)
+})
+
+test('reader resumes unsent pages only, rejects stale input during check, and keeps editor instructions private',async t=>{
+  const {store,images,reader,selection}=await correctionFixture(t)
+  let calls=0
+  const edit:typeof editImage=async(_,input)=>{calls++;return stamp(input)}
+  const first=reader(edit)
+  first.enqueue(101,selection(first),'請調整字距')
+  await first.stop()
+  assert.equal(calls,1)
+  assert.deepEqual(images.history(101).map(j=>j.status),['queued','completed'])
+  const next=reader(edit,async()=>{
+    store.upsertPages(101,[source(1),source(30),source(3)])
+    return approved()
+  })
+  await next.idle()
+  assert.equal(calls,2)
+  assert.equal(images.history(101)[0].status,'failed')
+  assert.match(images.history(101)[0].error,/更新/)
+  assert.equal(store.db.prepare('SELECT count(*) n FROM reader_corrections').get()?.n,0)
+  assert.ok(!JSON.stringify(images.recent()).includes('請調整字距'))
+  assert.deepEqual([...images.pageUrls(101,store.listPages(101)).keys()],[1])
 })
