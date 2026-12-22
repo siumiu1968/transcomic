@@ -4,7 +4,7 @@ export const writtenChinese='Use standard written Traditional Chinese (繁體中
 
 // Match distinctive words only. 係 in 關係/係數 and a standalone 唔… are valid.
 export function hasDialect(text:string){
-  return /[嘅嗰佢哋啲喺冇咗咁嚟嘢睇搵攞㗎喎瞓]|唔(?!唔)\p{Script=Han}|係咪|真係|就係|都係|(?:^|[・「，。！？…])係[！。？…，」]|點解|幾時|而家|鍾意|邊個|邊度|有咩|咩事|做乜|聽日|咪住|好嬲/u.test(text)
+  return /[嘅嗰佢哋啲喺冇咗咁嚟嘢睇搵攞㗎喎瞓]|唔(?!唔)\p{Script=Han}|只識講|老實講[，。]|自細就|係咪|真係|就係|都係|(?:^|[・「，。！？…])係[！。？…，」]|點解|幾時|而家|鍾意|邊個|邊度|有咩|咩事|做乜|聽日|咪住|好嬲/u.test(text)
 }
 const key=(s:string)=>s.normalize('NFKC').toLowerCase().replace(/[\s.,'’‐‑-]/gu,'')
 
@@ -46,4 +46,20 @@ export function notebook(history:{position:number;number:number;lines:string[];j
     for(const v of lines)if(v!==recent.at(-1))recent.push(v.slice(0,140))
   }
   return {journal,recent:recent.slice(-5)}
+}
+
+// Flag only decisions backed by text on this page. A possible homonym needs
+// a second look at the source, never a blind find-and-replace in dialogue.
+export function conflictingTerms(row:{lines:string[];journal?:JournalEntry[]},terms:[string,string][]){
+  const dictionary=new Map(terms.map(([name,translation])=>[key(name),translation]))
+  return (row.journal??[]).flatMap(note=>{
+    if(!note.confirmed||!note.category||note.category==='context'||!note.choice)return []
+    const expected=dictionary.get(key(note.anchor))
+    if(!expected||note.choice.includes(expected))return []
+    const index=row.lines.findIndex(line=>{
+      const text=line.split('・').slice(1).join('・')
+      return text.includes(note.choice)&&!text.includes(expected)
+    })
+    return index<0?[]:[{line:index+1,source:note.anchor,proposed:note.choice,expected}]
+  })
 }
