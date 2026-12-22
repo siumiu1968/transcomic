@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
-import { ChevronDown, House, LogOut, UserRound, UserRoundCog } from 'lucide-react'
+import { ChevronDown, Download, House, LogOut, RefreshCw, UserRound, UserRoundCog, UsersRound } from 'lucide-react'
 import { AulamaID, type AulamaUser } from './aulama-id'
 import { membership } from './useAccount'
 import { usePresence } from './motion'
 
-export function Account({user}: {user?: AulamaUser}) {
+export function Account({user,android}: {user?: AulamaUser; android:boolean}) {
   const [open,setOpen] = useState(false)
   const [busy,setBusy] = useState(false)
   const [error,setError] = useState('')
@@ -49,7 +49,7 @@ export function Account({user}: {user?: AulamaUser}) {
     const last = items.length - 1
     const next = key === 'Home' ? 0 : key === 'End' ? last :
       key === 'ArrowUp' ? (index <= 0 ? last : index-1) : (index+1) % items.length
-    items[next].focus({preventScroll:true})
+    items[next].focus({preventScroll:!android})
   }
   async function logout() {
     setBusy(true)
@@ -88,7 +88,11 @@ export function Account({user}: {user?: AulamaUser}) {
       </div>
       <div id="account-menu" role="menu" aria-label="Aulama ID">
         <a role="menuitem" href="/account/"><UserRoundCog/>帳戶設定</a>
+        {android && <a role="menuitem" href="/login.html?switch=1&next=%2Ftranscomic%2F"><UsersRound/>切換帳戶</a>}
         <a role="menuitem" href="/"><House/>Aulama 首頁</a>
+        {android
+          ? <a role="menuitem" href="https://aulama.org/transcomic-downloads/check" onClick={()=>setOpen(false)}><RefreshCw/>檢查更新</a>
+          : <a role="menuitem" href="https://aulama.org/transcomic-downloads/"><Download/>下載中心</a>}
         <button type="button" role="menuitem" disabled={busy} onClick={()=>void logout()}><LogOut/>{busy?'登出中…':'登出'}</button>
       </div>
       {error && <div role="alert">{error}</div>}

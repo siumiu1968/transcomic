@@ -2,7 +2,7 @@ import { editionRows, readingSequence } from './workbench'
 import { existingTranslations } from './translationSources'
 import { ChromeImport } from './ChromeImport'
 import { PageDirectory } from './PageDirectory'
-import { captureAnchor, readingWindow, restoreAnchor, translatedPage, type Anchor } from './reading'
+import { androidTapStep, captureAnchor, readingWindow, restoreAnchor, translatedPage, type Anchor } from './reading'
 import { GlassSelect } from './GlassSelect'
 import { Fold } from './Fold'
 import { useChinese } from './useChinese'
@@ -37,8 +37,8 @@ function PageImage({page,translated,enabled,advance,onRead,onMissing,selected,se
   </figure>
 }
 
-interface Props { chapterId:number; go:Go;route:Route;status?:Status;refresh:()=>void }
-export function Reader({chapterId,go,route,status,refresh}:Props) {
+interface Props { chapterId:number; go:Go;route:Route;status?:Status;refresh:()=>void;android:boolean }
+export function Reader({chapterId,go,route,status,refresh,android}:Props) {
   const [data,setData]=useState<ChapterData>()
   const name=useChinese(data?.series)?.title
   const [book,setBook]=useState<Book>()
@@ -61,7 +61,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const canEdit=!!status?.premium.allowed&&status.premium.automatic&&!!data?.pages.some(p=>p.editVersion)
   const selecting=canEdit&&!!edits.selected
   const root=useRef<HTMLDivElement>(null), view=useRef<HTMLDivElement>(null)
-  const pointer=useRef<{x:number;y:number;left:number;top:number;drag:boolean}|null>(null)
+  const pointer=useRef<{x:number;y:number;left:number;top:number;drag:boolean;second:boolean;time:number;moved?:boolean}|null>(null)
   const tap=useRef<{x:number;y:number;timer:number}|null>(null)
   const anchor=useRef<Anchor|undefined>(undefined)
   const forgetTap=useCallback(()=>{if(tap.current)window.clearTimeout(tap.current.timer);tap.current=null},[])
@@ -138,9 +138,10 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     const scroller=view.current
     if(!scroller)return
     const el=scroller.querySelector<HTMLElement>('[data-index="'+n+'"]')
-    const top=layout==='long'&&el?el.getBoundingClientRect().top-scroller.getBoundingClientRect().top+scroller.scrollTop:0
+    const inset=android?(scroller.previousElementSibling?.clientHeight??0):0
+    const top=layout==='long'&&el?el.getBoundingClientRect().top-scroller.getBoundingClientRect().top+scroller.scrollTop-inset:0
     scroller.scrollTo({top,left:Math.max(0,(scroller.scrollWidth-scroller.clientWidth)/2),behavior:'instant'})
-  },[layout])
+  },[layout,android])
   const jump=useCallback((index:number)=>{
     const pos=Math.min(Math.max(0,index),Math.max(0,pageCount-1))
     forgetTap()
@@ -209,6 +210,18 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     if(delta<0&&atStart){if(previous)openChapter(previous.id);return}
     jump(delta>0?spread.after:spread.previous)
   },[atStart,atEnd,spread.after,spread.previous,jump,next,previous,openChapter])
+  const tapAndroid=(viewport:HTMLDivElement,x:number,y:number)=>{
+    const bounds=viewport.getBoundingClientRect()
+    const top=clean?0:(viewport.previousElementSibling?.clientHeight??0)
+    const bottom=clean?0:(viewport.nextElementSibling?.clientHeight??0)
+    const height=bounds.height-top-bottom
+    if(height<=0||!bounds.width)return
+    const step=androidTapStep(layout,rtl,zoom,(x-bounds.left)/bounds.width,(y-bounds.top-top)/height)
+    if(!step){setClean(v=>!v);return}
+    if(layout!=='long'){move(step);return}
+    // A single strip can be many screens tall. Leave part of the last panel in view.
+    viewport.scrollBy({top:step*height*.85,behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'})
+  }
   useEffect(()=>{
     const handle=(e:KeyboardEvent)=>{
       const target=e.composedPath()[0]
@@ -257,7 +270,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const imageDialog=()=>setModal('translation')
   const switcher=<Segments label="閱讀模式" className="mode-choices">{modes.map(([id,label,Icon])=><button key={id} title={label} aria-label={label} aria-pressed={layout===id} onClick={()=>changeMode(id)}><Icon/><span>{label}</span></button>)}</Segments>
   const zoomer=<div className="zoom"><IconButton label="縮小" disabled={zoom<=.6} onClick={()=>setZoom(z=>Math.max(.6,z-.15))}><ZoomOut/></IconButton><button className="zoom-value" aria-label="重設縮放" onClick={()=>setZoom(1)}>{Math.round(zoom*100)}%</button><IconButton label="放大" disabled={zoom>=2} onClick={()=>setZoom(z=>Math.min(2,z+.15))}><ZoomIn/></IconButton></div>
-  return <div ref={root} className={'reader'+(clean?' immersive':'')}>
+  return <div ref={root} className={'reader'+(android?' android':'')+(clean?' immersive':'')}>
     <Fold open={!clean} className="reader-tools">
     {selecting&&edits.selected&&<header className="reader-header edit-header">
       <button className="quiet" onClick={edits.end}>取消</button>
@@ -281,14 +294,17 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     <div className={'reader-body '+layout+(zoom>1?' zoomed':'')} ref={view} tabIndex={0} aria-label="漫畫閱讀區" style={{'--zoom':zoom} as CSSProperties}
       onPointerDown={e=>{
         if(!e.isPrimary){pointer.current=null;forgetTap();return}
+        const second=android&&!!tap.current&&Math.hypot(e.clientX-tap.current.x,e.clientY-tap.current.y)<36
+        if(android)forgetTap()
         if(selecting||e.button!==0||e.target instanceof Element&&e.target.closest('button,figcaption'))return
         const drag=e.pointerType==='mouse'&&zoom>1
         if(drag)e.currentTarget.setPointerCapture(e.pointerId)
-        pointer.current={x:e.clientX,y:e.clientY,left:e.currentTarget.scrollLeft,top:e.currentTarget.scrollTop,drag}
+        pointer.current={x:e.clientX,y:e.clientY,left:e.currentTarget.scrollLeft,top:e.currentTarget.scrollTop,drag,second,time:e.timeStamp}
       }}
       onPointerCancel={()=>{pointer.current=null;forgetTap()}}
       onPointerMove={e=>{
         const start=pointer.current
+        if(android&&start&&Math.hypot(e.clientX-start.x,e.clientY-start.y)>7)start.moved=true
         if(start?.drag&&e.buttons===1)e.currentTarget.scrollTo(start.left+start.x-e.clientX,start.top+start.y-e.clientY)
       }}
       onPointerUp={e=>{
@@ -296,18 +312,21 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
         if(selecting||!start||e.target instanceof Element&&e.target.closest('button,figcaption'))return
         const x=e.clientX,y=e.clientY,dx=x-start.x,dy=y-start.y
         if(layout!=='long'&&zoom<=1&&Math.abs(dx)>60&&Math.abs(dx)>Math.abs(dy)*1.5){move((dx<0)!==rtl?1:-1);return}
-        if(Math.abs(dx)>7||Math.abs(dy)>7){forgetTap();return}
+        if(start.moved||Math.abs(dx)>7||Math.abs(dy)>7||(android&&e.timeStamp-start.time>500)){forgetTap();return}
         const last=tap.current
         forgetTap()
-        if(last&&Math.hypot(x-last.x,y-last.y)<36){
-          anchor.current=captureAnchor(e.currentTarget,current,{x,y})
+        if(start.second||last&&Math.hypot(x-last.x,y-last.y)<36){
+          const page=android&&e.target instanceof Element?e.target.closest<HTMLElement>('[data-index]')?.dataset.index:undefined
+          anchor.current=captureAnchor(e.currentTarget,page===undefined?current:Number(page),{x,y})
           setZoom(zoom>1?1:2)
           return
         }
+        const viewport=e.currentTarget
         const at=x/window.innerWidth
         tap.current={x,y,timer:window.setTimeout(()=>{
           tap.current=null
-          if(layout!=='long'&&zoom<=1&&(at<.25||at>.75))move((at<.25)===rtl?1:-1)
+          if(android)tapAndroid(viewport,x,y)
+          else if(layout!=='long'&&zoom<=1&&(at<.25||at>.75))move((at<.25)===rtl?1:-1)
           else setClean(v=>!v)
         },245)}
       }}>
@@ -335,7 +354,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
       <div className="sheet-actions"><button className="secondary" data-dismiss onClick={()=>setReload(v=>v+1)}>更新譯文</button>
         {status?.premium.allowed&&<button className="secondary" onClick={imageDialog}>圖片翻譯</button>}
         <button className="secondary" data-dismiss onClick={()=>setClean(true)}>隱藏工具列</button></div>
-      <p>輕觸中央可顯示或隱藏工具列，連按兩下可放大或還原。</p>
+      <p>{android?<>{layout==='long'?'輕觸上方或下方捲動。':rtl?'輕觸左邊翻到下一頁，右邊翻回上一頁。':'輕觸右邊翻到下一頁，左邊翻回上一頁。'}輕觸中央開關工具列，連按兩下縮放。</>:'輕觸中央可顯示或隱藏工具列，連按兩下可放大或還原。'}</p>
     </Dialog>}
     {modal==='studio'&&status?.premium.allowed&&<Studio data={data} current={current} refresh={refresh} viewImage={viewImage} close={()=>setModal('')}/>}
     {modal==='translation'&&status?.premium.allowed&&<TranslationDialog title="翻譯這一話" name={name||data.series.title}

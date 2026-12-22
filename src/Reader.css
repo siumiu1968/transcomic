@@ -135,3 +135,45 @@
   .reader .edit-header .primary{padding-inline:11px}
   .reader .reader-correction .dialog-in{padding:18px}
 }
+
+/* Keep the strip still when the app's toolbars slide over it. */
+.reader.android{--bar-height:64px;--bar-gutter:8px;overflow:clip}
+.reader.android .reader-tools:not([hidden]){
+  position:absolute;inset-inline:0;top:env(safe-area-inset-top);z-index:2;
+  grid-template-rows:1fr;--bar-shift:-100%
+}
+.reader.android .reader-body+.reader-tools:not([hidden]){top:auto;bottom:env(safe-area-inset-bottom);--bar-shift:100%}
+.reader.android :is(.reader-header,.reader-footer){
+  height:var(--bar-height);min-height:0;padding:6px var(--bar-gutter);gap:8px;
+  background:var(--surface)
+}
+.reader.android .reader-title{flex:1;gap:4px}
+.reader.android .reader-title>button:last-child{min-height:44px;justify-content:center}
+.reader.android .reader-title b{max-width:100%}
+.reader.android .read-actions{gap:4px}
+.reader.android .reader-tools .ico,.reader.android .zoom .ico{width:44px;height:44px}
+.reader.android .reader-tools :is(input,button),.reader.android .mode-choices button,.reader.android .zoom-value{min-height:44px}
+.reader.android .reader-footer{gap:4px}
+.reader.android .reader-body{padding-block:var(--bar-height);scroll-padding-block:var(--bar-height);touch-action:manipulation}
+.reader.android :is(.single,.double):not(.zoomed){touch-action:pan-y pinch-zoom}
+.reader.android.immersive :is(.single,.double){padding-block:0;scroll-padding-block:0}
+.reader.android .end{flex-wrap:wrap;gap:12px}
+@media(max-width:380px){
+  .reader.android .language svg{display:none}
+  .reader.android .reader-footer .page-counter{min-width:0;padding-inline:8px}
+}
+@media(min-width:600px) and (orientation:portrait){
+  .reader.android{--bar-height:72px;--bar-gutter:16px}
+  .reader.android .wide-tools{display:flex}
+  .reader.android .reader-header .mode-choices button{min-width:44px;padding-inline:8px}
+  .reader.android .reader-footer,.reader.android .reader-title{gap:12px}
+}
+@media(min-width:760px) and (orientation:portrait){
+  .reader.android .reader-header .mode-choices span{display:inline}
+}
+@media(prefers-reduced-motion:no-preference){
+  .reader.android .reader-tools{transition:translate .22s cubic-bezier(.2,.75,.25,1),opacity .16s ease}
+  .reader.android .reader-tools[inert]{translate:0 var(--bar-shift)}
+  @starting-style{.reader.android .reader-tools:not([hidden]){translate:0 var(--bar-shift)}}
+  .reader.android :is(.single,.double){transition:padding-block .22s cubic-bezier(.2,.75,.25,1)}
+}

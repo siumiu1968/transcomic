@@ -6,6 +6,7 @@ import reader from './Reader.css?inline'
 import controls from './Controls.css?inline'
 import search from './SearchFilters.css?inline'
 import motion from './motion.css?inline'
+import androidStyles from './Android.css?inline'
 
 class TransComicWorkspace extends HTMLElement {
   private view?: Root
@@ -23,11 +24,12 @@ class TransComicWorkspace extends HTMLElement {
     if (this.view) return
     const shadow = this.shadowRoot ?? this.attachShadow({mode:'open'})
     const skin = document.createElement('style')
-    skin.textContent = base + styles + reader + controls + search + motion
+    const android = /TransComicAndroid\//.test(navigator.userAgent)
+    skin.textContent = base + styles + reader + controls + search + motion + (android ? androidStyles : '')
     const container = document.createElement('div')
     shadow.replaceChildren(skin, container)
     this.view = createRoot(container)
-    this.view.render(<App/>)
+    this.view.render(<App android={android}/>)
   }
   disconnectedCallback() {
     const previous = this.view
