@@ -1,3 +1,14 @@
+import type { ReaderPage } from './types'
+
+export type NotesMode = 'auto' | 'show' | 'hide'
+
+// Some pages have no lettered image. The text below the original is then
+// the only translation, so keep it in automatic mode.
+export function translatedPage(page:ReaderPage, mode:NotesMode) {
+  const show=mode==='show'||(mode==='auto'&&page.premiumUrl===page.originalUrl)
+  return {...page,translatedUrl:page.premiumUrl??null,notes:show?page.premiumNotes:undefined}
+}
+
 type Sheet = {width:number; height:number}
 
 // Keep the cover, back cover, wide spreads and vertical strips on their own.
@@ -19,17 +30,24 @@ export function readingWindow(pages:Sheet[],index:number,double:boolean) {
 }
 
 export type Anchor={index:number; x:number; y?:number; u:number; v:number}
+function anchorRect(view:HTMLElement,index:number) {
+  const page=view.querySelector<HTMLElement>('[data-index="'+index+'"]')
+  // In a strip the caption adds height below the image. Anchor to the
+  // artwork so hiding a long translation cannot move the panel being read.
+  const image=view.classList.contains('long')?page?.querySelector('img')?.getBoundingClientRect():undefined
+  return image?.height?image:page?.getBoundingClientRect()
+}
 export function captureAnchor(view:HTMLElement,index:number,point?:{x:number;y:number}):Anchor|undefined {
   const bounds=view.getBoundingClientRect()
   const x=point?point.x-bounds.left:view.clientWidth/2
   const y=point?point.y-bounds.top:Math.min(180,view.clientHeight*.27)
-  const sheet=view.querySelector<HTMLElement>('[data-index="'+index+'"]')?.getBoundingClientRect()
+  const sheet=anchorRect(view,index)
   if(!sheet?.width||!sheet.height||!view.clientWidth||!view.clientHeight)return
   return {index,x:x/view.clientWidth,y:point?y/view.clientHeight:undefined,
     u:(bounds.left+x-sheet.left)/sheet.width,v:(bounds.top+y-sheet.top)/sheet.height}
 }
 export function restoreAnchor(view:HTMLElement,anchor:Anchor) {
-  const sheet=view.querySelector<HTMLElement>('[data-index="'+anchor.index+'"]')?.getBoundingClientRect()
+  const sheet=anchorRect(view,anchor.index)
   if(!sheet)return
   const bounds=view.getBoundingClientRect()
   const line=anchor.y===undefined?Math.min(180,view.clientHeight*.27):anchor.y*view.clientHeight

@@ -1,5 +1,5 @@
 import { PageDirectory } from './PageDirectory'
-import { captureAnchor, readingWindow, restoreAnchor, type Anchor } from './reading'
+import { captureAnchor, readingWindow, restoreAnchor, translatedPage, type Anchor, type NotesMode } from './reading'
 import { GlassSelect } from './GlassSelect'
 import { useChinese } from './useChinese'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
@@ -44,6 +44,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const [layout,setLayout]=useState<Layout>(()=>readLocal<Layout>('layout','long'))
   const [rtl,setRtl]=useState(()=>readLocal('rtl',true))
   const [translated,setTranslated]=useState(()=>readLocal('translated',true))
+  const [notesMode,setNotesMode]=useState(()=>readLocal<NotesMode>('notesMode','auto'))
   const [zoom,setZoom]=useState(1)
   const [current,setCurrent]=useState(()=>Math.max(0,(route.imagePage??readingMarks().find(m=>m.id===chapterId)?.page??1)-1))
   const [requestedModal,setModal]=useState<Modal>(route.imagePage?'studio':'')
@@ -159,7 +160,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     observer.observe(viewport)
     document.addEventListener('visibilitychange',restore)
     return()=>{observer.disconnect();document.removeEventListener('visibilitychange',restore)}
-  },[zoom,clean,layout,showTranslation,data,pageCount,rtl,modal])
+  },[zoom,clean,layout,showTranslation,notesMode,data,pageCount,rtl,modal])
   useEffect(()=>{
     const viewport=view.current
     // Scroll and focus restoration behind a dialog must not overwrite a saved place.
@@ -220,7 +221,10 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   }
   if(!data)return <div className="reader waiting"><Back go={exit} label="返回"/>{error?<Message retry={()=>setReload(n=>n+1)}>{error}</Message>:<Loading>正在載入漫畫頁面…</Loading>}</div>
   const visible=(layout==='long'?data.pages:data.pages.slice(spread.first,spread.after))
-    .map(p=>({...p,translatedUrl:p.premiumUrl??null,notes:p.premiumNotes??[]}))
+    .map(p=>translatedPage(p,notesMode))
+  const currentPage=data.pages[current]
+  const textOnly=currentPage?.premiumNotes?.length&&currentPage.premiumUrl===currentPage.originalUrl
+  const translationLabel=!any?'翻譯':!showTranslation?'原文':textOnly?(notesMode==='hide'?'原文':'旁譯'):'譯圖'
   const imageDialog=()=>setModal('translation')
   const switcher=<Segments label="閱讀模式" className="mode-choices">{modes.map(([id,label,Icon])=><button key={id} title={label} aria-label={label} aria-pressed={layout===id} onClick={()=>changeMode(id)}><Icon/><span>{label}</span></button>)}</Segments>
   const zoomer=<div className="zoom"><IconButton label="縮小" disabled={zoom<=.6} onClick={()=>setZoom(z=>Math.max(.6,z-.15))}><ZoomOut/></IconButton><button className="zoom-value" aria-label="重設縮放" onClick={()=>setZoom(1)}>{Math.round(zoom*100)}%</button><IconButton label="放大" disabled={zoom>=2} onClick={()=>setZoom(z=>Math.min(2,z+.15))}><ZoomIn/></IconButton></div>
@@ -228,7 +232,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     {!clean&&<header className="reader-header">
       <div className="reader-title"><IconButton label="返回" onClick={exit}><ArrowLeft/></IconButton><button onClick={()=>go({...route,read:undefined,book:data.series.hid})}><b>{name}</b><span>第 {data.chapter.number} 話</span></button></div>
       <div className="wide-tools">{switcher}{zoomer}</div>
-      <div className="read-actions">{status?.premium.allowed&&<button className="language" aria-pressed={showTranslation} onClick={translateToggle}><Languages/>{showTranslation?data.pages[current]?.premiumNotes?.length&&data.pages[current]?.premiumUrl===data.pages[current]?.originalUrl?'旁譯':'譯圖':any?'原文':'翻譯'}</button>}
+      <div className="read-actions">{status?.premium.allowed&&<button className="language" aria-pressed={showTranslation} onClick={translateToggle} title={showTranslation?'關閉譯文':any?'顯示譯文':'翻譯這一話'}><Languages/>{translationLabel}</button>}
         {status?.premium.allowed&&any&&<IconButton label="圖片翻譯" onClick={imageDialog}><ImageIcon/></IconButton>}
         <IconButton label="閱讀設定" onClick={()=>setModal('settings')}><Settings2/></IconButton>
         {document.fullscreenEnabled&&<IconButton label={fullscreen?'離開全螢幕':'全螢幕'} className="fs" onClick={()=>void full()}>{fullscreen?<Minimize2/>:<Expand/>}</IconButton>}
@@ -283,6 +287,14 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
       <div className="form-row">閱讀模式{switcher}</div>
       <div className="form-row">縮放{zoomer}</div>
       {layout!=='long'&&<div className="form-row">翻頁方向<GlassSelect label="翻頁方向" value={rtl?'rtl':'ltr'} onChange={v=>{setRtl(v==='rtl');writeLocal('rtl',v==='rtl')}}><option value="rtl">從右至左</option><option value="ltr">從左至右</option></GlassSelect></div>}
+      {status?.premium.allowed&&<div className="form-row">頁底旁譯<GlassSelect label="頁底旁譯" value={notesMode} onChange={value=>{
+        if(view.current)anchor.current=captureAnchor(view.current,current)
+        setNotesMode(value as NotesMode);writeLocal('notesMode',value)
+      }}>
+        <option value="auto">只在沒有譯圖時顯示</option>
+        <option value="show">全部顯示</option>
+        <option value="hide">全部隱藏</option>
+      </GlassSelect></div>}
       <div className="sheet-actions"><button className="secondary" onClick={()=>{setReload(v=>v+1);setModal('')}}>更新譯文</button>
         {status?.premium.allowed&&<button className="secondary" onClick={imageDialog}>圖片翻譯</button>}
         <button className="secondary" onClick={()=>{setClean(true);setModal('')}}>隱藏工具列</button></div>
