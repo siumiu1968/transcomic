@@ -3,7 +3,7 @@ import sharp from 'sharp'
 import { config } from './config.js'
 import { sourceImageIdentity, type Store } from './db.js'
 import { editionTerms, matchingTerms } from './glossary.js'
-import { editImage, imageModel, imageSettings } from './image-api.js'
+import { editImage, InvalidEdit, imageModel, imageSettings } from './image-api.js'
 import { buildOcrHints, detectOcrWordsDetailed, type OcrDetection } from './ocr.js'
 import { findUncoveredDialogueHints } from './translator.js'
 import { separateEstimate } from './image-layout.js'
@@ -248,6 +248,8 @@ export class ImageJobs {
       this.store.db.prepare('UPDATE premium_edits SET status=?,error=? WHERE id=?')
         .run(warnings.length?'review':'completed',warnings.join('，'),sheet.id)
     } catch (e) {
+      if(e instanceof InvalidEdit)this.store.db.prepare('UPDATE premium_edits SET input_tokens=?,output_tokens=? WHERE id=?')
+        .run(e.inputTokens??null,e.outputTokens??null,sheet.id)
       const error=e instanceof PremiumInputError ? e.message : '未能核對譯圖，請檢查圖片服務。'
       this.store.db.prepare("UPDATE premium_edits SET status='failed',error=? WHERE id=?").run(error,sheet.id)
     }

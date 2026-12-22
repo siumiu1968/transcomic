@@ -10,7 +10,8 @@ import { batchLimits, GptBatch } from './gpt-batch.js'
 import { reviewSpread, sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
 import { proofread, translatePanels, letteringPrompt, type Lettering } from './gpt-lettering.js'
 import { hasDialect, notebook } from './gpt-continuity.js'
-import { editImage, ImageContentDeclined, imageModel, imageSettings } from './image-api.js'
+import { changedMargins, repairBox, mergeRepair, type PageReport } from './gpt-repair.js'
+import { editImage, InvalidEdit, ImageContentDeclined, imageModel, imageSettings } from './image-api.js'
 import { ImageJobs } from './image-jobs.js'
 import { PremiumStore } from './premium.js'
 
@@ -246,12 +247,13 @@ test('translation, proof and review constrain output to the actual batch, includ
       assert.ok(items.required.includes('position'))
       const pages=positions.toReversed().map(position=>name==='lettering'?
         {position,kind:'letter',lines:['右上・你好'],effects:[],decisions:[]}:name==='verify_translation'?
-        {position,complete:true,changes:[]}:{position,problem:'',notes:[]})
+        {position,complete:true,changes:[]}:{position,problem:'',notes:[],kind:'pass',line:0,bounds:[]})
       return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify({pages})}]}]})
     }
     const draft=await translatePanels(originals,context,settings.key,send)
     const proof=await proofread(originals,draft.pages,context,settings.key,send)
     const checked=await reviewSpread(originals,originals.map(p=>p.image),context,settings.key,send)
+    assert.ok(checked.pages.every(row=>row.kind==='pass'))
     for(const {pages} of [draft,proof,checked])assert.deepEqual(pages.map(p=>p.position),positions)
   }
 })
@@ -583,7 +585,7 @@ test('per-job translation models are validated, retained and billed separately f
 })
 
 test('written Chinese checks preserve ordinary text and never publish a persistent dialect error',async t=>{
-  for(const line of ['唔好','佢哋','係！','幾時','我咪話咗囉','鍾意','嗰個'])assert.equal(hasDialect(line),true,line)
+  for(const line of ['唔好','佢哋','係！','幾時','我咪話咗囉','鍾意','嗰個','你就只識講','自細就'])assert.equal(hasDialect(line),true,line)
   for(const line of ['很有關係','聯繫','咯噔','唔……','嗯？','係數','沒有關係。'])assert.equal(hasDialect(line),false,line)
   const {batch,model,log,store}=await setup(t)
   const translate=model.translate
@@ -615,4 +617,256 @@ test('only supported choices enter long-term name memory, with aliases, unchange
   assert.ok(!result.journal.some(([,v])=>v==='將來'||v==='小城'))
   const prompt=letteringPrompt([{position:10,kind:'letter',lines:['左上・抵達西拉。'],effects:[]}],true,context)
   assert.match(prompt,/Syra/);assert.doesNotMatch(prompt,/亞里|Future/)
+})
+
+test('usable PNG, WebP and JPEG responses are fully decoded, never trusting the extension or retrying a broken response',async()=>{
+  const sheet={model:imageModel,width:1024,height:1024,prompt:'test'}
+  const raw=sharp({create:{width:1024,height:1024,channels:3,background:'#123456'}})
+  const png=await raw.clone().png().toBuffer()
+  let sends=0
+  const run=(b64?:string)=>editImage(sheet,png,settings.imageKey,async()=>{
+    sends++
+    return Response.json({data:[{b64_json:b64}],usage:{input_tokens:1550,output_tokens:720}})
+  })
+  for(const v of [png,await raw.clone().jpeg().toBuffer(),await raw.clone().webp().toBuffer()]){
+    const result=await run(v.toString('base64'))
+    assert.equal(result.outputTokens,720);assert.equal((await sharp(result.image).metadata()).format,'png')
+  }
+  for(const v of [undefined,'iVBORw0KGgo=',png.subarray(0,png.length/2).toString('base64'),
+      (await raw.clone().resize(640).png().toBuffer()).toString('base64'),png.toString('base64')+'#',png.toString('base64')+'=']){
+    await assert.rejects(run(v),e=>e instanceof InvalidEdit&&e.inputTokens===1550&&e.outputTokens===720)
+  }
+  assert.equal(sends,9)
+})
+
+test('an undecodable paid edit retains checked lines once and never replaces a published edition',async t=>{
+  const {batch,store,model}=await setup(t)
+  let sends=0
+  model.edit=async()=>{sends++;throw new InvalidEdit('無效資料',42,81)}
+  const j=batch.enqueue([101]).jobs[0]
+  await batch.idle()
+  assert.equal(j.status,'completed');assert.equal(sends,1);assert.equal(j.printed,2)
+  const pages=batch.pages(101,store.listPages(101))
+  assert.equal(pages.get(2)?.notes[0].translation,'船長，出發吧！')
+  assert.equal(store.db.prepare('SELECT output_tokens t FROM gpt_requests WHERE model=?').get(imageModel)?.t,81)
+  const rev=batch.enqueue([101],true).jobs[0]
+  await batch.idle();assert.notEqual(rev.status,'completed')
+  assert.deepEqual(batch.pages(101,store.listPages(101)),pages)
+})
+
+test('only a single evidenced, internal lettering issue qualifies for a small correction, with every outside pixel unchanged',async()=>{
+  const dimensions={width:1024,height:1536}
+  const report:PageReport={kind:'lettering',line:1,notes:[],bounds:[250,310,145,113],position:1,problem:'對白缺字'}
+  const lines=['中央・明天見。']
+  for(const invalid of [{kind:'meaning' as const},{kind:'missing' as const},{line:2},{problem:''},{bounds:[0,0,22,80]},
+    {bounds:[40,40,810,240]},{bounds:[120,120,420,410]},{bounds:[30.5,12,42,36]},{bounds:[100,40,400]}])
+    assert.equal(repairBox(dimensions,{...report,...invalid},lines),undefined)
+  const box=repairBox(dimensions,report,lines)!
+  assert.ok(box&&box.width*box.height<dimensions.width*dimensions.height*.16)
+  const basic=await sharp({create:{...dimensions,channels:3,background:'white'}}).png().toBuffer()
+  const fill=await sharp({create:{width:box.width,height:box.height,channels:3,background:'#4c4323'}}).png().toBuffer()
+  const patch=await sharp(fill).composite([{input:Buffer.from('<svg width="24" height="24"><rect width="24" height="24" fill="black"/></svg>'),top:20,left:20}]).png().toBuffer()
+  assert.equal(await mergeRepair(basic,basic,box),undefined)
+  assert.equal(await mergeRepair(basic,fill,box),undefined)
+  const unchanged=await sharp(basic).composite([{input:patch,top:box.top,left:box.left}]).png().toBuffer()
+  assert.equal(await mergeRepair(unchanged,patch,box),undefined)
+  const merged=await mergeRepair(basic,patch,box)
+  assert.ok(merged)
+  const pixels=await sharp(merged).removeAlpha().raw().toBuffer()
+  let changed=0
+  for(let i=0;i<pixels.length;i+=3){
+    const x=i/3%dimensions.width,y=Math.floor(i/3/dimensions.width)
+    if(pixels[i]===255&&pixels[i+1]===255&&pixels[i+2]===255)continue
+    assert.ok(x>=box.left+6&&x<box.left+box.width-6&&y>=box.top+6&&y<box.top+box.height-6)
+    changed++
+  }
+  assert.equal(changed,(box.width-12)*(box.height-12))
+  assert.deepEqual(await changedMargins(basic,merged),[])
+  const clipped=await sharp(basic).composite([{input:patch,top:0,left:260}]).png().toBuffer()
+  assert.deepEqual(await changedMargins(basic,clipped),['上'])
+  assert.deepEqual(await changedMargins(clipped,clipped),[])
+})
+
+test('a visual issue locks the script, leaves the clean sibling intact, and rechecks one candidate against its earlier version',async t=>{
+  const {batch,log,model,store}=await setup(t)
+  const visits:number[][]=[]
+  const review:typeof reviewSpread=async (pages,_,_ctx,_key,_send,_script,previous)=>{
+    visits.push(pages.map(p=>p.position))
+    if(visits.length===2)assert.ok(previous?.image.length&&previous.problem==='右上缺字')
+    return {...usage,pages:pages.map((p):PageReport=>p.position===1&&!previous?
+      {position:1,kind:'lettering',problem:'右上缺字',line:1,bounds:[280,350,140,150],notes:[]}:
+      {position:p.position,kind:'pass',problem:'',notes:[]})}
+  }
+  const edit=model.edit
+  model.edit=async(sheet,image,key)=>{
+    const output=await edit(sheet,image,key)
+    if(log.edits===2){
+      assert.match(sheet.prompt,/Close-up/)
+      output.image=await sharp(image).composite([{input:Buffer.from('<svg width="90" height="96"><circle cx="45" cy="48" r="38"/></svg>'),top:235,left:215}]).png().toBuffer()
+    }
+    return output
+  }
+  Object.assign(model,{review})
+  const j=batch.enqueue([101]).jobs[0];await batch.idle()
+  assert.deepEqual(visits,[[1,2],[1]])
+  assert.equal(log.edits,2);assert.equal(log.proof,1)
+  assert.equal(j.status,'completed')
+  assert.ok(batch.pages(101,store.listPages(101)).get(2)?.url)
+})
+
+test('if rechecking a paid fix is interrupted, a restart verifies the saved candidate without billing another image',async t=>{
+  const {batch,log,model,store,images,config,dir,sourcePages}=await setup(t,{edits:2})
+  let round=0
+  model.review=async pages=>{
+    if([2,3].includes(++round))throw new PageProblem('校對連線中斷。',true)
+    return {pages:pages.map(p=>({position:p.position,problem:p.position===1&&round===1?'漏字':'',notes:[]})),...usage}
+  }
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle();await batch.stop()
+  assert.equal(job.status,'review');assert.equal(log.edits,2)
+  assert.deepEqual(batch.recent(new Map([[job.id,true]]))[0].problems.map(p=>p.position),[1])
+  assert.equal(store.db.prepare('SELECT repair_sent FROM gpt_drafts WHERE position=1').get()?.repair_sent,1)
+  store.db.exec("UPDATE gpt_jobs SET status='running'; DELETE FROM gpt_problems; INSERT INTO gpt_pending SELECT id,1 FROM gpt_jobs;")
+  const resumed=new GptBatch(store,dir,sourcePages,images,config,model)
+  await resumed.idle()
+  assert.equal(resumed.recent(new Map([[job.id,true]]))[0].status,'completed')
+  assert.equal(log.edits,2);assert.equal(round,4)
+  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM gpt_drafts').get()?.n,0)
+  await resumed.stop()
+})
+
+test('a split clause outside the supplied strips requests a focused read and never turns into a blank guess',async()=>{
+  const image=await sharp({create:{width:160,height:420,channels:3,background:'#eee'}}).png().toBuffer()
+  const p={image,position:6,width:160,height:420,blank:false}
+  const payload=async(_url:unknown,init?:RequestInit)=>{
+    const body=JSON.parse(String(init?.body))
+    assert.match(body.instructions,/series logo/)
+    const result={pages:[{position:6,kind:'letter',seam:'previous',lines:['上方・是誰打了你？'],effects:[],decisions:[]}]}
+    return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(result)}]}]})
+  }
+  const ctx={story,number:1,terms:[] as [string,string][]}
+  assert.equal((await translatePanels([p],ctx,settings.key,payload)).pages[0].kind,'unclear')
+  assert.equal((await translatePanels([p],ctx,settings.key,payload,true)).pages[0].kind,'unclear')
+  assert.equal((await translatePanels([p],{...ctx,edges:[{side:'next',image}]},settings.key,payload,true)).pages[0].kind,'unclear')
+  const focus={...ctx,edges:[{side:'previous' as const,image}],recent:['走之前，先告訴我……']}
+  assert.equal((await translatePanels([p],focus,settings.key,payload,true)).pages[0].kind,'letter')
+})
+
+test('a glossary conflict needs evidence, catches normalized aliases and allows a corrected line or a different sense',async()=>{
+  const image=await sharp({create:{width:320,height:420,channels:3,background:'white'}}).png().toBuffer()
+  const pages=[{position:8,image,width:320,height:420,blank:false}]
+  const line={anchor:'A-RIA',choice:'艾莉雅',category:'name' as const,context:'船長',position:8,number:3,confirmed:true}
+  const row:Lettering={position:8,kind:'letter',lines:['右上・艾莉雅來了。'],effects:[],journal:[line]}
+  const check=async(draft:Lettering,conflict:boolean,fix=false)=>proofread(pages,[draft],{story,number:3,terms:[]},settings.key,async(_url,init)=>{
+    const body=JSON.parse(String(init?.body))
+    const notice=JSON.parse(body.input[0].content[1].text).possibleConflicts
+    assert.deepEqual(notice,conflict?[{line:1,source:'A-RIA',proposed:'艾莉雅',expected:'亞里'}]:undefined)
+    const result={pages:[{position:8,complete:true,changes:fix?[{line:1,translation:'亞里來了。'}]:[]}]}
+    return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(result)}]}]})
+  })
+  assert.equal((await check(row,true)).pages[0].kind,'unclear')
+  const fixed=(await check(row,true,true)).pages[0]
+  assert.equal(fixed.kind,'letter');assert.deepEqual(fixed.lines,['右上・亞里來了。'])
+  assert.deepEqual(fixed.journal,[])
+  for(const exception of [{category:'context' as const},{confirmed:false},{anchor:'Arrie'},{choice:'小里'}])
+    assert.equal((await check({...row,journal:[{...line,...exception}]},false)).pages[0].kind,'letter')
+})
+
+test('a new spelling within a pair is checked before sending either page for editing',async t=>{
+  const {batch,model,log}=await setup(t)
+  const attempts:number[][]=[]
+  const translate:typeof translatePanels=async(pages,context)=>{
+    attempts.push(pages.map(p=>p.position))
+    if(pages.length===1)assert.ok(sceneContext(context).glossary.some(([k,v])=>k==='Syra'&&v==='西拉'))
+    return {...usage,pages:pages.map(p=>{
+      const choice=p.position===1||pages.length===1?'西拉':'希拉'
+      return {position:p.position,kind:'letter' as const,lines:['右上・船長，出發吧！','下・前往'+choice+'。'],effects:[],
+        journal:[{anchor:'Syra',choice,category:'place' as const,context:'城名',number:context.number,position:p.position,confirmed:true}]}
+    })}
+  }
+  const edit=model.edit
+  Object.assign(model,{translate})
+  model.edit=async(sheet,...params)=>{
+    assert.match(sheet.prompt,/西拉/);assert.doesNotMatch(sheet.prompt,/希拉/)
+    return edit(sheet,...params)
+  }
+  const job=batch.enqueue([101]).jobs[0];await batch.idle()
+  assert.deepEqual(attempts,[[1,2],[2]]);assert.equal(log.edits,1);assert.equal(job.status,'completed')
+})
+
+test('a single outage during image proof recovers automatically with no second image charge',async t=>{
+  const {batch,model,log}=await setup(t,{edits:1})
+  const verify=model.review
+  let n=0
+  model.review=async(...args)=>{
+    if(++n===1)throw new PageProblem('連線中斷。',true)
+    return verify(...args)
+  }
+  const [job]=batch.enqueue([101]).jobs;await batch.idle()
+  assert.equal(job.status,'completed');assert.equal(n,2);assert.equal(log.edits,1)
+})
+
+test('an uncertain visual report preserves checked dialogue without a speculative new edit',async t=>{
+  const {batch,model,log}=await setup(t)
+  model.review=async pages=>({...usage,pages:pages.map(p=>({position:p.position,kind:'uncertain',problem:'證據不足',notes:[]}))})
+  const [job]=batch.enqueue([101]).jobs;await batch.idle()
+  assert.equal(job.status,'completed');assert.equal(job.printed,2);assert.equal(log.edits,1)
+})
+
+test('a valid but empty image is never released as a translated page or used to replace a good edition',async t=>{
+  const {batch,store,model}=await setup(t)
+  const edit=model.edit
+  const empty:typeof edit=async(_s,image)=>{
+    const {width,height}=await sharp(image).metadata()
+    return {image:await sharp({create:{width,height,channels:3,background:'white'}}).png().toBuffer(),...usage}
+  }
+  model.edit=empty
+  const first=batch.enqueue([101]).jobs[0];await batch.idle()
+  assert.equal(first.status,'completed');assert.equal(first.printed,2);assert.equal(first.generated,0)
+  model.edit=edit
+  const second=batch.enqueue([101],true).jobs[0];await batch.idle()
+  assert.equal(second.status,'completed')
+  const old=batch.pages(101,store.listPages(101))
+  model.edit=empty
+  const third=batch.enqueue([101],true).jobs[0];await batch.idle()
+  assert.equal(third.status,'review');assert.deepEqual(batch.pages(101,store.listPages(101)),old)
+})
+
+test('if two pages need attention a malformed recheck on the first does not suppress the second repair',async t=>{
+  const {batch,model,log,store}=await setup(t)
+  const review:typeof reviewSpread=async(pages,_image,_context,_key,_send,_script,previous)=>{
+    if(previous&&pages[0].position===1)throw new PageProblem('核對頁碼不符。')
+    return {...usage,pages:pages.map(p=>({position:p.position,notes:[],problem:previous?'':'畫框缺角',kind:previous?'pass' as const:'art' as const}))}
+  }
+  Object.assign(model,{review})
+  const [job]=batch.enqueue([101]).jobs;await batch.idle()
+  assert.equal(job.status,'review')
+  assert.deepEqual(batch.recent(new Map([[job.id,true]]))[0].problems.map(p=>p.position),[1])
+  assert.ok(batch.pages(101,store.listPages(101)).get(2)?.url)
+  assert.equal(log.edits,3);assert.equal(log.proof,1)
+})
+
+test('a report of missing script causes a fresh read of that page and checks the additional text before its only repair',async t=>{
+  const {batch,model,log}=await setup(t)
+  const visits:number[][]=[]
+  const translate=model.translate,edit=model.edit
+  model.translate=async(pages,...rest)=>{
+    visits.push(pages.map(p=>p.position))
+    const draft=await translate(pages,...rest)
+    if(pages.length===1)draft.pages[0].lines.push('中央・稍等一下。')
+    return draft
+  }
+  model.edit=async(sheet,...params)=>{
+    if(log.edits===1)assert.match(sheet.prompt,/稍等一下/)
+    return edit(sheet,...params)
+  }
+  const review:typeof reviewSpread=async(pages,_image,_context,_key,_send,script,previous)=>{
+    if(previous)assert.deepEqual(script,[['右上・船長，出發吧！','中央・稍等一下。']])
+    return {...usage,pages:pages.map((p):PageReport=>p.position===2&&!previous?
+      {position:2,notes:[],problem:'少了一句',kind:'missing'}:{position:p.position,notes:[],problem:'',kind:'pass'})}
+  }
+  Object.assign(model,{review})
+  const [job]=batch.enqueue([101]).jobs;await batch.idle()
+  assert.deepEqual(visits,[[1,2],[2]])
+  assert.equal(log.edits,2);assert.equal(log.proof,2);assert.equal(job.status,'completed')
 })
