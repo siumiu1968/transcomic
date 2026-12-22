@@ -67,6 +67,9 @@ export const dialogueModels={
   'gpt-5.4':'GPT-5.4',
 } as const
 export interface Job {
+  group?: string
+  poster_url?: string
+  poster_medium?: string
   dialogue_model?:keyof typeof dialogueModels
   phase?: 'waiting_source' | 'loading_source'
   target_page?: number
