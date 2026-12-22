@@ -1,12 +1,7 @@
 import type { ReaderPage } from './types'
 
-export type NotesMode = 'auto' | 'show' | 'hide'
-
-// Some pages have no lettered image. The text below the original is then
-// the only translation, so keep it in automatic mode.
-export function translatedPage(page:ReaderPage, mode:NotesMode) {
-  const show=mode==='show'||(mode==='auto'&&page.premiumUrl===page.originalUrl)
-  return {...page,translatedUrl:page.premiumUrl??null,notes:show?page.premiumNotes:undefined}
+export function translatedPage(page:ReaderPage) {
+  return {...page,translatedUrl:page.premiumUrl??null}
 }
 
 type Sheet = {width:number; height:number}

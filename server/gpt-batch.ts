@@ -174,8 +174,20 @@ export class GptBatch {
   pages(id:number,rows:PageRow[]) {
     return new Map([...this.records(id,rows)].map(([n,r])=>[n,{
       url:r.file?'/transcomic/api/premium/batch/'+id+'/'+n+'?v='+r.job_id:undefined,
+      inlineUrl:JSON.parse(r.notes).length?'/transcomic/api/premium/lettering/'+id+'/'+n+'?v='+r.job_id:undefined,
       notes:JSON.parse(r.notes) as PageNote[],
     }]))
+  }
+  lettering(id:number,n:number,version:string){
+    const rows=this.store.listPages(id)
+    const r=this.records(id,rows).get(n)
+    if(!r||r.job_id!==version)return
+    const notes=JSON.parse(r.notes) as PageNote[]
+    if(!notes.length)return
+    const script=this.store.db.prepare("SELECT json_array_length(content,'$.lines') AS count FROM gpt_scripts WHERE chapter_id=? AND position=? AND source=?")
+      .get(id,n,r.source) as {count:number}|undefined
+    // A printed page already contains the dialogue. Only its effects remain.
+    return {notes,dialogue:r.file?0:script?.count??notes.length,file:r.file,original:rows.find(p=>p.position===n)?.original_path}
   }
   file(id:number,n:number,version:string){
     const r=this.records(id,this.store.listPages(id)).get(n)

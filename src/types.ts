@@ -93,9 +93,7 @@ export interface ReaderPage {
   status: string
   originalUrl: string
   translatedUrl: string | null
-  notes?: {position:string; source:string; translation:string}[]
   premiumUrl?: string
-  premiumNotes?: ReaderPage['notes']
   needsRetranslation?: boolean
 }
 export interface ChapterData { chapter: Chapter; series: Series; pages: ReaderPage[] }

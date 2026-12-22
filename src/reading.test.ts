@@ -2,20 +2,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { captureAnchor, readingWindow, restoreAnchor, translatedPage } from './reading.ts'
 
-test('reader note preference preserves the artwork and keeps text-only translations by default',()=>{
-  const notes=[{position:'右上',source:'',translation:'沙沙'}]
+test('use the inline edition when available, keeping the unmodified original selectable',()=>{
   const page={position:1,width:300,height:450,status:'completed',originalUrl:'source',
-    translatedUrl:null,premiumUrl:'lettered',premiumNotes:notes}
-  const fallback={...page,premiumUrl:page.originalUrl}
-  assert.equal(translatedPage(page,'auto').notes,undefined)
-  assert.equal(translatedPage(fallback,'auto').notes,notes)
-  for(const p of [page,fallback]){
-    assert.equal(translatedPage(p,'hide').notes,undefined)
-    assert.equal(translatedPage(p,'hide').translatedUrl,p.premiumUrl)
-    assert.equal(translatedPage(p,'show').notes,notes)
-    assert.equal(p.premiumNotes,notes)
-  }
-  assert.equal(translatedPage({...page,premiumUrl:undefined,premiumNotes:undefined},'show').translatedUrl,null)
+    translatedUrl:null,premiumUrl:'lettered'}
+  assert.equal(translatedPage(page).translatedUrl,'lettered')
+  assert.equal(translatedPage(page).originalUrl,'source')
+  assert.equal(translatedPage({...page,premiumUrl:'source'}).translatedUrl,'source')
+  assert.equal(translatedPage({...page,premiumUrl:undefined}).translatedUrl,null)
 })
 
 test('changing notes above and below a long comic keeps the same panel in view',()=>{
