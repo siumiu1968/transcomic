@@ -5,6 +5,7 @@ import { Check, ChevronDown } from 'lucide-react'
 interface Option { value: string; children: string; disabled?: boolean }
 interface Props {
   label: string
+  maxHeight?: number
   value: string
   onChange: (value: string) => void
   disabled?: boolean
@@ -12,7 +13,7 @@ interface Props {
 }
 
 // Keep focus on the combobox. The top layer lets a long list escape a scrolling dialog.
-export function GlassSelect({label,value,onChange,disabled,children}:Props) {
+export function GlassSelect({label,value,onChange,disabled,children,maxHeight}:Props) {
   const options=Children.toArray(children).flatMap(child=>isValidElement<Option>(child)?[child.props]:[])
   const selected=Math.max(0,options.findIndex(o=>o.value===value))
   const [active,setActive]=useState(-1)
@@ -28,7 +29,7 @@ export function GlassSelect({label,value,onChange,disabled,children}:Props) {
     trigger.current?.focus({preventScroll:true})
     onChange(item.value)
   }
-  useMenuPosition(open, trigger, list, close)
+  useMenuPosition(open, trigger, list, close, 208, maxHeight)
   useLayoutEffect(()=>{
     if(open)list.current?.children[active]?.scrollIntoView({block:'nearest',behavior:'instant'})
   },[active,open])

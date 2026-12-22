@@ -67,7 +67,11 @@ progress::-moz-progress-bar{background:var(--accent);border-radius:8px}
 .notice,.saved-note{display:flex;align-items:center;justify-content:space-between;gap:12px;line-height:1.5;font-size:14px;color:var(--error);margin:16px 0;background:color-mix(in srgb,var(--error) 8%,transparent);padding:12px 17px;border-radius:12px}
 .notice button,.saved-note button{font-weight:650;color:inherit;text-decoration:underline;text-underline-offset:3px;min-height:28px}
 .notice.verify-comix{background:var(--soft);color:var(--ink);flex-wrap:wrap}
-.notice.verify-comix button{color:var(--active);background:var(--highlight);text-decoration:none;min-height:40px}
+.notice.verify-comix .secondary{color:var(--active);background:var(--highlight);text-decoration:none;min-height:40px}
+.notice.verify-comix .quiet{color:var(--active);text-decoration:none;padding:6px}
+.import-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.reader-import{position:fixed;left:50%;transform:translateX(-50%);bottom:88px;z-index:30;width:min(680px,94vw)}
+.reader-import .notice{background:var(--surface);margin:0;border:1px solid var(--line)}
 .saved-note{margin:12px 0 0;padding:0;background:none;color:var(--muted);font-size:13px}
 .toast{position:fixed;z-index:120;bottom:calc(30px + env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);background:var(--heavy);color:var(--on-heavy);padding:11px 14px 11px 18px;display:flex;align-items:center;gap:16px;border-radius:13px;box-shadow:0 6px 28px #0002;max-width:min(92vw,560px);width:max-content}
 .toast .ico{width:28px;height:28px}

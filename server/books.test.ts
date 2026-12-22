@@ -70,6 +70,26 @@ test('only a verified complete catalogue permits a whole-series request',async t
   assert.equal(books.info(series.hid)?.chapters.length,3)
 })
 
+test('the first grouped import reindexes legacy pages but keeps their chapter data',t=>{
+  const {books}=setup(t)
+  for(const n of [1,2,3])books.record(makePage(n))
+  assert.equal(books.info(series.hid)?.complete,true)
+  const page=(n:number)=>{
+    const data=makePage(n)
+    data.chapters[0].group='Harbour'
+    return books.record(data,'',true)
+  }
+  const first=page(1)
+  assert.equal(first.nextPage,2)
+  assert.equal(first.editions.length,3)
+  assert.equal(first.complete,false)
+  assert.equal(page(2).nextPage,3)
+  const last=page(3)
+  assert.equal(last.imported,true)
+  assert.equal(last.complete,true)
+  assert.ok(last.editions.every(c=>c.group==='Harbour'))
+})
+
 test('legacy library entries stay saved, duplicate chapters prefer completed translations',t=>{
   const {store,books}=setup(t)
   store.upsertSeries(series)

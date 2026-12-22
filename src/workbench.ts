@@ -25,11 +25,42 @@ export function filterChapters(chapters: Chapter[], filter: ChapterFilter, query
   })
 }
 
+export function editionRows(book:Book,group=''){
+  const rows=book.editions?.length?book.editions:book.chapters
+  return group?rows.filter(c=>c.group===group):rows
+}
+
+export function releaseGroups(book:Book){
+  return [...new Set(editionRows(book).map(c=>c.group).filter((name):name is string=>!!name))]
+    .sort((a,b)=>a.localeCompare(b,'en'))
+}
+
+// For automatic selections, prefer an already translated or in-progress release.
+export function batchChapters(book:Book,group:string){
+  if(!group)return book.chapters
+  const rows=new Map<number,Chapter>()
+  const rank=(c:Chapter)=>translatedChapter(c)?4:isBusy(c)?3:c.premiumPages?2:c.page_count?1:0
+  for(const c of editionRows(book,group)){
+    const current=rows.get(c.number)
+    if(!current||rank(c)>rank(current))rows.set(c.number,c)
+  }
+  return [...rows.values()]
+}
+
+// Never step sideways to another version of the same chapter.
+export function readingSequence(book:Book,id:number){
+  const current=editionRows(book).find(c=>c.id===id)
+  if(!current?.group)return book.chapters
+  const rows=new Map<number,Chapter>()
+  for(const c of editionRows(book,current.group))if(!rows.has(c.number)||c.id===id)rows.set(c.number,c)
+  return [...rows.values()].sort((a,b)=>b.number-a.number)
+}
+
 // A title can have several releases of one chapter, plus isolated rows from
 // searches and Start reading. Only reveal pages contiguous with the chosen end.
-export function chapterList(book:Book,ascending:boolean,filter:ChapterFilter,query:string){
+export function chapterList(book:Book,ascending:boolean,filter:ChapterFilter,query:string,group=''){
   let nextPage:number|null=null
-  let rows=book.chapters
+  let rows=editionRows(book,group)
   if(!book.complete&&!query.trim()&&(filter==='all'||filter==='pending')){
     const included=new Set<number>()
     let page=ascending&&book.lastPage?book.lastPage:1
@@ -46,17 +77,17 @@ export function chapterList(book:Book,ascending:boolean,filter:ChapterFilter,que
 }
 
 export const chapterBatch=40
-export async function moreChapters(initial:Book,ascending:boolean,filter:ChapterFilter,goal:number,load:(page:number)=>Promise<Book>){
+export async function moreChapters(initial:Book,ascending:boolean,filter:ChapterFilter,goal:number,load:(page:number)=>Promise<Book>,group=''){
   let book=initial
-  let list=chapterList(book,ascending,filter,'')
+  let list=chapterList(book,ascending,filter,'',group)
   const visited=new Set<number>()
-  // Count visible, distinct chapters, not source pages or alternate releases.
+  // Count only releases that match the current selection.
   while(list.nextPage!==null&&list.matching.length<goal){
     const page=list.nextPage
     if(page<1||page>1000||visited.has(page))throw new Error('目錄未有更新，請再試。')
     visited.add(page)
     book=await load(page)
-    list=chapterList(book,ascending,filter,'')
+    list=chapterList(book,ascending,filter,'',group)
   }
   return book
 }

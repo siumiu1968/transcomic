@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "TransComic · Chrome 匯入",
+  "description": "在 Comix 完成驗證後，只將選定作品的目錄或單話圖片交給 TransComic。",
+  "version": "1.0.0",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "pageCapture"
+  ],
+  "host_permissions": [
+    "https://comix.li/*"
+  ],
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://aulama.org/transcomic/*"
+      ],
+      "js": [
+        "workspace.js"
+      ],
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://comix.li/title/*"
+      ],
+      "js": [
+        "source.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

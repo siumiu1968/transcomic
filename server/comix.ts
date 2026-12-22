@@ -1,7 +1,7 @@
 import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'patchright'
 import { filterKey, menus, parseFilters, parseTerms, ratingsFor, selectedTerms, termTypes, validTerm, isTermType, type TermLabels, type Filters, type Term, type TermType } from './filters.js'
 import { config } from './config.js'
-import { COMIX, comixOrigin, comixOrigins, allowedCover, browsePath, discoverFrom, parseChapter, parseSeries, parseShelf, preferredChapters, validChapter, validHid, type BookPage, type Discover, type SearchPage } from './catalog.js'
+import { COMIX, comixOrigin, comixOrigins, allowedCover, browsePath, discoverFrom, parseChapter, parseSeries, parseShelf, validChapter, validHid, type BookPage, type Discover, type SearchPage } from './catalog.js'
 import type { SourceChapter, SourcePage, SourceSeries } from './types.js'
 
 export interface SourceImageRequest { chapterUrl?: string; pagePosition?: number; scramble?: boolean }
@@ -172,7 +172,7 @@ export class ComixClient implements ComicSource {
     return {pending:true}
   }
   private hold(page:Page,ready:()=>Promise<boolean>) {
-    if(config.browserHeadless)return new Error('Comix 要求人機驗證，請連接可操作的瀏覽器後再試。')
+    if(config.browserHeadless)return new Error(verificationMessage)
     this.verified=false
     this.verification??={page,url:page.url().split('#')[0],ready,deadline:Date.now()+15*60_000}
     return new Error(verificationMessage)
@@ -460,6 +460,7 @@ export class ComixClient implements ComicSource {
           const primary = item.querySelector('.mchap-row__primary')
           return { href: primary?.getAttribute('href') || '', label: primary?.querySelector('.mchap-row__ch')?.textContent || '',
             name: primary?.querySelector('.mchap-row__name, .mchap-row__title')?.textContent || '',
+            group: item.querySelector('.mchap-row__group')?.textContent || 'Unknown Group',
             volume: item.querySelector('.mchap-row__vol')?.textContent || '', official: !!item.querySelector('.is-official') }
         }),
       }))
@@ -470,7 +471,7 @@ export class ComixClient implements ComicSource {
       const sourceCount = Number(result.total) || result.links.length
       const lastPage = Math.max(Math.ceil(sourceCount / 20), requested + Number(result.hasNext))
       if (!query && (result.hasNext && !result.total || result.links.length !== Math.min(20,sourceCount-(requested-1)*20))) throw new Error('Comix 目錄頁未載入完整，請重試。')
-      return { series, chapters: preferredChapters(chapters), page: requested, lastPage, sourceCount, complete: !query && lastPage === 1 && !result.hasNext }
+      return { series, chapters, page: requested, lastPage, sourceCount, complete: !query && lastPage === 1 && !result.hasNext }
   }
 
   private openReader(tab:Tab,path:string,id?:number) {

@@ -27,6 +27,7 @@ export interface SourceChapter {
   volume: number
   name: string
   language: string
+  group?: string
   isOfficial?: boolean
   createdAtFormatted?: string
   url: string

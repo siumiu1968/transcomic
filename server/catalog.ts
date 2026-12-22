@@ -68,7 +68,7 @@ export function parseShelf(value: unknown, ratings = ratingsFor({})): SourceSeri
   return [...items.values()]
 }
 
-export interface ChapterLink { href: string; label?: string; name?: string; official?: boolean; volume?: string }
+export interface ChapterLink { href: string; label?: string; name?: string; group?: string; official?: boolean; volume?: string }
 export function parseChapter(hid: string, row: ChapterLink): SourceChapter | undefined {
   if (!validChapter(row.href, undefined, hid)) return
   const id = Number(row.href.split('/').at(-1)?.split('-')[0])
@@ -76,7 +76,7 @@ export function parseChapter(hid: string, row: ChapterLink): SourceChapter | und
   const number = Number(num)
   if (!Number.isSafeInteger(id) || id < 1 || !Number.isFinite(number) || number < 0) return
   return { id, number, volume: Number(row.volume?.match(/\d+/)?.[0]) || 0, mangaId: 0,
-    name: string(row.name, 240), language: 'en', url: row.href, isOfficial: !!row.official }
+    name: string(row.name, 240), ...(row.group!==undefined?{group:string(row.group,100)||'Unknown Group'}:{}), language: 'en', url: row.href, isOfficial: !!row.official }
 }
 
 export function preferredChapters(chapters: SourceChapter[]): SourceChapter[] {
