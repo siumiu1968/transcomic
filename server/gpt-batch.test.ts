@@ -5,7 +5,8 @@ import path from 'node:path'
 import test, { type TestContext } from 'node:test'
 import sharp from 'sharp'
 import { Store } from './db.js'
-import { GptBatch } from './gpt-batch.js'
+import { PageProblem, RetryLater } from './gpt-errors.js'
+import { batchLimits, GptBatch } from './gpt-batch.js'
 import { reviewSpread, sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
 import { proofread, translatePanels, type Lettering } from './gpt-lettering.js'
 import { editImage, ImageContentDeclined, imageModel, imageSettings } from './image-api.js'
@@ -66,7 +67,7 @@ async function setup(t:TestContext,options:{provider?:boolean;blank?:boolean;edi
   }
   const batch=new GptBatch(store,dir,sourcePages,images,config,model)
   t.after(async()=>{await batch.stop();store.db.close();rmSync(dir,{recursive:true,force:true})})
-  return {store,batch,images,log,config}
+  return {store,batch,images,log,config,sourcePages,model,dir,page,blank}
 }
 
 test('provider-managed keys stay active, record usage and do not duplicate completed work',async t=>{
@@ -331,4 +332,152 @@ test('an unavailable opening does not block cached pages or set a later chapter 
   await batch.idle()
   assert.equal(log.guides,2)
   assert.equal(store.db.prepare('SELECT count(*) AS n FROM gpt_story').get()?.n,1)
+})
+
+test('a broken original leaves only that page for review, and a single retry touches no other page',async t=>{
+  const {store,batch,log,sourcePages,config}=await setup(t)
+  store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+  const read=sourcePages.original,visited:number[]=[]
+  sourcePages.original=async(id,n)=>{
+    visited.push(n)
+    if(n===1)throw Error('broken page')
+    if(n===3)return Buffer.from('bad image')
+    return read(id,n)
+  }
+  const changes:string[]=[]
+  const off=batch.onChange(id=>changes.push(id))
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle()
+  off()
+  assert.equal(job.status,'review')
+  assert.ok(changes.every(id=>id===job.id)&&changes.length>=3)
+  const history=()=>batch.recent(new Map([[job.id,true]]))[0]
+  assert.deepEqual(history().problems.map(p=>p.position),[1,3])
+  assert.equal(history().current_page,1)
+  assert.equal(log.edits,1)
+  assert.throws(()=>batch.retryPage(job.id,2))
+  assert.throws(()=>batch.retryPage(job.id,0))
+  assert.throws(()=>batch.retryPage('unknown-job',1))
+  sourcePages.original=async(id,n)=>{visited.push(n);return read(id,n)}
+  visited.length=0
+  batch.retryPage(job.id,1)
+  assert.throws(()=>batch.retryPage(job.id,1))
+  await batch.idle()
+  assert.deepEqual(visited,[1]);assert.equal(log.edits,2)
+  assert.deepEqual(history().problems.map(p=>p.position),[3])
+  assert.equal(history().current_page,2)
+  config.end=0
+  assert.throws(()=>batch.retryPage(job.id,3))
+  config.end=Infinity
+  batch.retryPage(job.id,3)
+  await batch.idle()
+  assert.deepEqual(visited,[1,3])
+  assert.equal(history().status,'completed')
+  assert.equal(history().current_page,3)
+  assert.equal(log.edits,2)
+  assert.deepEqual(history().problems,[])
+  assert.throws(()=>batch.retryPage(job.id,3))
+})
+
+test('a failed model spread is not resent and later pages and chapters finish',async t=>{
+  const {store,batch,model,sourcePages,page}=await setup(t,{provider:true})
+  store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+  store.upsertPages(101,Array.from({length:8},(_,i)=>source(i+1)))
+  sourcePages.original=async()=>page
+  const translate=model.translate,attempts:number[]=[]
+  model.translate=async(p,ctx,k)=>{
+    if(ctx.number===1)attempts.push(...p.map(v=>v.position))
+    if(ctx.number===1&&p[0].position===3)throw new PageProblem('核對失敗。')
+    return translate(p,ctx,k)
+  }
+  const [first,next]=batch.enqueue([101,102]).jobs
+  await batch.idle()
+  assert.equal(first.status,'review');assert.equal(first.current_page,6)
+  assert.equal(next.status,'completed')
+  assert.deepEqual(attempts,[1,2,3,4,5,6,7,8])
+  assert.deepEqual(batch.recent(new Map([[first.id,true]]))[0].problems.map(p=>p.position),[3,4])
+  assert.ok(batch.pages(101,store.listPages(101)).get(8)?.url)
+})
+
+test('a restart recovers active and queued work, skips ambiguous calls and honours cancellation',async t=>{
+  const {store,batch,config,images,dir,sourcePages,model}=await setup(t)
+  const [j]=batch.enqueue([101]).jobs
+  await batch.idle();await batch.stop()
+  store.db.exec(`
+    UPDATE gpt_jobs SET status='running';
+    DELETE FROM gpt_pages WHERE position IN(2,3);
+    INSERT INTO gpt_pending SELECT id,2 FROM gpt_jobs;
+    INSERT INTO gpt_jobs(id,chapter_id,status) VALUES('aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa',102,'queued'),('x',103,'cancelled');
+  `)
+  const visits:number[]=[]
+  const fresh=new GptBatch(store,dir,{...sourcePages,original:async(id,n)=>{
+    if(id===101)visits.push(n)
+    return sourcePages.original(id,n)
+  }},images,config,model)
+  await fresh.idle()
+  const history=fresh.recent(new Map([[j.id,true],['aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa',true],['x',true]]))
+  assert.deepEqual(visits,[3])
+  assert.equal(history.find(row=>row.id==='x')?.status,'cancelled')
+  assert.equal(history.find(row=>row.id==='aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa')?.status,'completed')
+  assert.equal(history.find(row=>row.id===j.id)?.status,'review')
+  assert.deepEqual(history.find(row=>row.id===j.id)?.problems.map(p=>p.position),[2])
+  await fresh.stop()
+})
+
+test('a temporary source failure defers work, survives shutdown and continues on its own',async t=>{
+  const {store,batch,config,images,dir,sourcePages,model}=await setup(t)
+  const prepare=sourcePages.prepare
+  sourcePages.prepare=async()=>{throw Error('offline')}
+  const [j]=batch.enqueue([101]).jobs
+  await batch.idle()
+  assert.equal(j.status,'queued');assert.ok(j.retry_at>Date.now())
+  assert.match(j.error,/自動繼續/)
+  await batch.stop()
+  sourcePages.prepare=prepare
+  store.db.prepare('UPDATE gpt_jobs SET retry_at=? WHERE id=?').run(Date.now()+40,j.id)
+  const fresh=new GptBatch(store,dir,sourcePages,images,config,model)
+  assert.equal(fresh.recent(new Map([[j.id,true]]))[0].status,'queued')
+  await new Promise(r=>setTimeout(r,80))
+  await fresh.idle()
+  assert.equal(fresh.recent(new Map([[j.id,true]]))[0].status,'completed')
+  await fresh.stop()
+})
+
+test('rate limiting is distinguished from billing, refusal and an uncertain timeout',async()=>{
+  const sheet={model:imageModel,width:1024,height:1024,prompt:'fixture'}
+  for(const [status,code,kind] of [[429,'rate_limit_exceeded','retry'],[429,'insufficient_quota','stop'],
+    [403,'access_denied','stop'],[400,'content_policy_violation','declined'],[502,'bad_gateway','review']] as const){
+    const send=async()=>Response.json({error:{code}},{status,headers:{'retry-after':'123'}})
+    await assert.rejects(editImage(sheet,Buffer.from('fixture'),settings.imageKey,send),e=>{
+      if(kind==='retry')return e instanceof RetryLater&&e.delay===123000
+      return !(e instanceof RetryLater)&&(e instanceof ImageContentDeclined)===(kind==='declined')&&(e instanceof PageProblem)===(kind==='review')
+    })
+  }
+})
+
+test('the queue can ramp to ten chapters, while all model work shares the configured limit',async t=>{
+  assert.equal(batchLimits({TRANSCOMIC_PARALLEL_CHAPTERS:'5000'}).chapters,4)
+  assert.equal(batchLimits({TRANSCOMIC_PARALLEL_CHAPTERS:'10'}).chapters,10)
+  const {store,batch,config,images,dir,sourcePages,model}=await setup(t,{provider:true})
+  await batch.stop()
+  store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+  const chapters=Array.from({length:44},(_,i)=>({id:201+i,number:1+i,mangaId:10,volume:1,name:'',language:'en',url:'/test/'+(201+i)}))
+  store.upsertChapters('captain',chapters)
+  for(const {id} of chapters)store.upsertPages(id,[source(1)])
+  let peak=0,inflight=0,running=0
+  const real=model.translate
+  model.translate=async(...args)=>{
+    peak=Math.max(peak,++inflight)
+    await new Promise(resolve=>setTimeout(resolve,15))
+    inflight--
+    return real(...args)
+  }
+  const fresh=new GptBatch(store,dir,sourcePages,images,config,model,{chapters:10,requests:3,stepMs:4})
+  const track=fresh.onChange(()=>{running=Math.max(running,Number(store.db.prepare("SELECT COUNT(*) n FROM gpt_jobs WHERE status='running'").get()!.n))})
+  const {jobs}=fresh.enqueue(chapters.map(j=>j.id))
+  await fresh.idle();track();await fresh.stop()
+  assert.equal(running,10)
+  assert.ok(peak>1&&peak<=3)
+  assert.equal(jobs.filter(j=>j.status==='completed').length,44)
+  assert.equal(store.db.prepare('SELECT COUNT(*) n FROM gpt_requests').get()!.n,44*4)
 })

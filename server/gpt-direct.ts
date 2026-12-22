@@ -1,7 +1,7 @@
 import sharp from 'sharp'
 import { imageModel } from './image-api.js'
 import { bestLayout } from './image-layout.js'
-import { PremiumInputError } from './premium.js'
+import { PageProblem } from './gpt-errors.js'
 import { solidPage } from './page-plan.js'
 import { inputImage, pageSchema, previewPages, vision, type Story, type ScenePage } from './gpt-story.js'
 
@@ -31,7 +31,7 @@ export function sceneContext({story,number,terms,position=1,recent}:StoryContext
 
 export async function prepareSpread(pages:DirectPage[]){
   const size=bestLayout(pages.map(plan))
-  if(!size)throw new PremiumInputError('原頁超出合圖尺寸，未有送出。')
+  if(!size)throw new PageProblem('原頁超出合圖尺寸，未有送出。')
   const {width,height,rects}=size
   const parts=await Promise.all(pages.map(async(p,i)=>({
     input:await sharp(p.image).rotate().flatten({background:'#fff'}).png().toBuffer(),
@@ -44,7 +44,7 @@ export async function prepareSpread(pages:DirectPage[]){
 export async function splitSpread(sheet:Awaited<ReturnType<typeof prepareSpread>>,edited:Buffer){
   const picture=sharp(edited,{limitInputPixels:8_294_400})
   const {width,height}=await picture.metadata()
-  if(width!==sheet.width||height!==sheet.height)throw new PremiumInputError('譯圖尺寸有變，已保留原圖。')
+  if(width!==sheet.width||height!==sheet.height)throw new PageProblem('譯圖尺寸有變，已保留原圖。')
   return Promise.all(sheet.rects.map(box=>picture.clone().extract(box).png().toBuffer()))
 }
 
@@ -61,6 +61,6 @@ export async function reviewSpread(original:DirectPage[],edited:Buffer[],context
   ],key,request)
   const rows=result.pages as {position:number;problem:string;notes:string[]}[]
   if(!Array.isArray(rows)||rows.length!==original.length||original.some(p=>!rows.some(r=>r?.position===p.position&&typeof r.problem==='string'&&Array.isArray(r.notes))))
-    throw new PremiumInputError('校對頁碼不符。')
+    throw new PageProblem('校對頁碼不符。')
   return {pages:original.map(p=>rows.find(r=>r.position===p.position)!),inputTokens,outputTokens}
 }

@@ -1,3 +1,4 @@
+import { PageProblem, rateLimit } from './gpt-errors.js'
 import { PremiumInputError, type PremiumSheet, validImageSize } from './premium.js'
 
 export const imageModel = 'gpt-image-2.6-sunburst'
@@ -30,12 +31,13 @@ export class ImageContentDeclined extends PremiumInputError {
   constructor() { super('圖片服務未能處理這組內容。') }
 }
 
-function failed(status: number, code: unknown) {
+function failed(response: Response, code: unknown) {
+  const status=response.status
   if (status === 402 || code === 'credit_balance_exhausted' || code === 'insufficient_quota' || code === 'billing_hard_limit_reached') return new PremiumInputError('圖片翻譯額度不足。原圖已保留。')
-  if (status === 429) return new PremiumInputError('圖片服務暫時限流，請稍後再試。')
+  if (status === 429) return rateLimit(response)
   if (status === 401 || status === 403 || status === 404) return new PremiumInputError('圖片模型未獲授權，請檢查專案權限。')
   if (code === 'content_policy_violation' || code === 'moderation_blocked') return new ImageContentDeclined()
-  return new PremiumInputError('圖片翻譯失敗，原圖已保留。')
+  return new PageProblem('圖片翻譯失敗，原圖已保留。',status>=500)
 }
 
 const tokens = (n:unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined
@@ -61,14 +63,14 @@ export async function editImage(sheet: Pick<PremiumSheet,'model'|'width'|'height
     const result = await response.json().catch(()=>null) as {
       data?: {b64_json?:string}[]; error?:{ code?:unknown }; usage?:{input_tokens?:unknown;output_tokens?:unknown}
     } | null
-    if (!response.ok || result?.error) throw failed(response.status,result?.error?.code)
+    if (!response.ok || result?.error) throw failed(response,result?.error?.code)
     const b64 = result?.data?.[0]?.b64_json
     if (result?.data?.length!==1 || typeof b64!=='string' || !b64.startsWith('iVBORw0KGgo') || b64.length>48*1024*1024) {
-      throw new PremiumInputError('圖片服務未有傳回有效 PNG。')
+      throw new PageProblem('圖片服務未有傳回有效 PNG。')
     }
     return { image:Buffer.from(b64,'base64'), inputTokens:tokens(result.usage?.input_tokens),outputTokens:tokens(result.usage?.output_tokens) }
   } catch (error) {
     if (error instanceof PremiumInputError) throw error
-    throw new PremiumInputError('圖片服務連線中斷，無法確認扣額，未有自動重送。')
+    throw new PageProblem('圖片服務連線中斷，未有自動重送。',true)
   }
 }
