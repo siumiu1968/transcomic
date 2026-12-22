@@ -156,7 +156,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
       {automatic&&!alternative&&<p className="edit-note">每次只向 OpenAI 提交一張圖。已譯過的頁面會重用，空白或未偵測到文字的頁面會略過。</p>}
     </>}
     {error&&<Message retry={checkAgain}>{error}</Message>}
-    {active&&<section className="sheet-result">
+    {active&&<section className="sheet-result" key={active.id}>
       <div className="sheet-caption"><b>{description(active)}</b>{active.state==='review'&&usage?.status!=='review'&&<button className="primary" onClick={()=>open(active)}>閱讀譯圖</button>}</div>
       {usage?.status==='review'&&<Message>{usage.error}。請核對原圖，尚未套用至閱讀器。</Message>}
       {active.provider==='codex-imagegen'&&<>

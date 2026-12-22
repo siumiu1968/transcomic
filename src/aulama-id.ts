@@ -1,3 +1,5 @@
+import { accountReturnPath, clearAccount } from './api'
+
 // Both web clients use the Aulama ID session. Only the server grants access.
 export interface AulamaUser {
   uid?: string
@@ -55,9 +57,9 @@ export const AulamaID = (() => {
   }
 
   function login(flag = '') {
-    const next = location.pathname + location.search
+    const next = accountReturnPath()
     try { sessionStorage.setItem(barrier, '1') } catch { /* Storage can be disabled. */ }
-    document.documentElement.style.visibility = 'hidden'
+    clearAccount()
     location.replace('/login.html?' + flag + 'next=' + encodeURIComponent(next))
   }
 
@@ -115,6 +117,7 @@ export const AulamaID = (() => {
       leaving = false
       throw new Error('未能登出，請稍後再試。')
     }
+    clearAccount()
     try {
       const clear = async () => {
         const client = await provider()
@@ -173,7 +176,7 @@ export const AulamaID = (() => {
     const show = (event: PageTransitionEvent) => {
       if (event.persisted) {
         leaving = false
-        location.reload()
+        location.replace(accountReturnPath())
       }
     }
     const hide = (event: PageTransitionEvent) => {

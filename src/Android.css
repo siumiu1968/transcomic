@@ -1,0 +1,100 @@
+/* The reading view has its own controls. Keep the app dock in the catalogue. */
+.tc.android{
+  --inset:max(clamp(16px,3.5vw,48px),env(safe-area-inset-left),env(safe-area-inset-right));
+  --dock-height:72px;
+  --dock-bottom:calc(12px + env(safe-area-inset-bottom));
+  --dock-space:calc(var(--dock-height) + var(--dock-bottom) + 12px)
+}
+.tc.android .inner{padding-bottom:calc(var(--dock-space) + 12px)}
+.tc.android .mast{
+  display:flex;gap:8px;min-height:0;
+  padding:calc(12px + env(safe-area-inset-top)) 0 12px
+}
+.tc.android .mast-end{gap:8px}
+.tc.android .brand{min-height:44px}
+.tc.android .mast-end>:is(.translate-link,.ico){min-width:44px;height:44px}
+.tc.android .account-panel{max-height:calc(100dvh - env(safe-area-inset-top) - 84px);overscroll-behavior:contain}
+.tc.android .account-panel [role=menuitem]{min-height:48px;font-size:15px}
+
+.tc.android .nav{
+  --slot:0;
+  position:fixed;z-index:10;inset:auto 0 var(--dock-bottom);margin-inline:auto;
+  display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;
+  width:min(504px,100% - 2 * var(--inset));height:var(--dock-height);
+  padding:6px;border-radius:36px;border:1px solid var(--rim);
+  background:color-mix(in srgb,var(--surface) 92%,transparent);
+  backdrop-filter:saturate(145%) blur(16px);box-shadow:0 1px 2px #0001
+}
+.tc.android .nav:has(>:nth-child(2)[aria-current]){--slot:1}
+.tc.android .nav:has(>:nth-child(3)[aria-current]){--slot:2}
+.tc.android .nav::before{
+  content:"";position:absolute;inset:6px auto 6px 6px;width:calc((100% - 12px) / 3);
+  border-radius:inherit;background:var(--highlight);transform:translateX(calc(100% * var(--slot)));
+  pointer-events:none
+}
+.tc.android .nav a{height:100%;min-height:0;flex-direction:column;gap:2px;font-size:13px;line-height:1.25;border-radius:32px}
+.tc.android .nav svg{display:block;width:22px;height:22px}
+.tc.android .nav a[aria-current]{color:var(--active)}
+.tc.android .nav a[aria-current]::after{content:none}
+.tc.android .nav a b{position:absolute;top:2px;left:calc(50% + 12px);min-width:18px;padding-inline:4px;font-size:11px;line-height:18px;border-radius:12px}
+.tc.android[data-keyboard=true] .nav a:focus-visible{outline-offset:-3px}
+@media(prefers-reduced-motion:no-preference){
+  .tc.android .nav::before{transition:transform .26s cubic-bezier(.2,.75,.25,1)}
+}
+
+.tc.android .main :is(button,a,input){scroll-margin-bottom:var(--dock-space)}
+.tc.android[data-keyboard=true] .carousel:has(.card:focus-visible) .card:not(:focus-visible){scroll-snap-align:none}
+.tc.android[data-keyboard=true] .carousel .card:focus-visible{scroll-snap-align:center}
+.tc.android .chapter-list~.selection-bar,.tc.android .inner+.toast{bottom:var(--dock-space)}
+.tc.android .main:has(.selection-bar) :is(.chapter,.more,.selection-line button,.chapter-toolbar button,.chapter-toolbar input){scroll-margin-bottom:calc(var(--dock-space) + 80px)}
+.tc.android .inner:has(.selection-bar)+.toast{bottom:calc(var(--dock-space) + 80px)}
+.tc.android .byline,.tc.android .card-meta,.tc.android .job-title{overflow-wrap:anywhere}
+.tc.android .main :is(.filter,.back,.source-link,.see-all,.filter-toggle,.submit,.seg button,.job-toggle,.job-info .glass-select-trigger){min-height:44px}
+.tc.android .main :is(.searchbox,.head-ops,.selection-bar) .ico{width:44px;height:44px}
+.tc.android .dialog-in>header>.ico,.tc.android .job .ico{min-width:44px;min-height:44px}
+.tc.android .job-problems :is(.quiet,.job-jump,.disclosure){min-width:44px;min-height:44px}
+.tc.android .job-error[role=alert]{color:var(--error)}
+.tc.android .main :is(.chapter-heading .secondary,.selection-line .quiet,.dialog-actions .quiet,.quick button){min-height:44px}
+.tc.android .main :is(.searchbox,.title-line .filter,.chapter-toolbar .filter,.term-search) input{min-height:44px}
+.tc.android .filter-pop :is(.filter-choice,.term-options button,.chosen-term,.topic-head .quiet){min-width:44px;min-height:44px}
+.tc.android .credit a{display:inline-flex;align-items:center;min-width:44px;min-height:44px}
+.tc.android .synopsis .quiet{margin-top:4px;min-height:44px}
+.tc.android .main .translation .form-row>strong{flex:none}
+.tc.android .title-line .tools{gap:8px}
+.tc.android .title-line .glass-select-trigger{flex:none}
+.tc.android .quick .filter-toggle[aria-expanded=false]{color:#211d0d;background:#fff9}
+.tc.android .quick .filter-toggle[aria-expanded=true]{color:#fff;background:#191b21}
+.tc.android .pager :is(.ico,input,button){height:44px}
+.tc.android .pager .ico{width:44px}
+@media(max-width:525px){
+  .tc.android .chapter-toolbar .tools:has(.glass-select-trigger){grid-template-columns:repeat(2,minmax(0,1fr))}
+  .tc.android .chapter-toolbar .glass-select-trigger{width:100%}
+}
+@media(max-width:420px){
+  .tc.android .pager{display:grid;grid-template-columns:repeat(4,44px);gap:8px}
+  .tc.android .pager form{grid-column:1/-1;grid-row:1;justify-content:center;gap:12px}
+  .tc.android .pager input{width:4em}
+  .tc.android .pager button[type=submit]{padding-inline:16px}
+}
+@media(max-width:379px){
+  .tc.android .mast-end{gap:4px}
+  .tc.android .brand{font-size:18px;gap:4px}
+  .tc.android .brand img{width:32px;height:32px}
+  .tc.android .splash-art{height:52vw;right:-18%}
+  .tc.android .splash-content{background:linear-gradient(0deg,#ffd638 42%,#ffd63800 58%)}
+  .tc.android .quick{display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:12px}
+  .tc.android .main .quick button{text-align:center}
+}
+@media(min-width:416px) and (max-width:525px){
+  .tc.android .book-grid{--cols:3}
+}
+@media(min-width:600px){
+  .tc.android{--dock-height:64px}
+  .tc.android .mast{padding-block:calc(16px + env(safe-area-inset-top)) 16px}
+  .tc.android .mast-end>.translate-link{width:auto;padding-inline:16px}
+  .tc.android .translate-link span,.tc.android .account-caret{display:block}
+  .tc.android .identity{display:grid}
+  .tc.android .profile{padding-inline:4px 12px}
+  .tc.android .nav a{flex-direction:row;gap:8px;font-size:15px}
+  .tc.android .nav a b{position:static}
+}

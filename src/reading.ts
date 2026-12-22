@@ -6,6 +6,15 @@ export function translatedPage(page:ReaderPage) {
 
 type Sheet = {width:number; height:number}
 
+// Tap positions are fractions of the unobstructed reading area.
+export function androidTapStep(layout:'long'|'single'|'double',rtl:boolean,zoom:number,x:number,y:number){
+  if(zoom>1)return 0
+  const at=layout==='long'?y:x
+  if(at>=1/3&&at<=2/3)return 0
+  const reverse=layout!=='long'&&rtl
+  return (at<1/3)===reverse?1:-1
+}
+
 // Keep the cover, back cover, wide spreads and vertical strips on their own.
 export function readingWindow(pages:Sheet[],index:number,double:boolean) {
   const pairable=(n:number)=>{

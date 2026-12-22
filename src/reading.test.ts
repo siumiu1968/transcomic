@@ -1,6 +1,32 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { captureAnchor, readingWindow, restoreAnchor, translatedPage } from './reading.ts'
+import { androidTapStep, captureAnchor, readingWindow, restoreAnchor, translatedPage } from './reading.ts'
+
+test('Android strips advance vertically, regardless of horizontal reading order',()=>{
+  for(const rtl of [true,false]){
+    for(const x of [.1,.5,.9]){
+      assert.equal(androidTapStep('long',rtl,1,x,.1),-1)
+      assert.equal(androidTapStep('long',rtl,1,x,.5),0)
+      assert.equal(androidTapStep('long',rtl,1,x,.9),1)
+    }
+  }
+})
+
+test('Android page taps follow reading order and reserve the centre for controls',()=>{
+  for(const layout of ['single','double'] as const){
+    for(const rtl of [true,false]){
+      assert.equal(androidTapStep(layout,rtl,1,.1,.9),rtl?1:-1)
+      assert.equal(androidTapStep(layout,rtl,.85,.9,.1),rtl?-1:1)
+      for(const x of [1/3,.5,2/3])assert.equal(androidTapStep(layout,rtl,1,x,.9),0)
+    }
+  }
+})
+
+test('Android taps never turn a page while zoomed in',()=>{
+  for(const layout of ['long','single','double'] as const){
+    for(const at of [.1,.9])assert.equal(androidTapStep(layout,true,2,at,at),0)
+  }
+})
 
 test('use the inline edition when available, keeping the unmodified original selectable',()=>{
   const page={position:1,width:300,height:450,status:'completed',originalUrl:'source',

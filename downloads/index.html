@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-HK">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <meta name="theme-color" content="#f6f8fb" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#0c0f16" media="(prefers-color-scheme: dark)">
+    <meta name="description" content="下載 TransComic Android 版，適用於 Android 8.0 或以上的手機及平板。使用前須以已開通權限的 Aulama ID 登入。">
+    <title>下載中心 · TransComic</title>
+    <link rel="icon" type="image/png" href="./logo.png">
+    <link rel="preload" href="./rounded.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="./center.css">
+    <script src="./center.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand"><img src="./logo.png" width="44" height="44" alt="">TransComic</div>
+      <a href="/transcomic/">開啟網頁版</a>
+    </header>
+    <main>
+      <section class="hero" aria-labelledby="title">
+        <img class="art" src="./reading.webp" width="2172" height="724" alt="" fetchpriority="high">
+        <div class="release">
+          <h1 id="title">Android 下載中心</h1>
+          <p>需要已開通 TransComic 權限的 <span>Aulama ID</span>。</p>
+          <div class="actions">
+            <a class="action" id="download" download hidden>下載 APK</a>
+            <button class="action" type="button" id="retry" hidden>重試</button>
+            <p role="status" aria-atomic="true"><span id="version"></span> <span id="size"></span></p>
+            <noscript>請啟用 JavaScript 以取得下載連結。</noscript>
+          </div>
+        </div>
+      </section>
+      <div class="info">
+        <section>
+          <h2>安裝方法</h2>
+          <p>在 Android 8.0 或以上的手機或平板上開啟已下載的 APK，按「安裝」。如系統要求授權，請先確認檔案來自 aulama.org。</p>
+          <p>安裝完成後，開啟 TransComic 並登入 Aulama ID。</p>
+        </section>
+        <div>
+          <section id="changes" hidden>
+            <h2>更新內容</h2>
+            <p id="notes"></p>
+          </section>
+          <details id="checksum" hidden>
+            <summary>SHA-256 校驗碼</summary>
+            <code id="hash"></code>
+          </details>
+        </div>
+      </div>
+    </main>
+  </body>
+</html>

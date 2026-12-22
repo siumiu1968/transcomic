@@ -17,7 +17,7 @@ const areas = [
   {id:'library', label:'我的書庫',icon:BookMarked},
   {id:'jobs', label:'翻譯進度',icon:ListChecks},
 ] as const
-export default function App() {
+export default function App({android}: {android:boolean}) {
   const user = useAccount()
   const [route,setRoute]=useState(parseRoute)
   const { root, remember, beforeRoute, preview }=useCardTravel(route)
@@ -132,8 +132,8 @@ export default function App() {
     }
   },[route.area,route.book,version])
 
-  return <div ref={root} onClickCapture={remember} className={'tc '+(dark?'dark ':'light ')+'standalone'} data-keyboard={keyboard?'true':'false'}>
-    {loading&&!error?<div className="empty" role="status">載入書庫中…</div>:route.read&&!blocked?<Reader key={route.read} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:
+  return <div ref={root} onClickCapture={remember} className={'tc '+(dark?'dark ':'light ')+'standalone'+(android?' android':'')} data-keyboard={keyboard?'true':'false'}>
+    {loading&&!error?<div className="empty" role="status">載入書庫中…</div>:route.read&&!blocked?<Reader android={android} key={route.read} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:
       <div className="inner">
         <header className="mast">
           <a className="brand" href={hrefFor({area:'explore'})} onClick={e=>{if(!e.metaKey&&!e.ctrlKey){e.preventDefault();go({area:'explore'})}}}>
@@ -152,7 +152,7 @@ export default function App() {
           <div className="mast-end">
             <a className="translate-link" href="/translate/" aria-label="返回 Aulama Translate"><Languages/><span>Translate</span></a>
             <IconButton label={dark?'使用淺色模式':'使用深色模式'} onClick={()=>{const value=dark?'light':'dark';setTheme(value);writeLocal('theme',value)}}>{dark?<Sun/>:<Moon/>}</IconButton>
-            <Account user={user}/></div>
+            <Account user={user} android={android}/></div>
         </header>
         <div ref={main} className="main" role="main" aria-label="漫畫內容" tabIndex={-1}>
           {!!error && <Message retry={refresh}>{errorText(error)}</Message>}
