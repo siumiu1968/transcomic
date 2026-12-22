@@ -1,4 +1,6 @@
 import { GlassSelect } from './GlassSelect'
+import { Fold } from './Fold'
+import { usePresence } from './motion'
 import { ChromeImport } from './ChromeImport'
 import { TranslationDialog } from './TranslationDialog'
 import { useChinese } from './useChinese'
@@ -105,6 +107,9 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   const chapters=book?editionRows(book,group):[]
   const mark=resumeMarks(book?[book.series]:[]).find(m=>m.hid===hid&&chapters.some(c=>c.id===m.id))
   const chosen=eligibleSelection(chapters,picked)
+  const bar=useRef<HTMLDivElement>(null)
+  const showBar=selecting&&chosen.length>0
+  const barCount=usePresence(showBar?chosen.length:0,bar)
   const primary=book?batchChapters(book,group):[]
   const primaryIds=new Set(primary.map(c=>c.id))
   const {matching,nextPage}=book?chapterList(book,ascending,filter,query,group):{matching:[],nextPage:null}
@@ -176,7 +181,10 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
         <h1>{title}{original&&original!==title&&<small>{original}</small>}</h1>
         {info&&d&&<>
           <div className="byline">{[d.authors?.join('、'),language[s?.source_language??d.originalLanguage??''],d.year,seriesStatusLabel(info.status)].filter(Boolean).join(' · ')}</div>
-          {info.synopsis && <div className="synopsis"><p className={expanded?'':'clamp'}>{synopsisText(info.synopsis)}</p>{isLong && <button className="quiet" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?'收起簡介':'展開完整簡介'}<ChevronDown/></button>}</div>}
+          {info.synopsis && <div className="synopsis">
+            <div className="synopsis-text" data-clamped={isLong&&!expanded}><p>{synopsisText(info.synopsis)}</p></div>
+            {isLong && <button className="quiet" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?'收起簡介':'展開完整簡介'}<ChevronDown/></button>}
+          </div>}
         </>}
         {book&&<div className="detail-actions">
             <button className="primary" disabled={!fallback&&!mark} onClick={()=>read(mark?.id??fallback!.id)}><BookOpen/>{mark?'繼續第 '+mark.number+' 話':'開始閱讀'}</button>
@@ -207,7 +215,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
         </div>
       </div>
       {error&&!retry?.more && importer}
-      {selecting && <div className="selection-line"><button className="quiet" onClick={()=>setPicked(new Set(matching.filter(c=>!isBusy(c)&&!translatedChapter(c)&&primaryIds.has(c.id)).map(c=>c.id)))}>選取符合條件的未譯章節</button><button className="quiet" onClick={()=>setPicked(new Set())}>清除</button></div>}
+      <Fold open={selecting}><div className="selection-line"><button className="quiet" onClick={()=>setPicked(new Set(matching.filter(c=>!isBusy(c)&&!translatedChapter(c)&&primaryIds.has(c.id)).map(c=>c.id)))}>選取符合條件的未譯章節</button><button className="quiet" onClick={()=>setPicked(new Set())}>清除</button></div></Fold>
       {fetchNumber && <button className="more" disabled={loading} onClick={()=>void fetchBook({number:queryNumber})}>{loading?'搜尋中…':'在 Comix 搜尋第 '+queryNumber+' 話'}</button>}
       {!listed.length&&!fetchNumber&&!loading&&!error&&!nextPage && <div className="empty"><p>{!chapters.length?'目前未有章節。':'沒有符合條件的章節。'}</p></div>}
       <div className="chapter-list">{listed.map(c=><button className="chapter" key={c.id} aria-pressed={selecting?picked.has(c.id):undefined} disabled={selecting&&isBusy(c)} onClick={()=>selecting?toggle(c):read(c.id)}>
@@ -227,7 +235,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
         onClick={loadMore}>
         {loading?'載入目錄中…':'載入更多章節'}
       </button>}
-      {selecting && !!chosen.length && <div className="selection-bar"><span>已選 {chosen.length} 話</span><button className="primary" onClick={()=>setBatch({whole:false,ids:chosen.map(c=>c.id)})}>翻譯所選章節</button><IconButton label="取消選擇" onClick={()=>{setSelecting(false);setPicked(new Set())}}><X/></IconButton></div>}
+      {!!barCount && <div ref={bar} inert={!showBar} className="selection-bar"><span>已選 {barCount} 話</span><button className="primary" onClick={()=>setBatch({whole:false,ids:chosen.map(c=>c.id)})}>翻譯所選章節</button><IconButton label="取消選擇" onClick={()=>{setSelecting(false);setPicked(new Set())}}><X/></IconButton></div>}
       {batch&&status?.premium.allowed&&<TranslationDialog title={batch.whole?(group?'翻譯此來源':'翻譯全套'):'翻譯所選章節'} name={info?.title??s.title}
         chapters={batch.whole?book.chapters:chapters.filter(c=>batch.ids.includes(c.id))} book={book} whole={batch.whole} group={group}
         read={c=>{writeLocal('translated',true);if(c.group)writeLocal('group:'+hid,c.group);go({...route,read:c.id,imagePage:undefined})}}

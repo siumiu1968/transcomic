@@ -34,7 +34,7 @@ function Menu({title,value,width,children}:{title:string;value:string;width?:num
   const id=useId()
   const close=()=>setOpen(false)
   const focusFirst=useRef(false)
-  useMenuPosition(open,trigger,list,close,width,width===520?540:360)
+  const mounted=useMenuPosition(open,trigger,list,close,width,width===520?540:360)
   useLayoutEffect(()=>{
     if(open&&focusFirst.current)list.current?.querySelector<HTMLElement>('input,button:enabled')?.focus({preventScroll:true})
   },[open])
@@ -65,7 +65,7 @@ function Menu({title,value,width,children}:{title:string;value:string;width?:num
       onClick={e=>{focusFirst.current=e.detail===0;setOpen(!open)}}>
       <span>{value}</span><ChevronDown aria-hidden="true"/>
     </button>
-    {open&&<div id={id} ref={list} role="dialog" aria-label={title} className="glass-select-popup filter-pop" popover="manual" onKeyDown={keys}>
+    {mounted&&<div id={id} ref={list} inert={!open} role="dialog" aria-label={title} className="glass-select-popup filter-pop" popover="manual" onKeyDown={keys}>
       {children}
     </div>}
   </Field>

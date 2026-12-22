@@ -1,10 +1,12 @@
 import { useLayoutEffect, useRef, type RefObject } from 'react'
+import { usePresence } from './motion'
 
 export function useMenuPosition(open:boolean,trigger:RefObject<HTMLButtonElement|null>,list:RefObject<HTMLDivElement|null>,close:()=>void,minWidth=208,maxHeight=320){
   const dismiss=useRef(close)
+  const mounted=usePresence(open,list)
   useLayoutEffect(()=>{dismiss.current=close})
   useLayoutEffect(()=>{
-    if(!open)return
+    if(!mounted)return
     const button=trigger.current!,popup=list.current!
     const place=()=>{
       const box=button.getBoundingClientRect()
@@ -41,5 +43,6 @@ export function useMenuPosition(open:boolean,trigger:RefObject<HTMLButtonElement
       window.removeEventListener('focusin',outside,true)
       if(popup.isConnected)popup.hidePopover?.()
     }
-  },[open,minWidth,maxHeight,trigger,list])
+  },[mounted,minWidth,maxHeight,trigger,list])
+  return mounted
 }

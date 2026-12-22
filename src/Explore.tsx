@@ -2,6 +2,7 @@ import { filterKey, parseFilters, type Filters } from '../server/filters'
 import { SearchFilters } from './SearchFilters'
 import { GlassSelect } from './GlassSelect'
 import { useEffect, useState } from 'react'
+import { Fold } from './Fold'
 import { BookOpen, ChevronRight, ListFilter, Search } from 'lucide-react'
 import { api, errorText, resumeMarks, searchParams } from './api'
 import { Back, Card, Cover, Loading, Message, Pager, SearchBox, Shelf } from './Shared'
@@ -105,8 +106,10 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
           <div className="quick">{filterButton}{['One Piece','葬送的芙莉蓮','Blue Lock'].map(name=><button key={name} onClick={()=>submit(name)}>{name}</button>)}</div>
         </div>
       </section>}
-    {expanded&&<SearchFilters value={draft} labels={results?.labels} change={patch=>{setDraft(prev=>({...prev,...patch}));setInvalid('')}}
-      keyword={text.trim()} apply={()=>submit(text.trim())} reset={reset} error={invalid}/>}
+    <Fold open={expanded} className="filter-fold">
+      <SearchFilters value={draft} labels={results?.labels} change={patch=>{setDraft(prev=>({...prev,...patch}));setInvalid('')}}
+        keyword={text.trim()} apply={()=>submit(text.trim())} reset={reset} error={invalid}/>
+    </Fold>
     {!searching && !key && <Continue library={library} origin={route} go={go}/>}
     {offline?.cached && !error && <div className="saved-note" role="status"><span>只顯示已儲存的{searching?'搜尋結果':'書目'}{cacheDate(offline.updated)?' · '+cacheDate(offline.updated):''}</span><button disabled={loading} onClick={reload}>{loading?'更新中…':'重新連接'}</button></div>}
     {error && <Message retry={reload}>{error}</Message>}
