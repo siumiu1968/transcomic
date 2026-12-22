@@ -127,5 +127,8 @@ export function groupJobs(items:Job[]){
     if(!groups.has(key))groups.set(key,[])
     groups.get(key)!.push(job)
   }
-  return [...groups].map(([key,rows])=>({key,rows,summary:progressOf(rows)}))
+  return [...groups].map(([key,rows])=>{
+    if(rows[0].engine==='gpt')rows.sort((a,b)=>a.chapter_number-b.chapter_number)
+    return {key,rows,summary:progressOf(rows)}
+  })
 }

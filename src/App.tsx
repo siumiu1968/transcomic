@@ -86,22 +86,50 @@ export default function App() {
   },[version])
   useEffect(()=>{
     const c=new AbortController()
-    let timer=0
+    const full=route.area==='jobs'&&!route.book
+    let timer=0,loading=false,dirty=false
+    let stream:EventSource|undefined
     const poll=async()=>{
-      let delay=25_000
+      if(c.signal.aborted)return
+      if(loading){dirty=true;return}
+      window.clearTimeout(timer)
+      loading=true
+      let delay=full?10_000:25_000
       try {
-        const data=await api<{items:Job[];active?:number}>('/jobs'+(route.area==='jobs'&&!route.book?'?full=1':''),{signal:c.signal})
+        const data=await api<{items:Job[];active?:number}>('/jobs'+(full?'?full=1':''),{signal:AbortSignal.any([c.signal,AbortSignal.timeout(15_000)])})
         if(c.signal.aborted)return
         setJobsError(undefined)
         setJobs(data.items)
         const count=data.active??data.items.filter(j=>j.status==='queued'||j.status==='running').length
         setActive(count)
-        if(count)delay=3500
-      }catch(e){if(!c.signal.aborted&&route.area==='jobs'&&!route.book)setJobsError(e)}
-      if(!c.signal.aborted)timer=window.setTimeout(()=>void poll(),document.hidden?60000:delay)
+        if(count)delay=full?(stream?.readyState===1?5000:1300):3500
+      }catch(e){
+        if(!c.signal.aborted&&full)setJobsError(e)
+        delay=3500
+      }finally{
+        loading=false
+        if(!c.signal.aborted)timer=window.setTimeout(()=>void poll(),document.hidden?60000:dirty?80:delay)
+        dirty=false
+      }
     }
-    void poll()
-    return()=>{c.abort();clearTimeout(timer)}
+    const sync=()=>{
+      if(document.hidden){stream?.close();stream=undefined;return}
+      if(full&&!stream&&typeof EventSource!=='undefined'){
+        stream=new EventSource('/transcomic/api/jobs/events')
+        stream.onmessage=stream.onopen=stream.onerror=()=>void poll()
+      }
+      void poll()
+    }
+    document.addEventListener('visibilitychange',sync)
+    window.addEventListener('online',sync)
+    window.addEventListener('pageshow',sync)
+    sync()
+    return()=>{
+      c.abort();clearTimeout(timer);stream?.close()
+      document.removeEventListener('visibilitychange',sync)
+      window.removeEventListener('online',sync)
+      window.removeEventListener('pageshow',sync)
+    }
   },[route.area,route.book,version])
 
   return <div ref={root} onClickCapture={remember} className={'tc '+(dark?'dark ':'light ')+'standalone'} data-keyboard={keyboard?'true':'false'}>
@@ -130,7 +158,7 @@ export default function App() {
           {!!error && <Message retry={refresh}>{errorText(error)}</Message>}
           {blocked ? null : route.book ? <BookView key={route.book} hid={route.book} preview={preview} route={route} go={go} status={status} jobs={jobs} refresh={refresh} notify={notify}/>:
             route.area==='library'?<Library loading={loading} library={library} go={go}/>:
-            route.area==='jobs'?<Jobs items={jobs} active={active} go={go} status={status} refresh={refresh}/>:
+            route.area==='jobs'?<Jobs items={jobs} stale={!!jobsError} active={active} go={go} status={status} refresh={refresh}/>:
             <Explore library={library} key={hrefFor(route)} route={route} go={go}/>}
         </div>
       </div>}
