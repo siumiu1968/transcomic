@@ -1,5 +1,6 @@
 .tc .reader{--bg:#0f1012;position:fixed;inset:0;z-index:100;display:flex;flex-direction:column;isolation:isolate;height:100dvh;background:var(--bg);color:var(--ink);padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom)}
 .reader.waiting{padding:24px;align-items:flex-start}
+.reader-tools{flex:none}
 .reader-waiting-content{margin:auto;max-width:min(100%,640px);width:max-content;overflow-y:auto;padding:4px}
 .reader.waiting .loading,.reader.waiting .notice{margin:auto}
 .reader-header,.reader-footer,.reader-title,.wide-tools,.read-actions,.zoom,.page-state,.sheet-actions{display:flex;align-items:center}
@@ -74,7 +75,7 @@
 .reader .sheet-actions{justify-content:start;flex-wrap:wrap;gap:9px;margin-top:16px}
 .reader .studio{width:min(760px,calc(100vw - 30px))}
 .studio .sheet-choose{max-height:165px;margin-bottom:18px}
-.studio summary{cursor:pointer;font-size:14px;margin-top:15px}
+.studio-prompt{margin-top:15px}
 .studio textarea{width:100%;min-height:130px;font-size:14px;resize:vertical}
 .studio .file{position:relative;cursor:pointer}
 .studio .file input{position:absolute;opacity:0;inset:0;width:100%;height:100%;cursor:pointer}

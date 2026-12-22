@@ -83,7 +83,7 @@ export function CorrectionDialog({chapter,corrections,close}:{chapter:number;cor
     <p>每頁分開修圖及核對，按用量收費。未通過核對會保留原有版本。</p>
     {error&&<div className="notice" role="alert">{error}</div>}
     <div className="dialog-actions">
-      <button className="secondary" disabled={busy} onClick={close}>返回選頁</button>
+      <button className="secondary" disabled={busy} data-dismiss>返回選頁</button>
       <button className="primary" disabled={busy||!note.trim()} onClick={send}>{busy?<><LoaderCircle className="spin"/>送出中</>:'送出修圖'}</button>
     </div>
   </Dialog>

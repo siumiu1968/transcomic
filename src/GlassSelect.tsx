@@ -29,7 +29,7 @@ export function GlassSelect({label,value,onChange,disabled,children,maxHeight}:P
     trigger.current?.focus({preventScroll:true})
     onChange(item.value)
   }
-  useMenuPosition(open, trigger, list, close, 208, maxHeight)
+  const mounted=useMenuPosition(open, trigger, list, close, 208, maxHeight)
   useLayoutEffect(()=>{
     if(open)list.current?.children[active]?.scrollIntoView({block:'nearest',behavior:'instant'})
   },[active,open])
@@ -58,7 +58,7 @@ export function GlassSelect({label,value,onChange,disabled,children,maxHeight}:P
       aria-activedescendant={open?id+'-'+active:undefined} onClick={()=>setActive(open?-1:selected)} onKeyDown={navigate}>
       <span>{options[selected]?.children}</span>{!disabled&&<ChevronDown aria-hidden="true"/>}
     </button>
-    {open&&<div ref={list} id={id} role="listbox" aria-label={label} popover="manual" className="glass-select-popup">
+    {mounted&&<div ref={list} inert={!open} id={id} role="listbox" aria-label={label} popover="manual" className="glass-select-popup">
       {options.map((o,i)=><div role="option" id={id+'-'+i} key={o.value} aria-selected={i===selected}
         aria-disabled={!!o.disabled} data-active={i===active} onMouseDown={event=>event.preventDefault()}
         onClick={()=>choose(i)}><span>{o.children}</span>{i===selected&&<Check aria-hidden="true"/>}</div>)}

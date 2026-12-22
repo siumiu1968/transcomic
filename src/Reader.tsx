@@ -4,11 +4,12 @@ import { ChromeImport } from './ChromeImport'
 import { PageDirectory } from './PageDirectory'
 import { captureAnchor, readingWindow, restoreAnchor, translatedPage, type Anchor } from './reading'
 import { GlassSelect } from './GlassSelect'
+import { Fold } from './Fold'
 import { useChinese } from './useChinese'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { ArrowLeft, BookOpen, Check, PencilLine, ChevronLeft, ChevronRight, Columns2, Expand, GalleryVerticalEnd, ImageIcon, ImageOff, Languages, LayoutGrid, LoaderCircle, Minimize2, Settings2, ZoomIn, ZoomOut } from 'lucide-react'
 import { api, errorText, readingMarks, readLocal, saveMark, writeLocal } from './api'
-import { Segments, Back, Dialog, IconButton, Loading, Message } from './Shared'
+import { Segments, Back, Dialog, IconButton, Loading, Message, Toast } from './Shared'
 import { ExistingTranslations, TranslationDialog } from './TranslationDialog'
 import { Studio } from './Studio'
 import { CorrectionDialog, useCorrections } from './ReaderCorrection'
@@ -257,12 +258,13 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const switcher=<Segments label="閱讀模式" className="mode-choices">{modes.map(([id,label,Icon])=><button key={id} title={label} aria-label={label} aria-pressed={layout===id} onClick={()=>changeMode(id)}><Icon/><span>{label}</span></button>)}</Segments>
   const zoomer=<div className="zoom"><IconButton label="縮小" disabled={zoom<=.6} onClick={()=>setZoom(z=>Math.max(.6,z-.15))}><ZoomOut/></IconButton><button className="zoom-value" aria-label="重設縮放" onClick={()=>setZoom(1)}>{Math.round(zoom*100)}%</button><IconButton label="放大" disabled={zoom>=2} onClick={()=>setZoom(z=>Math.min(2,z+.15))}><ZoomIn/></IconButton></div>
   return <div ref={root} className={'reader'+(clean?' immersive':'')}>
+    <Fold open={!clean} className="reader-tools">
     {selecting&&edits.selected&&<header className="reader-header edit-header">
       <button className="quiet" onClick={edits.end}>取消</button>
       <b aria-live="polite">{edits.selected.size?'已選 '+edits.selected.size+' / 12 頁':'點選要修正的頁面'}</b>
       <button className="primary" disabled={!edits.selected.size||watch} onClick={()=>setModal('correction')}>下一步</button>
     </header>}
-    {!clean&&!selecting&&<header className="reader-header">
+    {!selecting&&<header className="reader-header">
       <div className="reader-title"><IconButton label="返回" onClick={exit}><ArrowLeft/></IconButton><button onClick={()=>go({...route,read:undefined,book:data.series.hid})}><b>{name}</b><span>第 {data.chapter.number} 話{group&&' · '+group}</span></button></div>
       <div className="wide-tools">{switcher}{zoomer}</div>
       <div className="read-actions">{status?.premium.allowed&&<button className="language" aria-pressed={showTranslation} onClick={translateToggle} title={showTranslation?'關閉譯文':any?'顯示譯文':'翻譯這一話'}><Languages/>{translationLabel}</button>}
@@ -275,6 +277,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
         {document.fullscreenEnabled&&<IconButton label={fullscreen?'離開全螢幕':'全螢幕'} className="fs" onClick={()=>void full()}>{fullscreen?<Minimize2/>:<Expand/>}</IconButton>}
       </div>
     </header>}
+    </Fold>
     <div className={'reader-body '+layout+(zoom>1?' zoomed':'')} ref={view} tabIndex={0} aria-label="漫畫閱讀區" style={{'--zoom':zoom} as CSSProperties}
       onPointerDown={e=>{
         if(!e.isPrimary){pointer.current=null;forgetTap();return}
@@ -311,15 +314,17 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
       <div className={'paper '+(layout==='double'&&rtl?'rtl':'')}>{visible.map(p=><PageImage selected={edits.selected?.has(p.position)} select={selecting?edits.toggle:undefined} onMissing={()=>setImageFailure(true)} key={retryImage+'-'+p.position+'-'+(showTranslation?p.translatedUrl:'original')+'-'+(layout!=='long'||Math.abs(p.position-current-1)<=1)} page={p} enabled={Math.abs(p.position-current-1)<=1 || layout!=='long'} translated={showTranslation} onRead={()=>setReady(v=>v.has(p.position)?v:new Set([...v,p.position]))}/>)}</div>
       {layout==='long'&&!selecting&&<div className="end"><span>第 {data.chapter.number} 話完</span>{next?<button className="primary" onClick={()=>openChapter(next.id)}>第 {next.number} 話</button>:<button className="secondary" onClick={exit}>返回目錄</button>}</div>}
     </div>
-    {!clean&&<nav aria-label="閱讀進度" className="reader-footer">
+    <Fold open={!clean} className="reader-tools">
+    <nav aria-label="閱讀進度" className="reader-footer">
       <IconButton label="頁面目錄" onClick={()=>setModal('index')}><LayoutGrid/></IconButton>
       <IconButton label={atStart&&previous?'上一話':'上一頁'} disabled={atStart&&!previous} onClick={()=>move(-1)}><ChevronLeft/></IconButton>
       <input aria-label="跳到指定頁" type="range" value={current+1} min={1} max={pageCount} onChange={e=>jump(Number(e.target.value)-1)}/>
       <button className="page-counter" onClick={()=>setModal('index')}>{spread.after-spread.first>1?(spread.first+1)+'–'+spread.after:current+1} / {pageCount}</button>
       <IconButton label={atEnd&&next?'下一話':'下一頁'} disabled={atEnd&&!next} onClick={()=>move(1)}><ChevronRight/></IconButton>
-    </nav>}
+    </nav>
+    </Fold>
     {imageFailure&&status?.premium.allowed&&<div className="reader-import"><ChromeImport chapter={chapterId} retry={retrySource} message="Comix 圖片未能載入。"/></div>}
-    {notice&&<div role="status" className="toast">{notice}</div>}
+    <Toast message={notice}/>
     {modal==='correction'&&selecting&&<CorrectionDialog chapter={chapterId} corrections={edits} close={()=>setModal('')}/>}
     {modal==='index'&&<PageDirectory id={chapterId} pages={data.pages} current={current} jump={jump} close={()=>setModal('')}/>}
     {modal==='settings'&&<Dialog title="閱讀設定" close={()=>setModal('')}>
@@ -327,9 +332,9 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
       <div className="form-row">縮放{zoomer}</div>
       {layout!=='long'&&<div className="form-row">翻頁方向<GlassSelect label="翻頁方向" value={rtl?'rtl':'ltr'} onChange={v=>{setRtl(v==='rtl');writeLocal('rtl',v==='rtl')}}><option value="rtl">從右至左</option><option value="ltr">從左至右</option></GlassSelect></div>}
       {status?.premium.allowed&&!imageFailure&&<ChromeImport chapter={chapterId} retry={()=>{setModal('');retrySource()}} message=""/>}
-      <div className="sheet-actions"><button className="secondary" onClick={()=>{setReload(v=>v+1);setModal('')}}>更新譯文</button>
+      <div className="sheet-actions"><button className="secondary" data-dismiss onClick={()=>setReload(v=>v+1)}>更新譯文</button>
         {status?.premium.allowed&&<button className="secondary" onClick={imageDialog}>圖片翻譯</button>}
-        <button className="secondary" onClick={()=>{setClean(true);setModal('')}}>隱藏工具列</button></div>
+        <button className="secondary" data-dismiss onClick={()=>setClean(true)}>隱藏工具列</button></div>
       <p>輕觸中央可顯示或隱藏工具列，連按兩下可放大或還原。</p>
     </Dialog>}
     {modal==='studio'&&status?.premium.allowed&&<Studio data={data} current={current} refresh={refresh} viewImage={viewImage} close={()=>setModal('')}/>}

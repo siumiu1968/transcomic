@@ -1,4 +1,21 @@
-import { useLayoutEffect, type RefObject } from 'react'
+import { useLayoutEffect, useState, type RefObject } from 'react'
+
+// Keep the last visible state through exit, including a selection count.
+// Only wait for the panel's own transitions, never a child's progress spinner.
+export function usePresence<T extends boolean|number|string>(value:T,ref:RefObject<HTMLElement|null>){
+  const [retained,setRetained]=useState(value)
+  if(value&&value!==retained)setRetained(value)
+  useLayoutEffect(()=>{
+    if(value||!retained)return
+    const effects=ref.current?.getAnimations?.()??[]
+    let cancelled=false
+    void Promise.allSettled(effects.map(effect=>effect.finished)).then(()=>{
+      if(!cancelled)setRetained(value)
+    })
+    return ()=>{cancelled=true}
+  },[value,retained,ref])
+  return value||retained
+}
 
 const stagger = '.card,.resume>button,.job,.chapter'
 const title = [

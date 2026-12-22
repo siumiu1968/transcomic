@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, House, LogOut, UserRound, UserRoundCog } from 'lucide-react'
 import { AulamaID, type AulamaUser } from './aulama-id'
 import { membership } from './useAccount'
+import { usePresence } from './motion'
 
 export function Account({user}: {user?: AulamaUser}) {
   const [open,setOpen] = useState(false)
@@ -10,6 +11,8 @@ export function Account({user}: {user?: AulamaUser}) {
   const [broken,setBroken] = useState('')
   const root = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
+  const panel = useRef<HTMLDivElement>(null)
+  const mounted = usePresence(open,panel)
   const name = user ? AulamaID.name(user) : 'Aulama ID'
   const photo = user && AulamaID.avatar(user,location.origin)
   const plan = user && membership()?.label(user)
@@ -78,7 +81,7 @@ export function Account({user}: {user?: AulamaUser}) {
       <span className="identity"><b>{name}</b>{plan && <small translate="no">{plan}</small>}</span>
       <ChevronDown className="account-caret" aria-hidden="true"/>
     </button>
-    {open && <div className="account-panel">
+    {mounted && <div ref={panel} inert={!open} className="account-panel">
       <div className="account-info">
         {avatar}
         <div><strong>{name}</strong>{user.email && <span>{user.email}</span>}{plan && <small translate="no">{plan}</small>}</div>

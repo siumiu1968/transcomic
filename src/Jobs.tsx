@@ -1,8 +1,9 @@
-import { Fragment, useState } from 'react'
+import { Fragment, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Check, ChevronDown, ListChecks, LoaderCircle, RotateCw, X } from 'lucide-react'
 import { api, errorText, writeLocal } from './api'
 import { Cover, Segments, IconButton, Message, Dialog } from './Shared'
 import { GlassSelect } from './GlassSelect'
+import { Disclosure, Fold } from './Fold'
 import { dialogueModels, type Go, type Job, type Status } from './types'
 import { groupJobs, jobBusy, jobSource, progressOf, sourceLabel, statusLabel } from './workbench'
 
@@ -48,14 +49,53 @@ function JobState({job,stale}:{job:Job;stale:boolean}){
   </span>
 }
 
+// A closing book keeps its own page count while the next opens at the first 60.
+function JobChapters({group,chapter}:{group:SeriesJobs;chapter:(job:Job,showSource:boolean)=>ReactNode}){
+  const [limit,setLimit]=useState(60)
+  const {rows,corrections,sources,source}=group
+  const showSource=sources.length>1&&!source
+  const pages=corrections.length>0&&<div className="job-chapters">{corrections.map(j=>chapter(j,showSource))}</div>
+  return <>
+    {!!rows.length&&<div className="job-chapters">{rows.slice(0,limit).map(j=>chapter(j,showSource))}</div>}
+    {rows.length>limit&&<button className="more" onClick={()=>setLimit(v=>v+60)}>顯示更多章節</button>}
+    {pages&&(rows.length?<Disclosure className="job-edits" title={'選頁校訂（'+corrections.length+'）'}>{pages}</Disclosure>:pages)}
+  </>
+}
+
 export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:boolean; items:Job[];active:number;go:Go;status?:Status;refresh:()=>void }) {
   const [filter,setFilter]=useState('all')
   const [openBook,setOpenBook]=useState('')
+  const anchor=useRef<{button:HTMLButtonElement;top:number}>(null)
+  // A previous row can be several screens tall. Keep the newly pressed
+  // toggle in place as that row shrinks, until the user starts scrolling.
+  useLayoutEffect(()=>{
+    const target=anchor.current
+    anchor.current=null
+    if(!target)return
+    const {button,top}=target
+    const shelf=button.closest('.jobs')
+    if(!shelf)return
+    const above=Array.from(shelf.querySelectorAll<HTMLElement>('.job-detail[inert]:not([hidden])'))
+      .filter(el=>el.getBoundingClientRect().bottom<=button.getBoundingClientRect().top)
+    if(!above.length)return
+    const observer=new ResizeObserver(()=>{
+      if(!button.isConnected||!button.getClientRects().length){stop();return}
+      const offset=button.getBoundingClientRect().top-top
+      if(Math.abs(offset)>.5)window.scrollBy({top:offset,behavior:'instant'})
+      if(above.every(el=>!el.offsetHeight))stop()
+    })
+    const controller=new AbortController()
+    function stop(){observer.disconnect();controller.abort()}
+    for(const type of ['wheel','touchmove','keydown','pointerdown']){
+      window.addEventListener(type,stop,{signal:controller.signal,passive:true})
+    }
+    above.forEach(el=>observer.observe(el))
+    return stop
+  },[openBook])
   const [sources,setSources]=useState(new Map<string,string>())
   const [error,setError]=useState('')
   const [pending,setPending]=useState('')
   const [retry,setRetry]=useState<{job:Job;page?:number}>()
-  const [limit,setLimit]=useState(60)
   const groups=groupJobs(items,filter,sources)
   const filters=[['all','全部'],['active','處理中'],['completed','已完成']]
   if(filter==='review'||items.some(j=>j.status==='review'))filters.push(['review','待核對'])
@@ -106,8 +146,7 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
         <IconButton label={'取消翻譯'+label} disabled={!!pending} onClick={()=>void update(job)}><X/></IconButton>:
         !done&&(job.status!=='review'||!count)&&<IconButton label={'重新翻譯'+label} disabled={!!pending||!status.premium.automatic} onClick={()=>setRetry({job})}><RotateCw/></IconButton>)}
       {!!job.error&&(job.status!=='review'||!count)&&<div className="job-error">{job.error}</div>}
-      {!!count&&<details className="job-problems">
-        <summary>{count} 頁待核對 <ChevronDown aria-hidden="true"/></summary>
+      {!!count&&<Disclosure className="job-problems" title={count+' 頁待核對'}>
         {job.problems?.map(({position,reason})=><div key={position}>
           <button className="job-jump" onClick={()=>read(job,position)}>第 {position} 頁</button>
           <span>{reason}</span>
@@ -115,22 +154,21 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
             <button className="quiet" aria-label={label+'重試第 '+position+' 頁'} disabled={!!pending||!status.premium.automatic}
               onClick={()=>setRetry({job,page:position})}><RotateCw/>重試此頁</button>}
         </div>)}
-      </details>}
+      </Disclosure>}
     </article>
   }
   return <>
     <div className="title-line"><h1>翻譯進度</h1>
-      <Segments label="翻譯狀態">{filters.map(([key,label])=><button key={key} aria-pressed={filter===key} onClick={()=>{setLimit(60);setFilter(key)}}>{label}{key==='active'&&active>0&&<b>{active}</b>}</button>)}</Segments>
+      <Segments label="翻譯狀態">{filters.map(([key,label])=><button key={key} aria-pressed={filter===key} onClick={()=>setFilter(key)}>{label}{key==='active'&&active>0&&<b>{active}</b>}</button>)}</Segments>
     </div>
     {error&&<Message>{error}</Message>}
     {!groups.length && <div className="empty"><ListChecks/><h2>{!items.length?'未有翻譯紀錄':'沒有符合條件的翻譯紀錄'}</h2>{!items.length&&<button className="primary" onClick={()=>go({area:'explore'})}>探索漫畫</button>}</div>}
     <div className={'jobs'+(groups.length===1?' single':'')}>{groups.map(group=>{
-      const {key,first,sources,source,rows,corrections}=group
+      const {key,first,sources,source,rows}=group
       const open=openBook===key
       const title=first.series_title
       const panel='job-list-'+key
       const toggle=(open?'收合':'展開')+(rows.length?'章節':'校訂紀錄')
-      const showSource=sources.length>1&&!source
       const openSeries=()=>{
         writeLocal('group:'+key,source)
         go({area:'jobs',book:key})
@@ -145,7 +183,6 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
               <h2><button className="job-title" title={title} onClick={openSeries}>{title}</button></h2>
               {sources.length>1?<GlassSelect label={title+'翻譯來源'} value={source} onChange={value=>{
                 setSources(prev=>new Map(prev).set(key,value))
-                if(open)setLimit(60)
               }}>
                 <option value="">全部來源</option>
                 {sources.map(name=><option key={name} value={name} disabled={!group.matchingSources.has(name)}>{sourceLabel(name)}</option>)}
@@ -153,28 +190,24 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
             </div>
             <JobSummary group={group} stale={stale}/>
             <button className="job-toggle" aria-expanded={open} aria-controls={panel} aria-label={toggle+' · '+title}
-              onClick={()=>{setLimit(60);setOpenBook(open?'':key)}}>
+              onClick={({currentTarget:button})=>{
+                if(!open&&openBook)anchor.current={button,top:button.getBoundingClientRect().top}
+                setOpenBook(open?'':key)
+              }}>
               {toggle}<ChevronDown aria-hidden="true"/>
             </button>
           </div>
         </section>
-        <section id={panel} className="job-detail" aria-label={title+'翻譯紀錄'} hidden={!open}>
-          {open&&<>
-            {groups.length>1&&<h3>{title}</h3>}
-            {!!rows.length&&<div className="job-chapters">{rows.slice(0,limit).map(j=>chapter(j,showSource))}</div>}
-            {rows.length>limit&&<button className="more" onClick={()=>setLimit(v=>v+60)}>顯示更多章節</button>}
-            {!!corrections.length&&(rows.length?<details className="job-edits">
-              <summary>選頁校訂（{corrections.length}）<ChevronDown aria-hidden="true"/></summary>
-              <div className="job-chapters">{corrections.map(j=>chapter(j,showSource))}</div>
-            </details>:<div className="job-chapters">{corrections.map(j=>chapter(j,showSource))}</div>)}
-          </>}
-        </section>
+        <Fold id={panel} className="job-detail" label={title+'翻譯紀錄'} open={open}>
+          {groups.length>1&&<h3>{title}</h3>}
+          <JobChapters key={filter+':'+source} group={group} chapter={chapter}/>
+        </Fold>
       </Fragment>
     })}</div>
     {retry&&<Dialog title={retry.page?'重試此頁':'重新翻譯'} close={()=>setRetry(undefined)} busy={!!pending}>
       <h3>{retry.job.series_title} · 第 {retry.job.chapter_number} 話{retry.job.group&&' · '+sourceLabel(retry.job.group)}</h3>
       <p>{retry.page?'只翻譯第 '+retry.page+' 頁。':retry.job.retranslate?'重新翻譯整話，通過校對後才會取代現有譯文。':'只翻譯未完成的頁面。'}會使用 GPT API 額度。</p>
-      <div className="dialog-actions"><button className="secondary" disabled={!!pending} onClick={()=>setRetry(undefined)}>取消</button>
+      <div className="dialog-actions"><button className="secondary" disabled={!!pending} data-dismiss>取消</button>
         <button className="primary" disabled={!!pending} onClick={()=>void update(retry.job,retry.page)}>{retry.page?'重試此頁':'重新翻譯'}</button></div>
     </Dialog>}
   </>

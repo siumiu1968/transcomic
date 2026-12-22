@@ -1,4 +1,5 @@
 import { GlassSelect } from './GlassSelect'
+import { Disclosure } from './Fold'
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { Download, Files, Upload } from 'lucide-react'
 import { api, errorText } from './api'
@@ -164,7 +165,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
           <button className="secondary" onClick={()=>void navigator.clipboard.writeText(active.prompt).then(()=>setCopied(true)).catch(()=>setError('請從下方文字框複製指令。'))}>{copied?'已複製':'複製翻譯指令'}</button>
           {active.state==='prepared'&&<label className="primary file"><Upload/>匯入譯圖<input aria-label="選擇譯圖" disabled={busy} type="file" accept="image/png,image/jpeg,image/webp" onChange={e=>{const f=e.target.files?.[0];if(f)void run('upload',f);e.target.value=''}}/></label>}
         </div>
-        <details><summary>翻譯指令</summary><textarea aria-label="翻譯指令" readOnly value={active.prompt}/></details>
+        <Disclosure className="studio-prompt" title="翻譯指令"><textarea aria-label="翻譯指令" readOnly value={active.prompt}/></Disclosure>
         <p>{active.width} × {active.height} px，請保持原圖尺寸。</p>
       </>}
       {usage&&usage.inputTokens!=null&&usage.outputTokens!=null&&<p>輸入 {usage.inputTokens.toLocaleString()}，輸出 {usage.outputTokens.toLocaleString()} tokens</p>}

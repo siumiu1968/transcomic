@@ -93,14 +93,13 @@ progress::-moz-progress-bar{background:var(--accent);border-radius:8px}
 .glass-select-trigger>svg,.glass-select-popup svg{width:16px;height:16px;stroke-width:2.25;flex:none}
 .glass-select-trigger>svg{color:var(--muted);transition:transform .2s ease}
 .glass-select-trigger[aria-expanded=true]>svg{transform:rotate(180deg)}
-.glass-select-popup{position:fixed;inset:auto;z-index:200;-webkit-tap-highlight-color:transparent;margin:0;padding:7px;overflow:auto;overscroll-behavior:contain;border:1px solid color-mix(in srgb,var(--ink) 14%,transparent);border-radius:22px;color:var(--ink);background:linear-gradient(145deg,#ffffff1c,#ffffff03),color-mix(in srgb,var(--surface) 96%,transparent);box-shadow:inset 0 1px #ffffff14,0 12px 36px #0003;-webkit-backdrop-filter:blur(24px) saturate(145%);backdrop-filter:blur(24px) saturate(145%);animation:select-in .2s cubic-bezier(.2,.8,.2,1)}
+.glass-select-popup{position:fixed;inset:auto;z-index:200;-webkit-tap-highlight-color:transparent;margin:0;padding:7px;overflow:auto;overscroll-behavior:contain;border:1px solid color-mix(in srgb,var(--ink) 14%,transparent);border-radius:22px;color:var(--ink);background:linear-gradient(145deg,#ffffff1c,#ffffff03),color-mix(in srgb,var(--surface) 96%,transparent);box-shadow:inset 0 1px #ffffff14,0 12px 36px #0003;-webkit-backdrop-filter:blur(24px) saturate(145%);backdrop-filter:blur(24px) saturate(145%)}
 .glass-select-popup [role=option]{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 13px;min-height:46px;font-size:15px;line-height:1.5;border-radius:15px;cursor:pointer;overflow-wrap:anywhere;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 .glass-select-popup [aria-selected=true]{background:color-mix(in srgb,var(--ink) 10%,transparent)}
 .glass-select-popup [aria-disabled=true]{opacity:.45;cursor:default}
 .tc[data-keyboard=true] .glass-select-popup [data-active=true]{outline:2px solid var(--focus);outline-offset:-2px}
 @media(hover:hover){.glass-select-trigger:not(:disabled):hover,.glass-select-popup [aria-disabled=false]:hover{background-color:color-mix(in srgb,var(--ink) 8%,transparent)}}
 @media(pointer:coarse){.glass-select-trigger{min-height:44px}}
-@keyframes select-in{from{opacity:0;transform:scale(.94)}to{opacity:1;transform:none}}
 .dialog-actions{margin-top:18px;justify-content:end}
 .dialog .loading{padding:8px 0}
 @media(hover:hover){

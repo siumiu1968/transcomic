@@ -139,7 +139,7 @@ export function TranslationDialog({title,name,chapters:requested,book,whole=fals
     {loading&&<Loading>正在載入目錄 {book?.loadedPages} / {book?.lastPage||'…'}</Loading>}
     <div className="dialog-actions">
       {openImages&&single&&premium?.automatic&&!active&&<button className="quiet" disabled={busy} onClick={()=>openImages(single.id)}>選頁校訂</button>}
-      <button className="secondary" disabled={busy} onClick={close}>{loading?'停止載入':'取消'}</button>
+      <button className="secondary" disabled={busy} data-dismiss onClick={()=>ref.current?.abort()}>{loading?'停止載入':'取消'}</button>
       <button className="primary" disabled={busy||loading||!allow||(!!active&&retranslate)} onClick={()=>void submit()}>
         {busy?'提交中…':missing?'載入完整目錄':retranslate?'重新翻譯':reuseOnly?(single?'閱讀譯本':'使用現有譯文'):alternatives&&!skip?'仍要翻譯':'開始翻譯'}
       </button>

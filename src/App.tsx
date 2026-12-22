@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { BookMarked, Compass, Languages, ListChecks, Moon, Sun, X } from 'lucide-react'
+import { BookMarked, Compass, Languages, ListChecks, Moon, Sun } from 'lucide-react'
 import { AccessCheckError, api, errorText, hrefFor, parseRoute, readLocal, writeLocal } from './api'
 import { Account } from './Account'
 import { useAccount } from './useAccount'
@@ -9,7 +9,7 @@ import { useMotion } from './motion'
 import { Explore, Library } from './Explore'
 import { Jobs } from './Jobs'
 import { Reader } from './Reader'
-import { IconButton, Message } from './Shared'
+import { IconButton, Message, Toast } from './Shared'
 import type { Go, Job, Series, Status } from './types'
 
 const areas = [
@@ -162,6 +162,6 @@ export default function App() {
             <Explore library={library} key={hrefFor(route)} route={route} go={go}/>}
         </div>
       </div>}
-      {toast&&<div className="toast" role="status">{toast}<IconButton label="關閉通知" onClick={()=>notify('')}><X/></IconButton></div>}
+      <Toast message={toast} dismiss={()=>notify('')}/>
   </div>
 }

@@ -1,5 +1,6 @@
 import { useChinese } from './useChinese'
-import { useEffect, useRef, useState, type ReactNode, type ComponentProps } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type ComponentProps } from 'react'
+import { usePresence } from './motion'
 import { ArrowLeft, ArrowRight, ChevronsLeft, ChevronsRight, ChevronLeft, ChevronRight, LoaderCircle, Search, X } from 'lucide-react'
 import { sourceImage } from './api'
 import { coverSources, drawCover, loadCover } from './covers'
@@ -28,20 +29,33 @@ export function Loading({ children = '載入中…' }: { children?: ReactNode })
 export function Message({ children, retry }: { children: ReactNode; retry?: () => void }) {
   return <div className="notice" role="alert"><span>{children}</span>{retry && <button className="quiet" onClick={retry}>重試</button>}</div>
 }
+export function Toast({message,dismiss}:{message:string;dismiss?:()=>void}){
+  const ref=useRef<HTMLDivElement>(null)
+  const text=usePresence(message,ref)
+  return text?<div ref={ref} inert={!message} role="status" className="toast">{text}
+    {dismiss&&<IconButton label="關閉通知" onClick={dismiss}><X/></IconButton>}
+  </div>:null
+}
 export function Back({ go, label }: { go: () => void; label: string }) {
   return <button type="button" className="back" onClick={go}><ArrowLeft/>{label}</button>
 }
 export function Dialog({ title, children, close, className='', busy=false }: { title:string; children:ReactNode; close:()=>void; className?:string; busy?:boolean }) {
   const ref = useRef<HTMLDialogElement>(null)
-  useEffect(() => {
+  const [closing,setClosing]=useState(false)
+  const mounted=usePresence(!closing,ref)
+  const dismiss=()=>{if(!busy)setClosing(true)}
+  useLayoutEffect(()=>{if(!mounted)close()},[mounted,close])
+  useLayoutEffect(() => {
     const dialog = ref.current!
     const previous = document.body.style.overflow
     document.body.style.overflow = 'hidden'
     dialog.showModal()
     return () => { dialog.close(); document.body.style.overflow = previous }
   }, [])
-  return <dialog ref={ref} className={'dialog ' + className} aria-label={title} onCancel={e=>{ e.preventDefault(); if (!busy) close() }} onClick={e=>{ if (e.target === ref.current && !busy) close() }}>
-    <div className="dialog-in"><header><h2>{title}</h2><IconButton label="關閉" disabled={busy} onClick={close}><X/></IconButton></header>{children}</div>
+  return <dialog ref={ref} className={'dialog ' + className} aria-label={title} data-closing={closing}
+    onCancel={e=>{e.preventDefault();dismiss()}}
+    onClick={e=>{if(e.target===ref.current||(e.target as Element).closest('[data-dismiss]'))dismiss()}}>
+    <div className="dialog-in" inert={closing}><header><h2>{title}</h2><IconButton label="關閉" disabled={busy} onClick={dismiss}><X/></IconButton></header>{children}</div>
   </dialog>
 }
 export function SearchBox({ q,setQ,submit,compact=false,allowEmpty=false }: {

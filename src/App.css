@@ -110,7 +110,10 @@
 .byline{font-size:15px}
 .synopsis{margin-top:16px;max-width:78ch;overflow-wrap:anywhere;font-size:15px;line-height:1.67}
 .synopsis .quiet{min-height:26px;text-decoration:underline;text-underline-offset:3px}
-.clamp{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.synopsis-text{display:grid;grid-template-rows:minmax(3lh,1fr)}
+.synopsis-text:only-child{display:block}
+.synopsis-text[data-clamped=true]{grid-template-rows:minmax(3lh,0fr)}
+.synopsis-text>p{min-height:0;overflow:clip}
 .detail-actions{margin-top:24px;gap:10px;flex-wrap:wrap}
 .chapter-heading{margin:30px 0 18px}
 .count{font-size:15px;color:var(--muted);font-weight:500;margin-left:10px}
@@ -160,7 +163,9 @@
 .selection-bar>span{margin-right:auto}
 .inner:has(.selection-bar) .chapter-list:has(>.chapter:nth-child(7)){padding-bottom:6px}
 .chapter-list:has(>.chapter:nth-child(7))~.selection-bar{position:sticky;bottom:calc(12px + env(safe-area-inset-bottom))}
-.jobs{display:grid;grid-template-columns:repeat(var(--cols),minmax(0,1fr));grid-auto-flow:row dense;gap:24px var(--gap);margin:8px 0 34px;font-variant-numeric:tabular-nums}
+.jobs{display:grid;grid-template-columns:repeat(var(--cols),minmax(0,1fr));grid-auto-flow:row dense;column-gap:var(--gap);margin:8px 0 34px;font-variant-numeric:tabular-nums}
+.jobs:not(.single) .job-group{margin-bottom:24px}
+.jobs:not(.single) .job-detail>.fold-body>:last-child{margin-bottom:24px}
 .job-group,.job-info,.job-heading{display:flex;flex-direction:column;min-width:0}
 .job-info{flex:1;align-items:start;gap:6px;margin-top:12px}
 .job-heading{align-items:start;gap:6px;width:100%}
@@ -175,23 +180,21 @@
 .jobs progress{display:block;width:100%;margin-block:5px}
 .job-overview progress{height:5px}
 .job-metrics{justify-content:start;gap:2px 10px;font-size:13px;color:var(--muted)}
-.job-toggle,.jobs summary{display:flex;align-items:center;gap:5px;min-height:38px;font-weight:650;font-size:14px;color:var(--active);cursor:pointer;list-style:none}
-.jobs summary::-webkit-details-marker{display:none}
-.job-toggle svg,.jobs summary svg{width:16px;height:16px;transition:transform .18s ease}
-.job-toggle[aria-expanded=true] svg,.jobs details[open]>summary svg{transform:rotate(180deg)}
+.job-toggle,.disclosure{display:flex;align-items:center;gap:5px;min-height:38px;font-weight:650;font-size:14px;color:var(--active)}
+.job-toggle svg,.disclosure svg,.synopsis .quiet svg{width:16px;height:16px;transition:transform .24s ease}
+:is(.job-toggle,.disclosure,.synopsis .quiet)[aria-expanded=true] svg{transform:rotate(180deg)}
 .job-toggle{justify-content:center;width:100%;border-radius:10px;background:var(--tint);margin-top:3px}
 .job-toggle[aria-expanded=true]{background:var(--highlight)}
 @supports(grid-template-rows:subgrid){
-  .jobs:not(.single){row-gap:0}
   .jobs:not(.single) .job-group,.jobs:not(.single) .job-overview{display:grid;grid-template-rows:subgrid;grid-template-columns:minmax(0,1fr)}
-  .jobs:not(.single) .job-group{grid-row:span 6;margin-bottom:24px}
+  .jobs:not(.single) .job-group{grid-row:span 6}
   .jobs:not(.single) .job-info{display:contents}
   .jobs:not(.single) .job-heading{margin:12px 0 6px}
   .jobs:not(.single) .job-overview{grid-row:span 3;margin:0 0 6px}
   .job-metrics{align-content:start}
-  .jobs:not(.single) .job-detail{margin-bottom:24px}
 }
-.jobs.single{grid-template-columns:minmax(0,1fr);gap:22px}
+.jobs.single{grid-template-columns:minmax(0,1fr)}
+@media(max-width:890px){.single .job-detail>.fold-body>:first-child{margin-top:22px}}
 .single .job-group{display:grid;grid-template-columns:clamp(164px,16vw,204px) minmax(0,306px);align-items:center;gap:clamp(22px,2.6vw,36px)}
 .single .job-info{margin-top:0;gap:10px}
 .single .job-info h2{font-size:clamp(20px,1.65vw,26px)}
@@ -214,9 +217,9 @@
 .job .ico svg{height:17px;width:17px}
 .job-error,.job-problems{padding:0 12px 10px;grid-column:1/-1}
 .job-edits{margin-top:12px}
-.job-edits>summary{width:fit-content;margin-bottom:6px}
-.job-problems>summary{font-size:13px}
-.job-problems>div{display:flex;align-items:center;gap:2px 8px;flex-wrap:wrap;border-top:1px solid var(--line);padding:5px 0}
+.job-edits>.disclosure{width:fit-content;margin-bottom:6px}
+.job-problems>.disclosure{font-size:13px}
+.job-problems>.fold>.fold-body>div{display:flex;align-items:center;gap:2px 8px;flex-wrap:wrap;border-top:1px solid var(--line);padding:5px 0}
 .job-jump{min-height:36px;text-decoration:underline;text-underline-offset:3px}
 .job-problems .quiet{display:inline-flex;align-items:center;gap:6px;min-height:38px;font-size:13px}
 .job-problems svg{width:14px;height:14px}
@@ -252,7 +255,7 @@
   .jobs:not(.single) .job-totals strong{font-size:14px}
 }
 @media(pointer:coarse){
-  .job-toggle,.jobs summary,.job-info .glass-select-trigger,.job-problems button{min-height:44px}
+  .job-toggle,.disclosure,.job-info .glass-select-trigger,.job-problems button{min-height:44px}
   .tc .job .ico{width:40px;height:40px}
 }
 @media(hover:hover){
