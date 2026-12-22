@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test, { after, before } from 'node:test'
-import { chromium, type Browser, type Response } from 'patchright'
+import { chromium, type Browser, type Response } from 'playwright-core'
 import { config } from './config.js'
 import { ComixClient, fromComix, getComixStatus, verificationMessage } from './comix.js'
 

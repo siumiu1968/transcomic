@@ -1,4 +1,4 @@
-import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'patchright'
+import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'playwright-core'
 import { filterKey, menus, parseFilters, parseTerms, ratingsFor, selectedTerms, termTypes, validTerm, isTermType, type TermLabels, type Filters, type Term, type TermType } from './filters.js'
 import { config } from './config.js'
 import { COMIX, comixOrigin, comixOrigins, allowedCover, browsePath, discoverFrom, parseChapter, parseSeries, parseShelf, validChapter, validHid, type BookPage, type Discover, type SearchPage } from './catalog.js'
