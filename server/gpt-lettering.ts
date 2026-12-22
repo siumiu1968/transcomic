@@ -1,17 +1,16 @@
 import sharp from 'sharp'
 import { sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
-import { inputImage, vision, type JournalEntry } from './gpt-story.js'
+import { inputImage, pageSchema, vision, type JournalEntry } from './gpt-story.js'
 import { PremiumInputError } from './premium.js'
 
 const text={type:'string'}
 const decision={type:'object',additionalProperties:false,required:['cue','use','scope','line','certain'],properties:{
   cue:text,use:text,scope:text,line:{type:'integer'},certain:{type:'boolean'},
 }}
-const schema={type:'object',additionalProperties:false,required:['pages'],properties:{pages:{type:'array',items:{
-  type:'object',additionalProperties:false,required:['position','kind','lines','effects','decisions'],
-  properties:{position:{type:'integer'},kind:{type:'string',enum:['letter','art','unclear']},
-    lines:{type:'array',items:text},effects:{type:'array',items:text},decisions:{type:'array',items:decision}},
-}}}}
+const letteringFields={
+  kind:{type:'string',enum:['letter','art','unclear']},lines:{type:'array',items:text},
+  effects:{type:'array',items:text},decisions:{type:'array',items:decision},
+}
 export interface Lettering {position:number;kind:'letter'|'art'|'unclear';lines:string[];effects:string[];journal?:JournalEntry[]}
 
 export async function translatePanels(original:DirectPage[],context:StoryContext,key:string,request=fetch,recheck=false) {
@@ -31,7 +30,7 @@ export async function translatePanels(original:DirectPage[],context:StoryContext
     const small=await sharp(page.image,{limitInputPixels:40_000_000}).rotate().resize(980,1580,{fit:'inside',withoutEnlargement:true}).jpeg({quality:92}).toBuffer()
     content.push({type:'input_text',text:JSON.stringify({position:page.position})},inputImage(small))
   }
-  const {result,inputTokens,outputTokens}=await vision(schema,'lettering',instructions,content,key,request)
+  const {result,inputTokens,outputTokens}=await vision(pageSchema(original,letteringFields),'lettering',instructions,content,key,request)
   const rows=result.pages as (Lettering & {decisions:{cue:string;use:string;scope:string;line:number;certain:boolean}[]})[]
   if(!Array.isArray(rows)||rows.length!==original.length)throw new PremiumInputError('譯稿頁數不符。')
   const pages=original.map(page=>{
@@ -52,13 +51,11 @@ export async function translatePanels(original:DirectPage[],context:StoryContext
 
 // A correction must refer to an existing line on this exact original. A page
 // that cannot be checked stays out of the shared edition.
-const proofSchema={type:'object',additionalProperties:false,required:['pages'],properties:{
-  pages:{type:'array',items:{type:'object',additionalProperties:false,required:['position','complete','changes'],properties:{
-    position:{type:'integer'},complete:{type:'boolean'},
-    changes:{type:'array',items:{type:'object',additionalProperties:false,required:['line','translation'],
-      properties:{line:{type:'integer'},translation:text}}},
-  }}},
-}}
+const proofFields={
+  complete:{type:'boolean'},
+  changes:{type:'array',items:{type:'object',additionalProperties:false,required:['line','translation'],
+    properties:{line:{type:'integer'},translation:text}}},
+}
 type Proof={position:number;complete:boolean;changes:{line:number;translation:string}[]}
 
 export async function proofread(original:DirectPage[],draft:Lettering[],context:StoryContext,key:string,request=fetch,feedback=''){
@@ -74,7 +71,7 @@ export async function proofread(original:DirectPage[],draft:Lettering[],context:
     const small=await sharp(page.image,{limitInputPixels:40_000_000}).rotate().resize(880,1460,{fit:'inside',withoutEnlargement:true}).jpeg({quality:93}).toBuffer()
     content.push({type:'input_text',text:JSON.stringify({position:page.position,lines:draft[i].lines})},inputImage(small))
   }
-  const {result,inputTokens,outputTokens}=await vision(proofSchema,'verify_translation',instructions,content,key,request)
+  const {result,inputTokens,outputTokens}=await vision(pageSchema(original,proofFields),'verify_translation',instructions,content,key,request)
   const reports=result.pages as Proof[]
   if(!Array.isArray(reports)||reports.length!==original.length)throw new PremiumInputError('核對頁數不符。')
   const pages=draft.map((row,i)=>{
