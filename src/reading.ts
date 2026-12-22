@@ -15,6 +15,31 @@ export function androidTapStep(layout:'long'|'single'|'double',rtl:boolean,zoom:
   return (at<1/3)===reverse?1:-1
 }
 
+// A strip can show several short pages at once. Keep one neighbour on each
+// side without loading every intervening page when the reader jumps.
+export function observeStrip(view:HTMLElement,show:(pages:Set<number>)=>void){
+  const figures=view.querySelectorAll<HTMLElement>('.page[data-index]')
+  const visible=new Set<number>()
+  let stopped=false
+  const observer=new IntersectionObserver(entries=>{
+    if(stopped)return
+    for(const entry of entries){
+      const index=Number((entry.target as HTMLElement).dataset.index)
+      if(entry.isIntersecting)visible.add(index)
+      else visible.delete(index)
+    }
+    const pages=new Set<number>()
+    for(const n of visible){
+      if(n>0)pages.add(n-1)
+      pages.add(n)
+      if(n+1<figures.length)pages.add(n+1)
+    }
+    show(pages)
+  },{root:view})
+  figures.forEach(page=>observer.observe(page))
+  return ()=>{stopped=true;observer.disconnect()}
+}
+
 // Keep the cover, back cover, wide spreads and vertical strips on their own.
 export function readingWindow(pages:Sheet[],index:number,double:boolean) {
   const pairable=(n:number)=>{

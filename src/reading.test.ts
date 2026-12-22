@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { androidTapStep, captureAnchor, readingWindow, restoreAnchor, translatedPage } from './reading.ts'
+import { androidTapStep, captureAnchor, observeStrip, readingWindow, restoreAnchor, translatedPage } from './reading.ts'
 
 test('Android strips advance vertically, regardless of horizontal reading order',()=>{
   for(const rtl of [true,false]){
@@ -26,6 +26,45 @@ test('Android taps never turn a page while zoomed in',()=>{
   for(const layout of ['long','single','double'] as const){
     for(const at of [.1,.9])assert.equal(androidTapStep(layout,true,2,at,at),0)
   }
+})
+
+test('a strip loads all visible pages plus neighbours, even after a distant jump',t=>{
+  const figures=Array.from({length:1000},(_,index)=>({dataset:{index:String(index)}}))
+  const view={querySelectorAll:()=>figures} as unknown as HTMLElement
+  let notify:IntersectionObserverCallback
+  let observed=0,disconnected=false
+  const previous=globalThis.IntersectionObserver
+  t.after(()=>{
+    if(previous)globalThis.IntersectionObserver=previous
+    else Reflect.deleteProperty(globalThis,'IntersectionObserver')
+  })
+  globalThis.IntersectionObserver=class {
+    constructor(callback:IntersectionObserverCallback,options:IntersectionObserverInit){
+      assert.equal(options.root,view)
+      notify=callback
+    }
+    observe(){observed++}
+    disconnect(){disconnected=true}
+  } as unknown as typeof IntersectionObserver
+  const report=(indices:number[],isIntersecting:boolean)=>notify(indices.map(i=>({
+    target:figures[i],isIntersecting,
+  })) as unknown as IntersectionObserverEntry[],{} as IntersectionObserver)
+  let mounted=new Set<number>()
+  const stop=observeStrip(view,pages=>{mounted=pages})
+  assert.equal(observed,figures.length)
+  report([0,1,2],true)
+  assert.deepEqual(mounted,new Set([0,1,2,3]))
+  report([3],true)
+  report([0,1],false)
+  assert.deepEqual(mounted,new Set([1,2,3,4]))
+  report([999],true)
+  assert.deepEqual(mounted,new Set([1,2,3,4,998,999]))
+  report([2,3],false)
+  assert.deepEqual(mounted,new Set([998,999]))
+  stop()
+  assert.ok(disconnected)
+  report([0],true)
+  assert.deepEqual(mounted,new Set([998,999]))
 })
 
 test('use the inline edition when available, keeping the unmodified original selectable',()=>{
