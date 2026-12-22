@@ -492,3 +492,65 @@ test('queued chapters restored from a descending catalogue restart in reading or
   assert.deepEqual(visited,[101,102,103])
   await fresh.stop()
 })
+
+test('a failed source page gives another chapter a turn immediately and never loses a later position',async t=>{
+  const {store,batch,sourcePages,blank}=await setup(t,{blank:true})
+  store.upsertPages(101,Array.from({length:10},(_,i)=>source(i+1)))
+  const visits:number[][]=[]
+  let started!:(id:number)=>void,release!:()=>void
+  const reading=new Promise<number>(resolve=>{started=resolve})
+  const gate=new Promise<void>(resolve=>{release=resolve})
+  sourcePages.original=async(id,n)=>{
+    visits.push([id,n])
+    if(visits.length===1){started(id);await gate;throw Error('broken')}
+    return blank
+  }
+  const {jobs}=batch.enqueue([101,102])
+  const first=await reading
+  const ids=new Map(jobs.map(j=>[j.id,true]))
+  try{
+    for(let n=0;n<100&&!batch.recent(ids).some(r=>r.phase==='waiting_source');n++)
+      await new Promise(r=>setTimeout(r,5))
+    const rows=batch.recent(ids)
+    assert.equal(rows.find(r=>r.chapter_id===first)?.phase,'loading_source')
+    assert.equal(rows.find(r=>r.chapter_id!==first)?.phase,'waiting_source')
+  }finally{release()}
+  await batch.idle()
+  assert.notEqual(visits[1][0],first)
+  assert.equal(visits.length,13)
+  for(const row of batch.recent(ids)){
+    assert.equal(row.phase,undefined)
+    assert.equal(row.status,row.chapter_id===first?'review':'completed')
+    assert.equal(row.current_page,row.total_pages-(row.chapter_id===first?1:0))
+    assert.deepEqual(row.problems.map(p=>p.position),row.chapter_id===first?[1]:[])
+    assert.deepEqual(visits.filter(([id])=>id===row.chapter_id).map(v=>v[1]),Array.from({length:row.total_pages},(_,i)=>i+1))
+  }
+})
+
+test('consecutive failed reads stay recoverable and do not mark the whole run as reviewed',async t=>{
+  const {store,batch,sourcePages,blank}=await setup(t,{blank:true})
+  store.upsertPages(101,Array.from({length:11},(_,i)=>source(i+1)))
+  sourcePages.original=async(id,n)=>{
+    if(id===101&&n>=7)throw Error('broken')
+    return blank
+  }
+  const [first,next]=batch.enqueue([101,102]).jobs
+  await batch.idle()
+  assert.equal(first.status,'queued');assert.equal(first.current_page,6)
+  assert.equal(first.attempts,1);assert.ok(first.retry_at>Date.now())
+  assert.deepEqual(batch.recent(new Map([[first.id,true]]))[0].problems,[])
+  assert.equal(next.status,'completed')
+  assert.equal(store.db.prepare('SELECT count(*) n FROM gpt_requests').get()!.n,0)
+})
+
+test('source restriction pauses readers already waiting their turn without sending another read',async t=>{
+  const {batch,sourcePages}=await setup(t,{blank:true})
+  let calls=0
+  sourcePages.prepare=async()=>{calls++;throw Error('Comix 請求次數已達上限。')}
+  const {jobs}=batch.enqueue([101,102,103])
+  await batch.idle()
+  assert.equal(calls,1)
+  assert.ok(jobs.every(j=>j.status==='queued'))
+  assert.ok(jobs[0].retry_at>Date.now()+290_000)
+  assert.equal(batch.recent(new Map(jobs.map(j=>[j.id,true]))).filter(j=>j.phase).length,0)
+})

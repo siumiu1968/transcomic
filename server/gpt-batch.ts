@@ -63,6 +63,7 @@ export class GptBatch {
   private unavailable=new Map<string,number>()
   private writing=new Map<number,Promise<void>>()
   private listeners=new Set<(id:string)=>void>()
+  private readerPhase=new Map<string,'waiting_source'|'loading_source'>()
   private next:(()=>void)[]=[]
   constructor(private store:Store,private root:string,private source:PageSource,private images:ImageJobs,
     private settings=imageSettings(),private model=providers,private limits:BatchLimits=batchLimits()) {
@@ -136,7 +137,12 @@ export class GptBatch {
       FROM gpt_jobs j JOIN chapters c ON j.chapter_id=c.id JOIN series s ON c.series_hid=s.hid
       WHERE j.id IN (SELECT value FROM json_each(?)) ORDER BY j.rowid DESC LIMIT ?`)
       .all(JSON.stringify([...ids.keys()]),limit) as unknown as (Job & {series_hid:string;series_title:string;chapter_number:number})[]
-    return rows.map(j=>({...j,problems:this.problems(j.id),engine:'gpt' as const,model:imageModel,canCancel:ids.get(j.id)}))
+    const inFlight=this.store.db.prepare('SELECT 1 FROM gpt_pending WHERE job_id=? LIMIT 1')
+    return rows.map(j=>{
+      // Rendering can overlap the next read. Prefer its status while it is active.
+      const phase=j.status==='running'&&this.readerPhase.has(j.id)&&!inFlight.get(j.id)?this.readerPhase.get(j.id):undefined
+      return {...j,phase,problems:this.problems(j.id),engine:'gpt' as const,model:imageModel,canCancel:ids.get(j.id)}
+    })
   }
 
   // Accounts may explicitly adopt a shared edition without running a model.
@@ -251,6 +257,9 @@ export class GptBatch {
     this.store.db.prepare(`UPDATE gpt_jobs SET status=?,current_page=?,total_pages=?,error=?,skipped_pages=?,
       reused_pages=?,generated=?,printed=?,target_page=?,retry_at=?,attempts=? WHERE id=?`).run(job.status,job.current_page,job.total_pages,
         job.error,job.skipped_pages,job.reused_pages,job.generated,job.printed,job.target_page,job.retry_at,job.attempts,job.id)
+    this.notify(job)
+  }
+  private notify(job:Job){
     for(const notify of this.listeners)notify(job.id)
   }
   private start(){
@@ -629,8 +638,26 @@ export class GptBatch {
   // Keep adjacent reads together on the shared reader. Never queue a whole
   // book on the source connector, even with ten chapters translating.
   private reading=Promise.resolve()
-  private serialRead<T>(read:()=>Promise<T>){
-    const result=this.reading.then(read)
+  private serialRead<T>(job:Job,read:()=>Promise<T>){
+    this.readerPhase.set(job.id,'waiting_source')
+    this.notify(job)
+    const result=this.reading.then(async()=>{
+      this.check(job)
+      if(this.closed||this.pauseUntil>Date.now())
+        throw new RetryLater('等候服務恢復。',Math.max(0,this.pauseUntil-Date.now()))
+      this.readerPhase.set(job.id,'loading_source')
+      this.notify(job)
+      try{return await read()}catch(error){
+        const pause=sourcePause(error)
+        if(!pause)throw error
+        // Stop queued readers before handing the shared connection to the next one.
+        this.pauseUntil=Math.max(this.pauseUntil,Date.now()+Math.max(5000,pause.delay))
+        throw pause
+      }
+    }).finally(()=>{
+      this.readerPhase.delete(job.id)
+      this.notify(job)
+    })
     this.reading=result.then(()=>{},()=>{})
     return result
   }
@@ -640,6 +667,7 @@ export class GptBatch {
     this.check(job)
     const pending=db.prepare('INSERT OR IGNORE INTO gpt_pending VALUES(?,?)')
     for(const p of panels)pending.run(job.id,p.position)
+    if(this.readerPhase.has(job.id))this.notify(job)
     try{
       await this.group(c,panels)
     }catch(error){
@@ -652,6 +680,7 @@ export class GptBatch {
     }finally{
       const done=db.prepare('DELETE FROM gpt_pending WHERE job_id=? AND position=?')
       for(const p of panels)done.run(job.id,p.position)
+      if(this.readerPhase.has(job.id))this.notify(job)
     }
   }
 
@@ -665,8 +694,8 @@ export class GptBatch {
       const status=this.images.status(true)
       if(!status.automatic||status.editsRemaining===0&&!this.store.db.prepare('SELECT 1 FROM gpt_drafts WHERE chapter_id=?').get(id))
         throw new PremiumInputError('GPT 本期圖片額度已用完或尚未啟用。')
-      try{await this.serialRead(async()=>{this.check(job);await this.source.prepare(id)})}
-      catch(e){throw sourcePause(e)??new RetryLater('暫時讀不到章節。')}
+      try{await this.serialRead(job,()=>this.source.prepare(id))}
+      catch(e){throw e instanceof RetryLater?e:new RetryLater('暫時讀不到章節。')}
       const chapter=this.store.getChapter(id)!
       const rows=this.store.listPages(id)
       if(!rows.length||rows.length!==chapter.page_count||rows.some((p,i)=>p.position!==i+1))throw new RetryLater('無法核對章節頁數。')
@@ -698,23 +727,28 @@ export class GptBatch {
         running.add(task)
         group=[]
       }
-      let consecutive=0
-      for(let i=0;i<todo.length;i+=6){
+      const missing:{position:number}[]=[]
+      for(let i=0;i<todo.length;){
         check()
-        const pages=await this.serialRead(async()=>{
+        const pages=await this.serialRead(job,async()=>{
           const batch:{position:number;image?:Buffer}[]=[]
           for(const {position} of todo.slice(i,i+6)){
             check()
             try{
               const image=await this.source.original(id,position)
-              batch.push({position,image});consecutive=0
+              batch.push(...missing.splice(0),{position,image})
+              i++
             }catch(e){
-              const pause=sourcePause(e)
-              if(pause)throw pause
-              if(++consecutive>=3&&job.attempts<3)throw new RetryLater('連續多頁未能載入。')
-              batch.push({position})
+              if(sourcePause(e))throw e
+              missing.push({position})
+              if(missing.length>=3&&job.attempts<3)throw new RetryLater('連續多頁未能載入。')
+              i++
+              // A slow or broken page relinquishes the reader immediately.
+              // Only mark gaps after a successful read or the end of the chapter.
+              break
             }
           }
+          if(i===todo.length)batch.push(...missing.splice(0))
           return batch
         })
         for(const {position,image} of pages){
