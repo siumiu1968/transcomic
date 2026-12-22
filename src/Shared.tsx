@@ -32,6 +32,7 @@ export function Message({ children, retry }: { children: ReactNode; retry?: () =
 function VerifyComix({retry}:{retry?:()=>void}){
   const [phase,setPhase]=useState<'start'|'opening'|'pending'|'done'|'closed'>('start')
   const [error,setError]=useState('')
+  const nextFocus=useRef(0)
   const accepted=useRef(false)
   const resume=useRef(retry)
   useEffect(()=>{resume.current=retry},[retry])
@@ -62,13 +63,19 @@ function VerifyComix({retry}:{retry?:()=>void}){
     else timer=window.setTimeout(()=>void check(false),2000)
     return ()=>{ctrl.abort();clearTimeout(timer)}
   },[phase])
+  const showWindow=()=>{
+    if(Date.now()<nextFocus.current)return
+    nextFocus.current=Date.now()+2_000
+    setError('')
+    setPhase('opening')
+  }
   if(phase==='closed')return <div className="notice" role="status">
     <span>驗證視窗已關閉或逾時。</span>{retry&&<button className="quiet" onClick={retry}>重試</button>}
   </div>
   return <div className="notice verify-comix" role="status">
     <span>{error||(phase==='pending'?'請在已連接的電腦上完成 Comix 驗證。':phase==='done'?retry?'正在重新載入…':'請重新提交。':'Comix 需要人機驗證。')}</span>
     {phase!=='done'&&<button type="button" className="secondary" disabled={phase==='opening'}
-      onClick={()=>{setError('');setPhase('opening')}}>{phase==='pending'?'顯示驗證視窗':'完成 Comix 驗證'}</button>}
+      onClick={showWindow}>{phase==='pending'?'顯示驗證視窗':'完成 Comix 驗證'}</button>}
   </div>
 }
 export function Back({ go, label }: { go: () => void; label: string }) {
