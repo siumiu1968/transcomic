@@ -1,7 +1,7 @@
 import { useChinese } from './useChinese'
 import { useEffect, useRef, useState, type ReactNode, type ComponentProps } from 'react'
 import { ArrowLeft, ArrowRight, ChevronsLeft, ChevronsRight, ChevronLeft, ChevronRight, LoaderCircle, Search, X } from 'lucide-react'
-import { sourceImage } from './api'
+import { api, errorText, sourceImage } from './api'
 import { coverSources, drawCover, loadCover } from './covers'
 import type { SearchSeries, Series } from './types'
 import { seriesStatusLabel } from './workbench'
@@ -26,7 +26,50 @@ export function Loading({ children = '載入中…' }: { children?: ReactNode })
   return <div className="loading" role="status"><LoaderCircle className="spin"/>{children}</div>
 }
 export function Message({ children, retry }: { children: ReactNode; retry?: () => void }) {
+  if(children==='Comix 需要人機驗證。')return <VerifyComix retry={retry}/>
   return <div className="notice" role="alert"><span>{children}</span>{retry && <button className="quiet" onClick={retry}>重試</button>}</div>
+}
+function VerifyComix({retry}:{retry?:()=>void}){
+  const [phase,setPhase]=useState<'start'|'opening'|'pending'|'done'|'closed'>('start')
+  const [error,setError]=useState('')
+  const accepted=useRef(false)
+  const resume=useRef(retry)
+  useEffect(()=>{resume.current=retry},[retry])
+  useEffect(()=>{
+    if(phase!=='opening'&&phase!=='pending')return
+    const ctrl=new AbortController()
+    const {signal}=ctrl
+    let timer=0
+    const check=async(focus:boolean)=>{
+      try{
+        const {pending,completed}=await api<{pending:boolean;completed?:boolean}>('/comix/verification',{
+          method:'POST',body:JSON.stringify({focus}),signal,
+        })
+        if(signal.aborted)return
+        if(!pending){
+          if(!completed){setPhase('closed');return}
+          setPhase('done')
+          if(!accepted.current){accepted.current=true;resume.current?.()}
+          return
+        }
+        if(focus)setPhase('pending')
+        else timer=window.setTimeout(()=>void check(false),2500)
+      }catch(e){
+        if(!signal.aborted){setError(errorText(e));setPhase('start')}
+      }
+    }
+    if(phase==='opening')void check(true)
+    else timer=window.setTimeout(()=>void check(false),2000)
+    return ()=>{ctrl.abort();clearTimeout(timer)}
+  },[phase])
+  if(phase==='closed')return <div className="notice" role="status">
+    <span>驗證視窗已關閉或逾時。</span>{retry&&<button className="quiet" onClick={retry}>重試</button>}
+  </div>
+  return <div className="notice verify-comix" role="status">
+    <span>{error||(phase==='pending'?'請在已連接的電腦上完成 Comix 驗證。':phase==='done'?retry?'正在重新載入…':'請重新提交。':'Comix 需要人機驗證。')}</span>
+    {phase!=='done'&&<button type="button" className="secondary" disabled={phase==='opening'}
+      onClick={()=>{setError('');setPhase('opening')}}>{phase==='pending'?'顯示驗證視窗':'完成 Comix 驗證'}</button>}
+  </div>
 }
 export function Back({ go, label }: { go: () => void; label: string }) {
   return <button type="button" className="back" onClick={go}><ArrowLeft/>{label}</button>

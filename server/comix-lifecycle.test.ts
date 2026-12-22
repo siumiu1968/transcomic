@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test, { after, before } from 'node:test'
 import { chromium, type Browser, type Response } from 'patchright'
-import { ComixClient, fromComix, getComixStatus } from './comix.js'
+import { config } from './config.js'
+import { ComixClient, fromComix, getComixStatus, verificationMessage } from './comix.js'
 
 const originalAccessBlock = process.env.COMIX_ACCESS_BLOCKED
 before(() => { delete process.env.COMIX_ACCESS_BLOCKED })
@@ -10,7 +11,7 @@ after(() => {
   else process.env.COMIX_ACCESS_BLOCKED = originalAccessBlock
 })
 
-function browserStub(options: { bootstrap?: () => Promise<void>; close?: () => Promise<void>; status?: number; body?: string; chapterStatus?: number; selected?: boolean } = {}) {
+function browserStub(options: { bootstrap?: () => Promise<void>; close?: () => Promise<void>; status?: number; body?: string; chapterStatus?: number; captcha?: boolean; url?:()=>string; ready?:()=>boolean; focus?:()=>void; selected?: boolean } = {}) {
   let closed = false
   let closeCalls = 0
   let mounted = 0
@@ -19,15 +20,17 @@ function browserStub(options: { bootstrap?: () => Promise<void>; close?: () => P
   const page = {
     isClosed: () => closed,
     goto: async () => ({ status: () => options.status ?? 200, ok: () => true }),
-    url: () => 'https://comix.li/browse',
+    url: () => options.url?.()??'https://comix.li/browse',
     on: (event:string,cb:(r:Response)=>void) => { if(event==='response')response=cb },
     off: (event:string,cb:(r:Response)=>void) => { if(event==='response'&&response===cb)response=undefined },
     close: async () => { closed = true },
+    bringToFront: async () => {options.focus?.()},
     waitForResponse: async () => ({ ok:()=>true, status:()=>200, json:async()=>({result}) }),
-    locator: () => ({ innerText: async () => options.body ?? '' }),
+    locator: () => ({ innerText: async () => options.body ?? '',count:async()=>options.ready?.()?1:0 }),
     waitForSelector: async () => {
       mounted += 1
-      if(options.chapterStatus)response?.({status:()=>options.chapterStatus,url:()=>'https://comix.li/api/v1/manga/ab12/chapters?page=1'} as Response)
+      if(options.chapterStatus)response?.({status:()=>options.chapterStatus,url:()=>'https://comix.li/api/v1/manga/ab12/chapters?page=1',
+        headers:()=>({'content-type':'application/json'}),json:async()=>({error:options.captcha?'captcha_required':'forbidden'})} as Response)
       if(options.selected)setImmediate(()=>{
         for(const [type,id,label] of [['author',125,'Ada'],['artist',516,'Jin'],['tag',12000,'Royalty']]){
           response?.({
@@ -238,6 +241,60 @@ test('a refused chapter API stops the title while other searches remain availabl
     assert.deepEqual(await client.search('comic'),normal.result)
     assert.equal(launches,2)
   }finally{await client.close()}
+})
+test('Comix human verification keeps its own visible tab without making further requests',async t=>{
+  let ready=false,focus=0
+  const stub=browserStub({chapterStatus:403,captcha:true,ready:()=>ready,focus:()=>{focus++}})
+  const client=new ComixClient()
+  const headless=config.browserHeadless
+  t.mock.method(chromium,'launch',async()=>stub.browser)
+  try{
+    config.browserHeadless=false
+    await assert.rejects(client.book('ab12'),{message:verificationMessage})
+    assert.equal(stub.listening(),false)
+    assert.equal(stub.closeCalls(),0)
+    assert.deepEqual(await client.verificationState(false),{pending:true})
+    assert.equal(focus,0)
+    assert.deepEqual(await client.verificationState(true),{pending:true})
+    assert.equal(focus,1)
+    await assert.rejects(client.book('ab12'),{message:verificationMessage})
+    assert.equal(stub.mounted(),1)
+    ready=true
+    assert.deepEqual(await client.verificationState(true),{pending:false,completed:true})
+    assert.equal(focus,1)
+    assert.equal(getComixStatus().blocked,false)
+  }finally{config.browserHeadless=headless;await client.close()}
+})
+test('verification cannot focus a navigated tab or treat an expired request as completed',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,0,1)})
+  let url='https://comix.li/title/ab12',focus=0
+  const stub=browserStub({chapterStatus:403,captcha:true,url:()=>url,focus:()=>{focus++}})
+  const client=new ComixClient()
+  const headless=config.browserHeadless
+  t.mock.method(chromium,'launch',async()=>stub.browser)
+  try{
+    config.browserHeadless=false
+    await assert.rejects(client.book('ab12'),{message:verificationMessage})
+    url='https://example.org/'
+    assert.deepEqual(await client.verificationState(true),{pending:false})
+    url='https://comix.li/title/ab12'
+    await assert.rejects(client.book('ab12'),{message:verificationMessage})
+    t.mock.timers.tick(16*60_000)
+    assert.deepEqual(await client.verificationState(true),{pending:false})
+    assert.equal(focus,0)
+  }finally{config.browserHeadless=headless;await client.close()}
+})
+test('closed verification windows do not leave future requests stuck',async t=>{
+  const stub=browserStub({chapterStatus:403,captcha:true})
+  const client=new ComixClient()
+  const headless=config.browserHeadless
+  t.mock.method(chromium,'launch',async()=>stub.browser)
+  try{
+    config.browserHeadless=false
+    await assert.rejects(client.book('ab12'),{message:verificationMessage})
+    stub.closePage()
+    assert.deepEqual(await client.verificationState(true),{pending:false})
+  }finally{config.browserHeadless=headless;await client.close()}
 })
 test('verification and rate limits do not fail over and respect retry-after',async t=>{
   t.mock.timers.enable({apis:['Date'],now:Date.UTC(2019,4,1)})

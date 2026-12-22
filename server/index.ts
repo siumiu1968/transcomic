@@ -3,7 +3,7 @@ import path from 'node:path'
 import express, { type NextFunction, type Request, type Response } from 'express'
 import { config } from './config.js'
 import { ComixClient, getComixStatus } from './comix.js'
-import { LinkedSource } from './bridge.js'
+import { LinkedSource, publicVerification } from './bridge.js'
 import { accountId, Accounts, type Shelf } from './accounts.js'
 import { Books } from './books.js'
 import { ChineseBooks } from './chinese-books.js'
@@ -22,7 +22,9 @@ const app = express()
 const store = new Store(config.dataDir)
 const accounts=new Accounts(config.dataDir)
 const shelf=(res:Response):Shelf=>accounts.for(res.locals.accountId)
-const comix = process.env.COMIX_PRIVATE_SOCKET ? new LinkedSource(process.env.COMIX_PRIVATE_SOCKET) : new ComixClient()
+const comix = process.env.COMIX_PRIVATE_SOCKET ? new LinkedSource(process.env.COMIX_PRIVATE_SOCKET)
+  : process.env.COMIX_INTERACTIVE_SOCKET ? new LinkedSource(process.env.COMIX_INTERACTIVE_SOCKET,new ComixClient())
+  : new ComixClient()
 const books = new Books(store, comix, config.dataDir)
 const chinese = new ChineseBooks(store)
 function libraryCard(s:NonNullable<ReturnType<Store['getSeries']>>){
@@ -160,6 +162,22 @@ app.get('/transcomic/api/translation-status', (request, response) => {
   const premium=imageJobs.status(isPremiumAdmin(request))
   response.json({provider:'gpt',configured:premium.automatic,model:premium.model,languages:['zh-Hant'],source:getComixStatus(),premium})
 })
+
+// Only the administrator can bring the existing verification page forward.
+app.post('/transcomic/api/comix/verification',asyncRoute(async(request,response)=>{
+  if(!isPremiumAdmin(request)||request.get('Sec-Fetch-Site')!=='same-origin'||
+    request.get('X-Transcomic-Scope')!==response.locals.accountId){
+    response.status(403).json({error:'請由 TransComic 完成驗證。'})
+    return
+  }
+  const body=request.body
+  if(!body||typeof body.focus!=='boolean'||Object.keys(body).length!==1){
+    response.status(400).json({error:'驗證要求無效。'})
+    return
+  }
+  const state=await comix.verificationState(body.focus)
+  response.json(publicVerification(state))
+}))
 
 // Premium always requires the trusted highest-admin assertion, including local auth-off mode.
 app.use('/transcomic/api/premium', (request, response, next) => {

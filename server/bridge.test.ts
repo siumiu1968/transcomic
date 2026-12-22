@@ -8,6 +8,9 @@ import { allowedOperation, connectorServer, LinkedSource } from './bridge.js'
 import type { ComicSource } from './comix.js'
 
 test('private connector rejects arbitrary destinations, mismatched identifiers and unbounded requests',()=>{
+  assert.equal(allowedOperation({op:'verification',focus:false}),true)
+  assert.equal(allowedOperation({op:'verification',focus:'true' as unknown as boolean}),false)
+  assert.equal(allowedOperation({...{url:'https://example.org'},op:'verification',focus:true}),false)
   const valid='/title/ab12-harbour/41-chapter-0.5'
   assert.equal(allowedOperation({op:'pages',chapter:{id:41,url:valid}}),true)
   assert.equal(allowedOperation({op:'pages',chapter:{id:40,url:valid}}),false)
@@ -34,15 +37,19 @@ test('connector only forwards the selected comic operation and never leaks under
   const sock=path.join(dir,'test.sock')
   const calls:unknown[]=[]
   const server=connectorServer({
+    verificationState:async(focus:boolean)=>({pending:focus,privateDetail:'not for the caller'}),
     search:async(q:string,p:number,f:object)=>{calls.push([q,p,f]);return {items:[],meta:{page:p}}},
     suggest:async(type:string,text:string)=>{calls.push([type,text]);return [{id:'9',label:text}]},
     downloadSource:async(u:string,o:unknown)=>{calls.push([u,o]);return {body:Buffer.from('image'),contentType:'image/webp'}},
+    book:async()=>{throw Error('Comix 需要人機驗證。')},
     discover:async()=>{throw Error('private details')},
   } as unknown as ComicSource)
   t.after(()=>{if(server.listening)server.close();fs.rmSync(dir,{recursive:true,force:true})})
   server.listen(sock)
   await once(server,'listening')
   const cli=new LinkedSource(sock)
+  assert.deepEqual(await cli.verificationState(true),{pending:true})
+  assert.deepEqual(await cli.verificationState(false),{pending:false})
   assert.equal((await cli.search('海港',3)).meta.page,3)
   await cli.search('',2,{types:'manga'})
   assert.deepEqual(await cli.suggest('author','Ada'),[{id:'9',label:'Ada'}])
@@ -52,7 +59,20 @@ test('connector only forwards the selected comic operation and never leaks under
   assert.deepEqual(calls,[['海港',3,undefined],['',2,{types:'manga'}],['author','Ada'],['',page]])
   await assert.rejects(cli.discover(),/暫時未能提供內容/)
   await assert.rejects(cli.downloadSource('https://example.org/'),/不完整/)
+  const fallbackCalls:string[]=[]
+  const interactive=new LinkedSource(sock,{
+    book:async()=>{fallbackCalls.push('book');return {}},
+    discover:async()=>{fallbackCalls.push('discover');return {}},
+    downloadSource:async()=>{fallbackCalls.push('cover');return {}},
+  } as unknown as ComicSource)
+  await interactive.discover()
+  await interactive.downloadSource('https://static.comix.to/1234/i/a/ab/abcdef1234567.jpg')
+  await assert.rejects(interactive.book('ab12'),/人機驗證/)
+  assert.deepEqual(fallbackCalls,['discover','cover'])
   server.close()
   await once(server,'close')
+  await interactive.book('ab12')
+  assert.deepEqual(fallbackCalls,['discover','cover','book'])
+  await assert.rejects(interactive.verificationState(true),/離線/)
   await assert.rejects(cli.search('test'),/離線/)
 })
