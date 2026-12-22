@@ -1,7 +1,7 @@
 import sharp from 'sharp'
 import { sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
 import { inputImage, pageSchema, vision, type JournalEntry } from './gpt-story.js'
-import { PremiumInputError } from './premium.js'
+import { PageProblem } from './gpt-errors.js'
 
 const text={type:'string'}
 const decision={type:'object',additionalProperties:false,required:['cue','use','scope','line','certain'],properties:{
@@ -32,10 +32,10 @@ export async function translatePanels(original:DirectPage[],context:StoryContext
   }
   const {result,inputTokens,outputTokens}=await vision(pageSchema(original,letteringFields),'lettering',instructions,content,key,request)
   const rows=result.pages as (Lettering & {decisions:{cue:string;use:string;scope:string;line:number;certain:boolean}[]})[]
-  if(!Array.isArray(rows)||rows.length!==original.length)throw new PremiumInputError('譯稿頁數不符。')
+  if(!Array.isArray(rows)||rows.length!==original.length)throw new PageProblem('譯稿頁數不符。')
   const pages=original.map(page=>{
     const row=rows.find(r=>r.position===page.position)
-    if(!row || !['letter','art','unclear'].includes(row.kind)||!Array.isArray(row.lines)||!Array.isArray(row.effects))throw new PremiumInputError('譯稿頁碼不符。')
+    if(!row || !['letter','art','unclear'].includes(row.kind)||!Array.isArray(row.lines)||!Array.isArray(row.effects))throw new PageProblem('譯稿頁碼不符。')
     const all=[...row.lines,...row.effects]
     if((row.kind==='letter'&&!all.length)||(row.kind==='art'&&all.length)||all.some(s=>typeof s!=='string'||!/^.{1,18}・.{1,360}$/u.test(s)))return {...row,kind:'unclear' as const}
     const journal=(row.decisions??[]).slice(0,3).flatMap(d=>{
@@ -73,10 +73,10 @@ export async function proofread(original:DirectPage[],draft:Lettering[],context:
   }
   const {result,inputTokens,outputTokens}=await vision(pageSchema(original,proofFields),'verify_translation',instructions,content,key,request)
   const reports=result.pages as Proof[]
-  if(!Array.isArray(reports)||reports.length!==original.length)throw new PremiumInputError('核對頁數不符。')
+  if(!Array.isArray(reports)||reports.length!==original.length)throw new PageProblem('核對頁數不符。')
   const pages=draft.map((row,i)=>{
     const check=reports.find(p=>p.position===row.position)
-    if(!check||original[i].position!==row.position||!Array.isArray(check.changes))throw new PremiumInputError('核對頁碼不符。')
+    if(!check||original[i].position!==row.position||!Array.isArray(check.changes))throw new PageProblem('核對頁碼不符。')
     const lines=[...row.lines],seen=new Set<number>()
     const unresolved={...row,kind:'unclear' as const,journal:[]}
     if(check.complete!==true)return unresolved

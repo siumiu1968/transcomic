@@ -1,6 +1,7 @@
 import sharp from 'sharp'
 import { solidPage } from './page-plan.js'
 import { dialogueModel } from './image-api.js'
+import { PageProblem, rateLimit } from './gpt-errors.js'
 import { PremiumInputError } from './premium.js'
 
 export interface ScenePage {position:number; image:Buffer}
@@ -55,12 +56,24 @@ export async function vision(schema:unknown,name:string,instructions:string,cont
     headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},redirect:'error',signal:AbortSignal.timeout(180000),
     body:JSON.stringify({model:dialogueModel,store:false,reasoning:{effort:'low'},instructions,
       input:[{role:'user',content}],max_output_tokens:4200,text:{format:{type:'json_schema',strict:true,name,schema}}}),
-  }).catch(()=>{throw new PremiumInputError('無法連接 Luna，未有自動重送。')})
-  if(!response.ok)throw new PremiumInputError(response.status===429?'Luna 暫時達到用量限制。':'Luna 暫時無法處理圖片。')
-  const data=await response.json() as {status:string;output:{content?:{type:string;text:string}[]}[];usage:{input_tokens:number;output_tokens:number}}
-  const raw=data.output.flatMap(o=>o.content??[]).filter(v=>v.type==='output_text').map(v=>v.text).join('')
-  if(data.status!=='completed'||!raw)throw new PremiumInputError('Luna 未能完成核對，已保留原稿。')
-  return {result:JSON.parse(raw),inputTokens:data.usage?.input_tokens??0,outputTokens:data.usage?.output_tokens??0}
+  }).catch(()=>{throw new PageProblem('翻譯連線中斷，未有自動重送。',true)})
+  const data=await response.json().catch(()=>null) as {status?:string;error?:{code?:string};output?:{content?:{type:string;text:string}[]}[];usage?:{input_tokens:number;output_tokens:number}}|null
+  if(!response.ok||data?.error){
+    if(response.status===402||['insufficient_quota','billing_hard_limit_reached','credit_balance_exhausted'].includes(data?.error?.code??''))
+      throw new PremiumInputError('翻譯額度不足。')
+    if(response.status===429)throw rateLimit(response)
+    if([401,403,404].includes(response.status))throw new PremiumInputError('翻譯服務未獲授權。')
+    throw new PageProblem('無法處理這組圖片。',response.status>=500)
+  }
+  const parts=Array.isArray(data?.output)?data.output.flatMap(o=>o?.content??[]).filter(Boolean):[]
+  const raw=parts.filter(v=>v.type==='output_text').map(v=>v.text).join('')
+  if(data?.status!=='completed'||!raw||parts.some(v=>v.type==='refusal'))throw new PageProblem('未能完成核對，已保留原稿。')
+  try{
+    const result=JSON.parse(raw)
+    if(!result||typeof result!=='object')throw new Error()
+    return {result,inputTokens:data.usage?.input_tokens??0,outputTokens:data.usage?.output_tokens??0}
+  }
+  catch{throw new PageProblem('未能讀取核對結果。')}
 }
 
 export const inputImage=(image:Buffer)=>({type:'input_image',detail:'high',image_url:'data:image/jpeg;base64,'+image.toString('base64')})

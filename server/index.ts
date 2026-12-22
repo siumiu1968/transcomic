@@ -255,6 +255,14 @@ app.post('/transcomic/api/premium/batch', (request,response)=>{
   mine.recordBatch(result.jobs.map(j=>j.chapter_id),result.reused)
   response.status(result.jobs.length?202:200).json(result)
 })
+app.post('/transcomic/api/premium/jobs/:id/retry-page',(request,response)=>{
+  const id=String(request.params.id)
+  if(!shelf(response).history().get(id)){
+    response.status(409).json({error:'工作不存在或沒有操作權限。'});return
+  }
+  batch.retryPage(id,request.body?.position)
+  response.status(202).json({ok:true})
+})
 app.get('/transcomic/api/premium/batch/:chapter/:position',(request,response)=>{
   const file=batch.file(parseId(request.params.chapter),parseId(request.params.position),String(request.query.v??''))
   if(!file){response.status(404).end();return}
@@ -471,6 +479,27 @@ app.post('/transcomic/api/translate', (_request, response) => {
   response.status(410).json({error:'舊版翻譯已停用，請重新載入後使用 GPT 圖片翻譯。'})
 })
 
+// Notify only the account following a changed job. Data always goes through
+// the scoped, authenticated jobs endpoint, including after reconnects.
+const streams=new Set<Response>()
+app.get('/transcomic/api/jobs/events',(request,response)=>{
+  if(!isPremiumAdmin(request)){response.sendStatus(403);return}
+  response.set({'Content-Type':'text/event-stream','X-Accel-Buffering':'no','Cache-Control':'private, no-store, no-transform'})
+  response.write('retry: 3000\n\n')
+  streams.add(response)
+  const mine=shelf(response)
+  let timer:NodeJS.Timeout|undefined
+  const unsubscribe=batch.onChange(id=>{
+    if(timer||!mine.history().has(id))return
+    timer=setTimeout(()=>{timer=undefined;response.write('data: update\n\n')},160)
+  })
+  const heartbeat=setInterval(()=>response.write(': keepalive\n\n'),15_000)
+  const expire=setTimeout(()=>response.end(),300_000)
+  response.once('close',()=>{
+    streams.delete(response);unsubscribe()
+    clearTimeout(timer);clearInterval(heartbeat);clearTimeout(expire)
+  })
+})
 app.get('/transcomic/api/jobs', (request, response) => {
   if(!isPremiumAdmin(request)){response.status(403).json({error:'需要最高管理員權限'});return}
   const mine=shelf(response),history=mine.history()
@@ -535,6 +564,7 @@ let shutdownTask: Promise<void> | undefined
 
 function shutdown(): Promise<void> {
   shutdownTask ??= (async () => {
+    for(const stream of streams)stream.end()
     const closeServer = new Promise<void>((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve())
     })

@@ -62,6 +62,9 @@ export interface Book {
   refreshed: number
 }
 export interface Job {
+  target_page?: number
+  retry_at?: number
+  problems?: {position:number;reason:string}[]
   retranslate?: number
   skipped_pages?: number
   reused_pages?: number

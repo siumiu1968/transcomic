@@ -183,6 +183,15 @@
 .status svg{width:16px;height:16px}
 .status.failed,.status.needs_retranslation{color:var(--error)}
 .status.completed{color:var(--success)}
+.job .status.running,.job-jump,.job-problems .quiet{color:var(--active)}
+.job .status.review,.job .status.retrying{color:var(--focus)}
+.job-light{height:8px;width:8px;margin-inline:4px;border-radius:50%;background:currentColor}
+.job .status.queued .job-light,.job .status.cancelled .job-light{background:none;border:1.5px solid}
+.job-problems{grid-column:1/-1;font-size:13px;color:var(--muted)}
+.job-problems>div{display:flex;align-items:center;gap:4px 12px;flex-wrap:wrap}
+.job-jump{min-height:36px;text-decoration:underline;text-underline-offset:3px}
+.job-problems .quiet{display:inline-flex;align-items:center;gap:6px;min-height:38px}
+.job-problems svg{width:14px;height:14px}
 @media(hover:hover){
   .nav a:hover,.translate-link:hover,.source-link:hover{color:var(--ink)}
   .job-title button:hover{text-decoration:underline;text-underline-offset:4px}
