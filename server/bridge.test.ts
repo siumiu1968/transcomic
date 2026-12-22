@@ -32,6 +32,25 @@ test('private connector rejects arbitrary destinations, mismatched identifiers a
   assert.equal(allowedOperation({op:'suggest',type:'author',text:' '}),false)
   assert.equal(allowedOperation({op:'suggest',type:'tag',text:'a'.repeat(81)}),false)
 })
+test('rapid verification clicks only bring the original tab forward once',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,0,1)})
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'tc-verify-'))
+  const sock=path.join(dir,'test.sock')
+  let raised=0
+  const server=connectorServer({
+    verificationState:async(focus:boolean)=>{if(focus)raised++;return {pending:true}},
+  } as unknown as ComicSource)
+  t.after(()=>{server.close();fs.rmSync(dir,{recursive:true,force:true})})
+  server.listen(sock)
+  await once(server,'listening')
+  const cli=new LinkedSource(sock)
+  const calls=await Promise.all([true,true,false,true].map(focus=>cli.verificationState(focus)))
+  assert.ok(calls.every(c=>c.pending))
+  assert.equal(raised,1)
+  t.mock.timers.tick(2_000)
+  await cli.verificationState(true)
+  assert.equal(raised,2)
+})
 test('connector only forwards the selected comic operation and never leaks underlying errors',async t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'tc-link-'))
   const sock=path.join(dir,'test.sock')

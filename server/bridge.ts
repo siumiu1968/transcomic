@@ -114,7 +114,13 @@ export class LinkedSource implements ComicSource {
       req.end(body)
     })
   }
-  verificationState(focus:boolean){return this.send<VerificationState>({op:'verification',focus})}
+  private nextFocus=0
+  verificationState(focus:boolean){
+    // Concurrent tabs can check progress, but only one should raise the window.
+    const raise=focus&&Date.now()>=this.nextFocus
+    if(raise)this.nextFocus=Date.now()+2_000
+    return this.send<VerificationState>({op:'verification',focus:raise})
+  }
   discover(){return this.catalogue?.discover()??this.send<Discover>({op:'discover'})}
   search(query:string,page=1,filters?:Filters){return this.catalogue?.search(query,page,filters)??this.send<SearchPage>({op:'search',query,page,filters})}
   suggest(type:TermType,text:string){return this.catalogue?.suggest(type,text)??this.send<Term[]>({op:'suggest',type,text})}
