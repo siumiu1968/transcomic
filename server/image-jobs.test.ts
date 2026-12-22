@@ -61,6 +61,7 @@ test('single edit respects the exact API boundary, retains token counts, splits,
     assert.equal(form.get('n'),'1')
     assert.equal(form.get('size'),s.width+'x'+s.height)
     assert.equal(form.get('quality'),'high')
+    assert.equal(form.get('complexity'),'high')
     assert.equal(form.get('prompt'),s.prompt)
     assert.match(s.prompt,/車站/u)
     assert.doesNotMatch(s.prompt,/碼頭|internal note/u)
