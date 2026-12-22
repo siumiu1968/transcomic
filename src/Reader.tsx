@@ -6,18 +6,19 @@ import { captureAnchor, readingWindow, restoreAnchor, translatedPage, type Ancho
 import { GlassSelect } from './GlassSelect'
 import { useChinese } from './useChinese'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
-import { ArrowLeft, BookOpen, ChevronLeft, ChevronRight, Columns2, Expand, GalleryVerticalEnd, ImageIcon, ImageOff, Languages, LayoutGrid, LoaderCircle, Minimize2, Settings2, ZoomIn, ZoomOut } from 'lucide-react'
+import { ArrowLeft, BookOpen, Check, PencilLine, ChevronLeft, ChevronRight, Columns2, Expand, GalleryVerticalEnd, ImageIcon, ImageOff, Languages, LayoutGrid, LoaderCircle, Minimize2, Settings2, ZoomIn, ZoomOut } from 'lucide-react'
 import { api, errorText, readingMarks, readLocal, saveMark, writeLocal } from './api'
 import { Segments, Back, Dialog, IconButton, Loading, Message } from './Shared'
 import { ExistingTranslations, TranslationDialog } from './TranslationDialog'
 import { Studio } from './Studio'
+import { CorrectionDialog, useCorrections } from './ReaderCorrection'
 import type { Book, Chapter, ChapterData, Go, ReaderPage, Route, Status } from './types'
 
 type Layout = 'long' | 'single' | 'double'
-type Modal = '' | 'settings' | 'index' | 'studio' | 'translation'
+type Modal = '' | 'settings' | 'index' | 'studio' | 'translation' | 'correction'
 const modes=[['long','長條',GalleryVerticalEnd],['single','單頁',BookOpen],['double','雙頁',Columns2]] as const
 
-function PageImage({page,translated,enabled,advance,onRead,onMissing}:{onMissing:()=>void;page:ReaderPage;translated:boolean;enabled:boolean;advance?:()=>void;onRead?:()=>void}) {
+function PageImage({page,translated,enabled,advance,onRead,onMissing,selected,select}:{selected?:boolean;select?:(p:ReaderPage)=>void;onMissing:()=>void;page:ReaderPage;translated:boolean;enabled:boolean;advance?:()=>void;onRead?:()=>void}) {
   const [retry,setRetry]=useState(0)
   const [state,setState]=useState('loading')
   const show=translated && !!page.translatedUrl
@@ -29,6 +30,8 @@ function PageImage({page,translated,enabled,advance,onRead,onMissing}:{onMissing
       onLoad={()=>{setState('ready');onRead?.()}} onError={()=>{setState('error');if(!show&&url.includes('/source-image?'))onMissing()}} onClick={advance}/>}
     {state==='loading' && enabled && <div className="page-state"><LoaderCircle className="spin"/>第 {page.position} 頁</div>}
     {state==='error' && <div className="page-state" role="status"><ImageOff/><span>第 {page.position} 頁未能載入</span><button className="secondary" onClick={()=>{setState('loading');setRetry(Date.now())}}>重試</button></div>}
+    {enabled&&state==='ready'&&select&&page.editVersion&&<button className="edit-page" aria-label={'選取第 '+page.position+' 頁修圖'}
+      aria-pressed={selected} onClick={()=>select(page)}><span>{selected&&<Check aria-hidden="true"/>}第 {page.position} 頁</span></button>}
     {translated&&!show&&<figcaption className="original-only">這頁只有原文</figcaption>}
   </figure>
 }
@@ -53,12 +56,15 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const [clean,setClean]=useState(false)
   const [ready,setReady]=useState(new Set<number>())
   const [notice,setNotice]=useState('')
+  const edits=useCorrections(chapterId,setNotice,()=>{setReload(v=>v+1);refresh()})
+  const canEdit=!!status?.premium.allowed&&status.premium.automatic&&!!data?.pages.some(p=>p.editVersion)
+  const selecting=canEdit&&!!edits.selected
   const root=useRef<HTMLDivElement>(null), view=useRef<HTMLDivElement>(null)
   const pointer=useRef<{x:number;y:number;left:number;top:number;drag:boolean}|null>(null)
   const tap=useRef<{x:number;y:number;timer:number}|null>(null)
   const anchor=useRef<Anchor|undefined>(undefined)
   const forgetTap=useCallback(()=>{if(tap.current)window.clearTimeout(tap.current.timer);tap.current=null},[])
-  useEffect(()=>{forgetTap();return forgetTap},[forgetTap,modal,layout,chapterId])
+  useEffect(()=>{forgetTap();return forgetTap},[forgetTap,modal,layout,chapterId,selecting])
   const lock=useRef(false)
   const pageCount=data?.pages.length??0
   const spread=readingWindow(data?.pages??[],current,layout==='double')
@@ -79,8 +85,8 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     const item=sequence[idx+offset]
     if(item&&(book.complete||Math.abs(item.number-sequence[idx].number)<=1))return item
   }
-  const next=adjacent(-1)
-  const previous=adjacent(1)
+  const next=selecting?undefined:adjacent(-1)
+  const previous=selecting?undefined:adjacent(1)
   const exit=useCallback(()=>{
     if(document.fullscreenElement)void document.exitFullscreen().catch(()=>{})
     if(history.state?.transcomic)history.back()
@@ -206,6 +212,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     const handle=(e:KeyboardEvent)=>{
       const target=e.composedPath()[0]
       if(modal||e.defaultPrevented||e.altKey||e.metaKey||e.ctrlKey||(target instanceof HTMLElement&&target.closest('input,select,textarea')))return
+      if(e.key==='Escape'&&selecting){edits.end();return}
       if(e.key==='Escape'&&!document.fullscreenElement){if(clean)setClean(false);else exit();return}
       if(!data)return
       if(e.key==='Home'||e.key==='End'){
@@ -215,12 +222,12 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
       }else if(['ArrowLeft','ArrowRight'].includes(e.key)){
         e.preventDefault()
         move((e.key==='ArrowLeft')===(rtl&&layout!=='long')?1:-1)
-      }else if(e.key.toLowerCase()==='o')translateToggle()
-      else if(e.key.toLowerCase()==='h')setClean(v=>!v)
+      }else if(!selecting&&e.key.toLowerCase()==='o')translateToggle()
+      else if(!selecting&&e.key.toLowerCase()==='h')setClean(v=>!v)
     }
     window.addEventListener('keydown',handle)
     return()=>window.removeEventListener('keydown',handle)
-  },[layout,move,rtl,modal,exit,clean,data,translateToggle,jump,pageCount])
+  },[layout,move,rtl,modal,exit,clean,data,translateToggle,jump,pageCount,selecting,edits])
   const changeMode=(m:Layout)=>{setLayout(m);writeLocal('layout',m)}
   const full=async()=>{
     try{if(document.fullscreenElement)await document.exitFullscreen();else await root.current!.requestFullscreen()}
@@ -250,11 +257,20 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const switcher=<Segments label="閱讀模式" className="mode-choices">{modes.map(([id,label,Icon])=><button key={id} title={label} aria-label={label} aria-pressed={layout===id} onClick={()=>changeMode(id)}><Icon/><span>{label}</span></button>)}</Segments>
   const zoomer=<div className="zoom"><IconButton label="縮小" disabled={zoom<=.6} onClick={()=>setZoom(z=>Math.max(.6,z-.15))}><ZoomOut/></IconButton><button className="zoom-value" aria-label="重設縮放" onClick={()=>setZoom(1)}>{Math.round(zoom*100)}%</button><IconButton label="放大" disabled={zoom>=2} onClick={()=>setZoom(z=>Math.min(2,z+.15))}><ZoomIn/></IconButton></div>
   return <div ref={root} className={'reader'+(clean?' immersive':'')}>
-    {!clean&&<header className="reader-header">
+    {selecting&&edits.selected&&<header className="reader-header edit-header">
+      <button className="quiet" onClick={edits.end}>取消</button>
+      <b aria-live="polite">{edits.selected.size?'已選 '+edits.selected.size+' / 12 頁':'點選要修正的頁面'}</b>
+      <button className="primary" disabled={!edits.selected.size||watch} onClick={()=>setModal('correction')}>下一步</button>
+    </header>}
+    {!clean&&!selecting&&<header className="reader-header">
       <div className="reader-title"><IconButton label="返回" onClick={exit}><ArrowLeft/></IconButton><button onClick={()=>go({...route,read:undefined,book:data.series.hid})}><b>{name}</b><span>第 {data.chapter.number} 話{group&&' · '+group}</span></button></div>
       <div className="wide-tools">{switcher}{zoomer}</div>
       <div className="read-actions">{status?.premium.allowed&&<button className="language" aria-pressed={showTranslation} onClick={translateToggle} title={showTranslation?'關閉譯文':any?'顯示譯文':'翻譯這一話'}><Languages/>{translationLabel}</button>}
-        {status?.premium.allowed&&any&&<IconButton label="圖片翻譯" onClick={imageDialog}><ImageIcon/></IconButton>}
+        {canEdit&&<IconButton label={edits.pending?'修圖中':'AI 修圖'} disabled={watch||edits.pending} onClick={()=>{
+          if(any&&!translated)setTranslated(true)
+          edits.select(new Map())
+        }}>{edits.pending?<LoaderCircle className="spin"/>:<PencilLine/>}</IconButton>}
+        {status?.premium.allowed&&any&&<IconButton label="圖片翻譯" className={canEdit?'image-dialog':''} onClick={imageDialog}><ImageIcon/></IconButton>}
         <IconButton label="閱讀設定" onClick={()=>setModal('settings')}><Settings2/></IconButton>
         {document.fullscreenEnabled&&<IconButton label={fullscreen?'離開全螢幕':'全螢幕'} className="fs" onClick={()=>void full()}>{fullscreen?<Minimize2/>:<Expand/>}</IconButton>}
       </div>
@@ -262,7 +278,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     <div className={'reader-body '+layout+(zoom>1?' zoomed':'')} ref={view} tabIndex={0} aria-label="漫畫閱讀區" style={{'--zoom':zoom} as CSSProperties}
       onPointerDown={e=>{
         if(!e.isPrimary){pointer.current=null;forgetTap();return}
-        if(e.button!==0||e.target instanceof Element&&e.target.closest('button,figcaption'))return
+        if(selecting||e.button!==0||e.target instanceof Element&&e.target.closest('button,figcaption'))return
         const drag=e.pointerType==='mouse'&&zoom>1
         if(drag)e.currentTarget.setPointerCapture(e.pointerId)
         pointer.current={x:e.clientX,y:e.clientY,left:e.currentTarget.scrollLeft,top:e.currentTarget.scrollTop,drag}
@@ -274,7 +290,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
       }}
       onPointerUp={e=>{
         const start=pointer.current;pointer.current=null
-        if(!start||e.target instanceof Element&&e.target.closest('button,figcaption'))return
+        if(selecting||!start||e.target instanceof Element&&e.target.closest('button,figcaption'))return
         const x=e.clientX,y=e.clientY,dx=x-start.x,dy=y-start.y
         if(layout!=='long'&&zoom<=1&&Math.abs(dx)>60&&Math.abs(dx)>Math.abs(dy)*1.5){move((dx<0)!==rtl?1:-1);return}
         if(Math.abs(dx)>7||Math.abs(dy)>7){forgetTap();return}
@@ -292,8 +308,8 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
           else setClean(v=>!v)
         },245)}
       }}>
-      <div className={'paper '+(layout==='double'&&rtl?'rtl':'')}>{visible.map(p=><PageImage onMissing={()=>setImageFailure(true)} key={retryImage+'-'+p.position+'-'+(showTranslation?p.translatedUrl:'original')+'-'+(layout!=='long'||Math.abs(p.position-current-1)<=1)} page={p} enabled={Math.abs(p.position-current-1)<=1 || layout!=='long'} translated={showTranslation} onRead={()=>setReady(v=>v.has(p.position)?v:new Set([...v,p.position]))}/>)}</div>
-      {layout==='long'&&<div className="end"><span>第 {data.chapter.number} 話完</span>{next?<button className="primary" onClick={()=>openChapter(next.id)}>第 {next.number} 話</button>:<button className="secondary" onClick={exit}>返回目錄</button>}</div>}
+      <div className={'paper '+(layout==='double'&&rtl?'rtl':'')}>{visible.map(p=><PageImage selected={edits.selected?.has(p.position)} select={selecting?edits.toggle:undefined} onMissing={()=>setImageFailure(true)} key={retryImage+'-'+p.position+'-'+(showTranslation?p.translatedUrl:'original')+'-'+(layout!=='long'||Math.abs(p.position-current-1)<=1)} page={p} enabled={Math.abs(p.position-current-1)<=1 || layout!=='long'} translated={showTranslation} onRead={()=>setReady(v=>v.has(p.position)?v:new Set([...v,p.position]))}/>)}</div>
+      {layout==='long'&&!selecting&&<div className="end"><span>第 {data.chapter.number} 話完</span>{next?<button className="primary" onClick={()=>openChapter(next.id)}>第 {next.number} 話</button>:<button className="secondary" onClick={exit}>返回目錄</button>}</div>}
     </div>
     {!clean&&<nav aria-label="閱讀進度" className="reader-footer">
       <IconButton label="頁面目錄" onClick={()=>setModal('index')}><LayoutGrid/></IconButton>
@@ -304,6 +320,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     </nav>}
     {imageFailure&&status?.premium.allowed&&<div className="reader-import"><ChromeImport chapter={chapterId} retry={retrySource} message="Comix 圖片未能載入。"/></div>}
     {notice&&<div role="status" className="toast">{notice}</div>}
+    {modal==='correction'&&selecting&&<CorrectionDialog chapter={chapterId} corrections={edits} close={()=>setModal('')}/>}
     {modal==='index'&&<PageDirectory id={chapterId} pages={data.pages} current={current} jump={jump} close={()=>setModal('')}/>}
     {modal==='settings'&&<Dialog title="閱讀設定" close={()=>setModal('')}>
       <div className="form-row">閱讀模式{switcher}</div>
