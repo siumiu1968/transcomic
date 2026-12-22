@@ -2,14 +2,14 @@ import { TranslationDialog } from './TranslationDialog'
 import { useChinese } from './useChinese'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDownUp, BookOpen, Bookmark, BookmarkCheck, Check, ListChecks, ChevronDown, ChevronRight, ExternalLink, Languages, LoaderCircle, RefreshCw, Search, X } from 'lucide-react'
-import { api, errorText, resumeMarks, writeLocal } from './api'
+import { api, errorText, resumeMarks, searchParams, writeLocal } from './api'
 import { Segments, Back, Cover, IconButton, Loading, Message } from './Shared'
 import { eligibleSelection, chapterBatch, chapterList, moreChapters, gptReady, translatedChapter, isBusy, seriesStatusLabel, statusLabel, synopsisText, type ChapterFilter } from './workbench'
-import type { Book, Chapter, Go, Job, Route, Status } from './types'
+import type { Book, Chapter, Go, Job, Route, SearchSeries, Status } from './types'
 
 const filters: [ChapterFilter,string][] = [['all','全部'],['pending','未翻譯'],['completed','已翻譯'],['failed','需處理']]
 const language: Record<string,string> = {ja:'日漫',ko:'韓漫',zh:'華語漫畫',en:'英語漫畫'}
-type Data = { book: Book | null }
+type Data = { book: Book | null; preview?: SearchSeries }
 type View = {ascending:boolean;filter:ChapterFilter;goal:number;query?:string}
 type FetchOptions = {init?:boolean;refresh?:boolean;number?:string;more?:Book;view?:View}
 type Batch = { whole: boolean; ids: number[] }
@@ -21,6 +21,8 @@ function relativeLabel(route:Route) {
 }
 export function BookView({ hid, preview, go, route, status, jobs, refresh, notify }:Props) {
   const [book,setBook]=useState<Book>()
+  const [card,setCard]=useState<SearchSeries>()
+  const origin=searchParams(route)
   const [loading,setLoading]=useState(false)
   const [error,setError]=useState('')
   const [query,setQuery]=useState('')
@@ -54,8 +56,9 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
       }
       let current=options.more
       if(options.init){
-        const local=await api<Data>('/books/'+hid+'?local=1',init)
+        const local=await api<Data>('/books/'+hid+'?local=1&'+origin,init)
         controller.signal.throwIfAborted()
+        if(local.preview?.hid===hid)setCard(local.preview)
         if(local.book){
           setBook(local.book)
           if(Date.now()-local.book.refreshed<900000)current=local.book
@@ -75,7 +78,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
       await moreChapters(current,view.ascending,view.filter,view.goal,follow)
     } catch(e){if(!controller.signal.aborted){setRetry(pending);setError(errorText(e))}}
     finally{if(!controller.signal.aborted)setLoading(false)}
-  },[hid])
+  },[hid,origin])
   useEffect(()=>{
     let mounted=true
     queueMicrotask(()=>{if(mounted)void fetchBook({init:true})})
@@ -129,8 +132,11 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
       refresh()
     }catch(e){setError(errorText(e))}finally{setSaving(false)}
   }
-  const s=useChinese(book?.series,undefined,true)
-  const d=book?.details
+  const s=book?.series
+  const d=book?.details??card
+  const info=useChinese(s??card,undefined,true)
+  const title=info?.title??preview?.title.split('\n')[0]
+  const original=info?.originalTitle??preview?.title.split('\n')[1]
   const back=()=>go({...route,book:undefined,read:undefined})
   const read=(id:number)=>{
     const chapter=chapters.find(c=>c.id===id)
@@ -138,7 +144,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
     go({...route,read:id,imagePage:undefined})
   }
   const fallback=chapters.at(-1)
-  const isLong=(s?.synopsis?.length??0)>180
+  const isLong=(info?.synopsis?.length??0)>180
   const queryNumber=/^\d{1,6}(?:\.\d{1,4})?$/.test(query.trim()) ? query.trim() : ''
   const fetchNumber=queryNumber && !chapters.some(c=>c.number===Number(queryNumber)) && !book?.complete
   const toggle=(c:Chapter)=>{
@@ -147,23 +153,23 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   }
   return <>
     <div className="detail-back"><Back go={back} label={relativeLabel(route)}/>{(book||error)&&<a className="source-link" href={'https://comix.ws/title/'+hid} target="_blank" rel="noreferrer">Comix <ExternalLink/></a>}</div>
-    {(s || preview) && <div className="detail">
-      <Cover backdrop title={s?.title??preview!.title} url={d?.poster?.large??s?.poster_url??preview?.url}
+    {title && <div className="detail">
+      <Cover backdrop title={title} url={d?.poster?.large??s?.poster_url??d?.poster?.medium??preview?.url}
         alternate={d?.poster?.medium??preview?.url??s?.poster_url} thumbnail={preview?.url} eager/>
       <div className="description">
-        <h1>{s?.title??preview!.title}{s?.originalTitle&&s.originalTitle!==s.title&&<small>{s.originalTitle}</small>}</h1>
-        {book&&s&&d&&<>
-          <div className="byline">{[d.authors?.join('、'),language[s.source_language],d.year,seriesStatusLabel(s.status)].filter(Boolean).join(' · ')}</div>
-          {s.synopsis && <div className="synopsis"><p className={expanded?'':'clamp'}>{synopsisText(s.synopsis)}</p>{isLong && <button className="quiet" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?'收起簡介':'展開完整簡介'}<ChevronDown/></button>}</div>}
-          <div className="detail-actions">
+        <h1>{title}{original&&original!==title&&<small>{original}</small>}</h1>
+        {info&&d&&<>
+          <div className="byline">{[d.authors?.join('、'),language[s?.source_language??d.originalLanguage??''],d.year,seriesStatusLabel(info.status)].filter(Boolean).join(' · ')}</div>
+          {info.synopsis && <div className="synopsis"><p className={expanded?'':'clamp'}>{synopsisText(info.synopsis)}</p>{isLong && <button className="quiet" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?'收起簡介':'展開完整簡介'}<ChevronDown/></button>}</div>}
+        </>}
+        {book&&<div className="detail-actions">
             <button className="primary" disabled={!fallback&&!mark} onClick={()=>read(mark?.id??fallback!.id)}><BookOpen/>{mark?'繼續第 '+mark.number+' 話':'開始閱讀'}</button>
             <button className="secondary" aria-pressed={book.saved} disabled={saving} onClick={()=>void toggleSaved()}>{saving?<LoaderCircle className="spin"/>:book.saved?<BookmarkCheck/>:<Bookmark/>}{book.saved?'已加入書庫':'加入書庫'}</button>
             {status?.premium.allowed&&<button className="ink" disabled={!chapters.length} onClick={()=>setBatch({whole:true,ids:[]})}><Languages/>翻譯全套</button>}
-          </div>
-        </>}
+        </div>}
       </div>
     </div>}
-    {!book && (loading||!error) && <Loading>正在載入作品…</Loading>}
+    {!book && (loading||!error) && <Loading>{card?'正在載入章節…':'正在載入作品…'}</Loading>}
     {!book && error && <Message retry={()=>void fetchBook({refresh:true})}>{error}</Message>}
     {book&&s&&d&&<>
       <div className="chapter-heading">
@@ -201,7 +207,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
         {loading?'載入目錄中…':'載入更多章節'}
       </button>}
       {selecting && !!chosen.length && <div className="selection-bar"><span>已選 {chosen.length} 話</span><button className="primary" onClick={()=>setBatch({whole:false,ids:chosen.map(c=>c.id)})}>翻譯所選章節</button><IconButton label="取消選擇" onClick={()=>{setSelecting(false);setPicked(new Set())}}><X/></IconButton></div>}
-      {batch&&status?.premium.allowed&&<TranslationDialog title={batch.whole?'翻譯全套':'翻譯所選章節'} name={s.title}
+      {batch&&status?.premium.allowed&&<TranslationDialog title={batch.whole?'翻譯全套':'翻譯所選章節'} name={info?.title??s.title}
         chapters={batch.whole?chapters:chapters.filter(c=>batch.ids.includes(c.id))} whole={batch.whole?book:undefined}
         openImages={!batch.whole&&batch.ids.length===1?()=>go({...route,read:batch.ids[0],imagePage:1}):undefined}
         status={status} update={setBook} close={()=>setBatch(undefined)} done={message=>{

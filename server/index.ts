@@ -273,7 +273,14 @@ app.get('/transcomic/api/books/:hid', asyncRoute(async (request, response) => {
   }
   if (request.query.local === '1') {
     const book=books.info(hid)
-    response.json({book:book?localBook(book,shelf(response).saved(hid)):null})
+    if(book){response.json({book:localBook(book,shelf(response).saved(hid))});return}
+    const keyword=chinese.original(String(request.query.q??'').trim().slice(0,100))
+    let filters:Filters
+    try { filters=parseFilters(request.query) }
+    catch {response.status(400).json({error:'篩選條件無效。'});return}
+    const card=books.preview(hid,keyword,page,filters)
+    const preview=card?chinese.card(card,true):undefined
+    response.json({book:null,preview})
     return
   }
   const book=await books.load(hid,page,query,request.query.refresh==='1')

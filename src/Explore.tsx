@@ -3,7 +3,7 @@ import { SearchFilters } from './SearchFilters'
 import { GlassSelect } from './GlassSelect'
 import { useEffect, useState } from 'react'
 import { BookOpen, ChevronRight, ListFilter, Search } from 'lucide-react'
-import { api, errorText, resumeMarks } from './api'
+import { api, errorText, resumeMarks, searchParams } from './api'
 import { Back, Card, Cover, Loading, Message, Pager, SearchBox, Shelf } from './Shared'
 import type { Feed, Go, Results, Route, Series } from './types'
 import art from './reading.webp'
@@ -29,7 +29,7 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
   const {q='',page=1,shelf,filters={}} = route
   const filterParams=filterKey(filters)
   const searching=!!(q||filterParams)
-  const searchKey=new URLSearchParams({q,page:String(page)}).toString()+(filterParams?'&'+filterParams:'')
+  const searchKey=searchParams(route)
   const [text,setText]=useState(q)
   const [expanded,setExpanded]=useState(false)
   const [draft,setDraft]=useState<Filters>(filters)
