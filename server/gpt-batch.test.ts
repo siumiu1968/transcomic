@@ -6,8 +6,8 @@ import test, { type TestContext } from 'node:test'
 import sharp from 'sharp'
 import { Store } from './db.js'
 import { GptBatch } from './gpt-batch.js'
-import { sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
-import { proofread, type Lettering } from './gpt-lettering.js'
+import { reviewSpread, sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
+import { proofread, translatePanels, type Lettering } from './gpt-lettering.js'
 import { editImage, ImageContentDeclined, imageModel, imageSettings } from './image-api.js'
 import { ImageJobs } from './image-jobs.js'
 import { PremiumStore } from './premium.js'
@@ -221,6 +221,40 @@ test('no paid replays on timeout, cancellation or exhaustion, and no silent swit
   assert.ok(result.jobs.every(j=>!j.printed))
   b.config.end=0
   assert.throws(()=>b.batch.enqueue([103]))
+})
+
+test('translation, proof and review constrain output to the actual batch, including a single resumed page',async()=>{
+  const image=await sharp({create:{width:90,height:135,channels:3,background:'white'}}).png().toBuffer()
+  const context:StoryContext={story,number:1,terms:[]}
+  for(const positions of [[6],[17,18]]){
+    const originals=positions.map(position=>({position,width:90,height:135,image,blank:false}))
+    const send=async(_url:unknown,init?:RequestInit)=>{
+      const {name,schema}=JSON.parse(String(init?.body)).text.format
+      const {minItems,maxItems,items}=schema.properties.pages
+      assert.equal(minItems,positions.length)
+      assert.equal(maxItems,positions.length)
+      assert.deepEqual(items.properties.position.enum,positions)
+      assert.ok(items.required.includes('position'))
+      const pages=positions.toReversed().map(position=>name==='lettering'?
+        {position,kind:'letter',lines:['右上・你好'],effects:[],decisions:[]}:name==='verify_translation'?
+        {position,complete:true,changes:[]}:{position,problem:'',notes:[]})
+      return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify({pages})}]}]})
+    }
+    const draft=await translatePanels(originals,context,settings.key,send)
+    const proof=await proofread(originals,draft.pages,context,settings.key,send)
+    const checked=await reviewSpread(originals,originals.map(p=>p.image),context,settings.key,send)
+    for(const {pages} of [draft,proof,checked])assert.deepEqual(pages.map(p=>p.position),positions)
+  }
+})
+
+test('wrong, missing and repeated review positions never pass as a matched pair',async()=>{
+  const image=await sharp({create:{width:90,height:135,channels:3,background:'white'}}).png().toBuffer()
+  const pages=[11,12].map(position=>({position,width:90,height:135,image,blank:false}))
+  for(const positions of [[1,2],[11],[11,11]]){
+    const send=async()=>Response.json({status:'completed',output:[{content:[{type:'output_text',
+      text:JSON.stringify({pages:positions.map(position=>({position,problem:'',notes:[]}))})}]}]})
+    await assert.rejects(reviewSpread(pages,[image,image],{story,number:1,terms:[]},settings.key,send),/校對頁碼不符/)
+  }
 })
 
 test('correction requires a valid page and line, and cannot preserve decisions the corrected line no longer supports',async()=>{

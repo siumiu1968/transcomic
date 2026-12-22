@@ -12,6 +12,12 @@ export type Guide={story:Story; inputTokens:number;outputTokens:number}
 const text={type:'string'}
 const object=(properties:Record<string,unknown>)=>({type:'object',additionalProperties:false,required:Object.keys(properties),properties})
 const list=(items:unknown)=>({type:'array',items})
+// The model sees a cropped batch. Its first page may be any chapter position.
+export function pageSchema(pages:ScenePage[],fields:Record<string,unknown>){
+  const positions=pages.map(p=>p.position)
+  return object({pages:{...list(object({position:{type:'integer',enum:positions},...fields})),
+    minItems:positions.length,maxItems:positions.length}})
+}
 const structure=object({summary:text,terms:list(object({source:text,translation:text,aliases:list(text),note:text})),
   journal:list(object({number:{type:'number'},position:{type:'integer'},anchor:text,choice:text,context:text,confirmed:{type:'boolean'}})),
   chapters:list(object({number:{type:'number'},summary:text}))})
