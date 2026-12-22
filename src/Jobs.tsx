@@ -8,6 +8,13 @@ import { dialogueModels, type Go, type Job, type Status } from './types'
 import { groupJobs, jobBusy, jobSource, progressOf, sourceLabel, statusLabel } from './workbench'
 
 type SeriesJobs=ReturnType<typeof groupJobs>[number]
+
+// Keep a cancellation failure above the mobile dock without following a reader who has scrolled away.
+function revealCancelError(message:HTMLDivElement|null){
+  const row=message?.parentElement?.getBoundingClientRect()
+  if(row&&row.top<innerHeight&&row.bottom>0)message?.scrollIntoView({block:'nearest',behavior:'instant'})
+}
+
 function JobActivity({activity,stale,prefix=''}:{activity:SeriesJobs['activity'];stale:boolean;prefix?:string}){
   const {running,queued,review,failed}=activity
   return <>
@@ -66,6 +73,30 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
   const [filter,setFilter]=useState('all')
   const [openBook,setOpenBook]=useState('')
   const anchor=useRef<{button:HTMLButtonElement;top:number}>(null)
+  const opening=useRef<HTMLButtonElement>(null)
+  // Make the first chapter reachable above the app dock, without fighting a manual scroll.
+  useLayoutEffect(()=>{
+    const button=opening.current
+    opening.current=null
+    const dock=button?.closest('.tc.android')?.querySelector('.nav')
+    const panel=button?.closest('.job-group')?.nextElementSibling
+    if(!dock||!panel||!button)return
+    const controller=new AbortController()
+    const stop=()=>controller.abort()
+    for(const type of ['wheel','touchmove','keydown','pointerdown']){
+      window.addEventListener(type,stop,{signal:controller.signal,passive:true})
+    }
+    void Promise.allSettled(panel.getAnimations().map(effect=>effect.finished)).then(()=>{
+      if(controller.signal.aborted)return
+      stop()
+      const row=panel.querySelector('.job,.disclosure')
+      if(!row||!panel.isConnected||panel.hasAttribute('inert'))return
+      const gap=dock.getBoundingClientRect().top-row.getBoundingClientRect().bottom
+      const distance=Math.min(button.getBoundingClientRect().top-12,12-gap)
+      if(distance>0)window.scrollBy({top:distance,behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'})
+    })
+    return stop
+  },[openBook])
   // A previous row can be several screens tall. Keep the newly pressed
   // toggle in place as that row shrinks, until the user starts scrolling.
   useLayoutEffect(()=>{
@@ -93,24 +124,29 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
     return stop
   },[openBook])
   const [sources,setSources]=useState(new Map<string,string>())
-  const [error,setError]=useState('')
+  const [cancelError,setCancelError]=useState<{id:string;message:string}>()
   const [pending,setPending]=useState('')
-  const [retry,setRetry]=useState<{job:Job;page?:number}>()
+  const [retry,setRetry]=useState<{job:Job;page?:number;error?:string}>()
   const groups=groupJobs(items,filter,sources)
   const filters=[['all','全部'],['active','處理中'],['completed','已完成']]
   if(filter==='review'||items.some(j=>j.status==='review'))filters.push(['review','待核對'])
   filters.push(['failed','失敗'])
   const update=async(job:Job,page?:number)=>{
     if(pending||!status?.premium.allowed)return
-    setPending(job.id);setError('')
+    setPending(job.id);setCancelError(undefined)
+    if(retry?.error)setRetry({job,page})
     try{
       if(page)await api('/premium/jobs/'+encodeURIComponent(job.id)+'/retry-page',{method:'POST',body:JSON.stringify({position:page})})
       else if(jobBusy(job))await api('/jobs/'+encodeURIComponent(job.id)+'/cancel',{method:'POST'})
       else await api('/premium/batch',{method:'POST',body:JSON.stringify({
         chapterIds:[job.chapter_id],language:'zh-Hant',dialogueModel:job.dialogue_model,retranslate:!!job.retranslate,
       })})
+      setRetry(undefined)
       refresh()
-    }catch(e){setError(errorText(e))}finally{setPending('');setRetry(undefined)}
+    }catch(e){
+      if(retry)setRetry({job,page,error:errorText(e)})
+      else setCancelError({id:job.id,message:errorText(e)})
+    }finally{setPending('')}
   }
   const read=(job:Job,page=job.positions?.[0])=>{
     writeLocal('translated',true)
@@ -143,9 +179,13 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
         {!done&&!!job.total_pages&&<progress aria-label={label+'進度'} max={100} value={progressOf([job]).percent}/>}
       </button>
       {canUpdate&&(busy?job.canCancel!==false&&
-        <IconButton label={'取消翻譯'+label} disabled={!!pending} onClick={()=>void update(job)}><X/></IconButton>:
+        <IconButton label={(pending===job.id?'正在取消翻譯':'取消翻譯')+label} disabled={!!pending} onClick={()=>void update(job)}>
+          {pending===job.id?<LoaderCircle className="spin"/>:<X/>}
+        </IconButton>:
         !done&&(job.status!=='review'||!count)&&<IconButton label={'重新翻譯'+label} disabled={!!pending||!status.premium.automatic} onClick={()=>setRetry({job})}><RotateCw/></IconButton>)}
-      {!!job.error&&(job.status!=='review'||!count)&&<div className="job-error">{job.error}</div>}
+      {busy&&cancelError?.id===job.id?<div ref={revealCancelError} className="job-error" role="alert"
+        style={{scrollMarginBottom:'var(--dock-space, 12px)'}}>{cancelError.message}</div>:
+        !!job.error&&(job.status!=='review'||!count)&&<div className="job-error">{job.error}</div>}
       {!!count&&<Disclosure className="job-problems" title={count+' 頁待核對'}>
         {job.problems?.map(({position,reason})=><div key={position}>
           <button className="job-jump" onClick={()=>read(job,position)}>第 {position} 頁</button>
@@ -161,7 +201,6 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
     <div className="title-line"><h1>翻譯進度</h1>
       <Segments label="翻譯狀態">{filters.map(([key,label])=><button key={key} aria-pressed={filter===key} onClick={()=>setFilter(key)}>{label}{key==='active'&&active>0&&<b>{active}</b>}</button>)}</Segments>
     </div>
-    {error&&<Message>{error}</Message>}
     {!groups.length && <div className="empty"><ListChecks/><h2>{!items.length?'未有翻譯紀錄':'沒有符合條件的翻譯紀錄'}</h2>{!items.length&&<button className="primary" onClick={()=>go({area:'explore'})}>探索漫畫</button>}</div>}
     <div className={'jobs'+(groups.length===1?' single':'')}>{groups.map(group=>{
       const {key,first,sources,source,rows}=group
@@ -191,6 +230,7 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
             <JobSummary group={group} stale={stale}/>
             <button className="job-toggle" aria-expanded={open} aria-controls={panel} aria-label={toggle+' · '+title}
               onClick={({currentTarget:button})=>{
+                if(!open)opening.current=button
                 if(!open&&openBook)anchor.current={button,top:button.getBoundingClientRect().top}
                 setOpenBook(open?'':key)
               }}>
@@ -207,8 +247,9 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
     {retry&&<Dialog title={retry.page?'重試此頁':'重新翻譯'} close={()=>setRetry(undefined)} busy={!!pending}>
       <h3>{retry.job.series_title} · 第 {retry.job.chapter_number} 話{retry.job.group&&' · '+sourceLabel(retry.job.group)}</h3>
       <p>{retry.page?'只翻譯第 '+retry.page+' 頁。':retry.job.retranslate?'重新翻譯整話，通過校對後才會取代現有譯文。':'只翻譯未完成的頁面。'}會使用 GPT API 額度。</p>
+      {retry.error&&<Message>{retry.error}</Message>}
       <div className="dialog-actions"><button className="secondary" disabled={!!pending} data-dismiss>取消</button>
-        <button className="primary" disabled={!!pending} onClick={()=>void update(retry.job,retry.page)}>{retry.page?'重試此頁':'重新翻譯'}</button></div>
+        <button className="primary" disabled={!!pending} onClick={()=>void update(retry.job,retry.page)}>{pending?'提交中…':retry.page?'重試此頁':'重新翻譯'}</button></div>
     </Dialog>}
   </>
 }

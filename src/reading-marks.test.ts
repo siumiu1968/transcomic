@@ -75,6 +75,8 @@ test('login preserves a chapter for the same reader only, and source choices sta
   await first.api('/library')
   assert.equal(first.readLocal('group:example',''),'')
   first.writeLocal('group:example','preferred')
+  first.writeLocal('reader:book:example',{layout:'double',rtl:false})
+  first.writeLocal('reader:volume',true)
   assert.equal(first.accountReturnPath(),link)
   first.clearAccount()
   assert.deepEqual(first.readingMarks(),[])
@@ -82,6 +84,9 @@ test('login preserves a chapter for the same reader only, and source choices sta
   const same=await page('same')
   await same.api('/library')
   assert.equal(same.readLocal('group:example',''),'preferred')
+  assert.deepEqual(same.readLocal('reader:book:example',null),{layout:'double',rtl:false})
+  assert.equal(same.readLocal('reader:book:other',null),null)
+  assert.equal(same.readLocal('reader:volume',false),true)
   assert.equal(same.accountReturnPath(),link)
   assert.deepEqual(redirects,[])
   account='b'
@@ -91,6 +96,8 @@ test('login preserves a chapter for the same reader only, and source choices sta
   const other=await page('other')
   assert.deepEqual(await other.api('/library'),{items:[],marks:[]})
   assert.equal(other.readLocal('group:example',''),'')
+  assert.equal(other.readLocal('reader:book:example',null),null)
+  assert.equal(other.readLocal('reader:volume',false),false)
   assert.deepEqual(other.readingMarks(),[])
 })
 

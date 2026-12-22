@@ -130,7 +130,7 @@ export function hrefFor(route: Route) {
 }
 export const errorText = (error: unknown) => error instanceof Error && !/fetch failed|Failed to fetch|networkerror|Load failed/i.test(error.message) ? error.message : '暫時連不上漫畫服務，請檢查網絡後再試。'
 function localKey(key:string){
-  if(!key.startsWith('group:'))return 'transcomic:'+key
+  if(!key.startsWith('group:')&&!key.startsWith('reader:'))return 'transcomic:'+key
   if(activeScope)return 'transcomic:'+activeScope+':'+key
 }
 export function readLocal<T>(key: string, fallback: T): T {

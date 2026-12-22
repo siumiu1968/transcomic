@@ -99,7 +99,7 @@ function FindTerm({type,add,selected}:{type:TermType;add:(id:string)=>void;selec
     remember(type,item)
     add(item.id)
     setText('')
-    field.current?.focus({preventScroll:true})
+    field.current?.focus()
   }
   const items=data?.items.filter(t=>!selected.includes(t.id))
   return <>
@@ -120,7 +120,10 @@ function Creator({type,value,change}:{type:'author'|'artist';value?:string;chang
   const update=(id:string)=>change(toggle(ids,id).join(','))
   return <Menu title={termLabel[type]} width={300} value={summary(ids.map(id=>nameOf(type,id,labels)))}>
     <FindTerm type={type} selected={ids} add={update}/>
-    {ids.map(id=><button type="button" className="chosen-term" key={id} onClick={()=>update(id)}
+    {ids.map(id=><button type="button" className="chosen-term" key={id} onClick={event=>{
+      if(event.detail===0)event.currentTarget.closest('.filter-pop')?.querySelector('input')?.focus()
+      update(id)
+    }}
       aria-label={'移除'+nameOf(type,id,labels)}>{nameOf(type,id,labels)}<X/></button>)}
   </Menu>
 }

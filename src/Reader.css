@@ -150,22 +150,46 @@
 .reader.android .reader-title{flex:1;gap:4px}
 .reader.android .reader-title>button:last-child{min-height:44px;justify-content:center}
 .reader.android .reader-title b{max-width:100%}
+.reader.android .reader-switch{
+  width:100%;min-height:48px;color:var(--ink);text-align:left;
+  font-size:inherit;background:none;border-radius:0
+}
+.reader.android .reader-switch span{
+  flex:none;display:block;width:44px;padding:3px;border-radius:20px;background:#555d6c
+}
+.reader.android .reader-switch span::before{
+  display:block;content:"";height:20px;width:20px;border-radius:50%;background:white
+}
+.reader.android .reader-switch[aria-checked=true] span{background:var(--accent)}
+.reader.android .reader-switch[aria-checked=true] span::before{transform:translateX(18px)}
+@media(prefers-reduced-motion:no-preference){
+  .reader.android .reader-switch span{transition:background-color .18s}
+  .reader.android .reader-switch span::before{transition:transform .2s cubic-bezier(.2,.75,.25,1)}
+  .reader.android :is(.single,.double) .page.ready img{animation:reader-reveal .16s ease-out}
+  @keyframes reader-reveal{from{opacity:.25;translate:0 3px}}
+}
 .reader.android .read-actions{gap:4px}
 .reader.android .reader-tools .ico,.reader.android .zoom .ico{width:44px;height:44px}
-.reader.android .reader-tools :is(input,button),.reader.android .mode-choices button,.reader.android .zoom-value{min-height:44px}
+.reader.android .reader-tools :is(input,button),
+.reader.android .dialog :is(.ico,.quiet,.jump-form input,.mode-choices button,.zoom-value,.sheet-choose button,.edit-picks button){min-height:44px}
+.reader.android .mode-choices button,.reader.android .dialog :is(.ico,.notice button){min-width:44px}
+.reader.android .sheet-choose{grid-template-columns:repeat(auto-fill,minmax(44px,1fr))}
+.reader.android .translation :is(h3,p){overflow-wrap:anywhere}
 .reader.android .reader-footer{gap:4px}
+.reader.android .reader-footer input{flex:1 1 44px;min-width:44px}
 .reader.android .reader-body{padding-block:var(--bar-height);scroll-padding-block:var(--bar-height);touch-action:manipulation}
 .reader.android :is(.single,.double):not(.zoomed){touch-action:pan-y pinch-zoom}
 .reader.android.immersive :is(.single,.double){padding-block:0;scroll-padding-block:0}
 .reader.android .end{flex-wrap:wrap;gap:12px}
 @media(max-width:380px){
   .reader.android .language svg{display:none}
-  .reader.android .reader-footer .page-counter{min-width:0;padding-inline:8px}
+  .reader.android .reader-footer .page-counter{min-width:44px;padding-inline:8px;white-space:normal;line-height:1.2}
+  .reader.android .dialog:not(.studio) .sheet-actions button{flex:auto;padding-inline:8px}
 }
 @media(min-width:600px) and (orientation:portrait){
   .reader.android{--bar-height:72px;--bar-gutter:16px}
   .reader.android .wide-tools{display:flex}
-  .reader.android .reader-header .mode-choices button{min-width:44px;padding-inline:8px}
+  .reader.android .reader-header .mode-choices button{padding-inline:8px}
   .reader.android .reader-footer,.reader.android .reader-title{gap:12px}
 }
 @media(min-width:760px) and (orientation:portrait){

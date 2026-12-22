@@ -19,6 +19,16 @@ type Layout = 'long' | 'single' | 'double'
 type Modal = '' | 'settings' | 'index' | 'studio' | 'translation' | 'correction'
 const modes=[['long','長條',GalleryVerticalEnd],['single','單頁',BookOpen],['double','雙頁',Columns2]] as const
 
+type ReaderControls = { postMessage:(flags:string)=>void }
+const appControls = () => (window as Window & {TransComicReader?:ReaderControls}).TransComicReader
+function preferences(hid?:string) {
+  const book=hid?readLocal<{layout?:Layout;rtl?:boolean}>('reader:book:'+hid,{}):undefined
+  return {
+    layout:book?.layout??readLocal<Layout>('layout','long'),
+    rtl:book?.rtl??readLocal('rtl',true)
+  }
+}
+
 function PageImage({page,translated,enabled,advance,onRead,onMissing,selected,select}:{selected?:boolean;select?:(p:ReaderPage)=>void;onMissing:()=>void;page:ReaderPage;translated:boolean;enabled:boolean;advance?:()=>void;onRead?:()=>void}) {
   const [retry,setRetry]=useState(0)
   const [state,setState]=useState('loading')
@@ -46,8 +56,11 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
   const [reload,setReload]=useState(0)
   const [imageFailure,setImageFailure]=useState(false)
   const [retryImage,setRetryImage]=useState(0)
-  const [layout,setLayout]=useState<Layout>(()=>readLocal<Layout>('layout','long'))
-  const [rtl,setRtl]=useState(()=>readLocal('rtl',true))
+  const [options,setOptions]=useState(()=>preferences(android?route.book:undefined))
+  const {layout,rtl}=options
+  const controls=android?appControls():undefined
+  const [volume,setVolume]=useState(()=>readLocal('reader:volume',false))
+  const [awake,setAwake]=useState(()=>readLocal('reader:awake',false))
   const [translated,setTranslated]=useState(()=>readLocal('translated',true))
   const [zoom,setZoom]=useState(1)
   const [current,setCurrent]=useState(()=>Math.max(0,(route.imagePage??readingMarks().find(m=>m.id===chapterId)?.page??1)-1))
@@ -111,13 +124,14 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
     if(route.book)void catalogue(route.book).catch(()=>{})
     void api<ChapterData>('/chapters/'+chapterId+'/pages',{signal:c.signal}).then(d=>{
       if(c.signal.aborted)return
+      if(android&&d.series.hid!==route.book)setOptions(preferences(d.series.hid))
       setError('')
       setCurrent(n=>Math.min(n,d.pages.length-1))
       setData(d)
       if(d.series.hid!==route.book)void catalogue(d.series.hid).catch(()=>{})
     }).catch(e=>{if(!c.signal.aborted)setError(errorText(e))})
     return()=>c.abort()
-  },[chapterId,reload,route.book])
+  },[chapterId,reload,route.book,android])
   useEffect(()=>{
     const prev=document.body.style.overflow
     document.body.style.overflow='hidden'
@@ -210,6 +224,15 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
     if(delta<0&&atStart){if(previous)openChapter(previous.id);return}
     jump(delta>0?spread.after:spread.previous)
   },[atStart,atEnd,spread.after,spread.previous,jump,next,previous,openChapter])
+  const advance=useCallback((step:number)=>{
+    const viewport=view.current
+    if(!viewport)return
+    if(layout!=='long'){move(step);return}
+    const height=viewport.clientHeight-(clean?0:
+      (viewport.previousElementSibling?.clientHeight??0)+(viewport.nextElementSibling?.clientHeight??0))
+    // Keep part of the last panel in view for context.
+    viewport.scrollBy({top:step*height*.85,behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'})
+  },[clean,layout,move])
   const tapAndroid=(viewport:HTMLDivElement,x:number,y:number)=>{
     const bounds=viewport.getBoundingClientRect()
     const top=clean?0:(viewport.previousElementSibling?.clientHeight??0)
@@ -218,10 +241,25 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
     if(height<=0||!bounds.width)return
     const step=androidTapStep(layout,rtl,zoom,(x-bounds.left)/bounds.width,(y-bounds.top-top)/height)
     if(!step){setClean(v=>!v);return}
-    if(layout!=='long'){move(step);return}
-    // A single strip can be many screens tall. Leave part of the last panel in view.
-    viewport.scrollBy({top:step*height*.85,behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'})
+    advance(step)
   }
+  const canTurn=!!data&&!modal&&!selecting&&zoom<=1&&volume
+  useEffect(()=>{
+    if(!controls||!data)return
+    const update=()=>controls.postMessage(document.hidden?'00':(canTurn?'1':'0')+(awake?'1':'0'))
+    update()
+    document.addEventListener('visibilitychange',update)
+    return()=>{document.removeEventListener('visibilitychange',update);controls.postMessage('00')}
+  },[controls,data,canTurn,awake])
+  useEffect(()=>{
+    if(!controls||!canTurn)return
+    const turn=(e:Event)=>{
+      const step=(e as CustomEvent).detail
+      if(!document.hidden&&(step===1||step===-1)){forgetTap();advance(step)}
+    }
+    window.addEventListener('transcomic:page',turn)
+    return()=>window.removeEventListener('transcomic:page',turn)
+  },[controls,canTurn,advance,forgetTap])
   useEffect(()=>{
     const handle=(e:KeyboardEvent)=>{
       const target=e.composedPath()[0]
@@ -242,7 +280,13 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
     window.addEventListener('keydown',handle)
     return()=>window.removeEventListener('keydown',handle)
   },[layout,move,rtl,modal,exit,clean,data,translateToggle,jump,pageCount,selecting,edits])
-  const changeMode=(m:Layout)=>{setLayout(m);writeLocal('layout',m)}
+  const changeOptions=(next:typeof options)=>{
+    setOptions(next)
+    if(android&&data)writeLocal('reader:book:'+data.series.hid,next)
+    else if(next.layout!==layout)writeLocal('layout',next.layout)
+    else writeLocal('rtl',next.rtl)
+  }
+  const changeMode=(m:Layout)=>changeOptions({...options,layout:m})
   const full=async()=>{
     try{if(document.fullscreenElement)await document.exitFullscreen();else await root.current!.requestFullscreen()}
     catch{setNotice('此瀏覽器暫時不支援全螢幕。')}
@@ -349,7 +393,11 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
     {modal==='settings'&&<Dialog title="閱讀設定" close={()=>setModal('')}>
       <div className="form-row">閱讀模式{switcher}</div>
       <div className="form-row">縮放{zoomer}</div>
-      {layout!=='long'&&<div className="form-row">翻頁方向<GlassSelect label="翻頁方向" value={rtl?'rtl':'ltr'} onChange={v=>{setRtl(v==='rtl');writeLocal('rtl',v==='rtl')}}><option value="rtl">從右至左</option><option value="ltr">從左至右</option></GlassSelect></div>}
+      {layout!=='long'&&<div className="form-row">翻頁方向<GlassSelect label="翻頁方向" value={rtl?'rtl':'ltr'} onChange={v=>changeOptions({...options,rtl:v==='rtl'})}><option value="rtl">從右至左</option><option value="ltr">從左至右</option></GlassSelect></div>}
+      {controls&&<>
+        <button type="button" className="form-row reader-switch" role="switch" aria-checked={volume} onClick={()=>{setVolume(!volume);writeLocal('reader:volume',!volume)}}>音量鍵翻頁<span/></button>
+        <button type="button" className="form-row reader-switch" role="switch" aria-checked={awake} onClick={()=>{setAwake(!awake);writeLocal('reader:awake',!awake)}}>閱讀時保持亮屏<span/></button>
+      </>}
       {status?.premium.allowed&&!imageFailure&&<ChromeImport chapter={chapterId} retry={()=>{setModal('');retrySource()}} message=""/>}
       <div className="sheet-actions"><button className="secondary" data-dismiss onClick={()=>setReload(v=>v+1)}>更新譯文</button>
         {status?.premium.allowed&&<button className="secondary" onClick={imageDialog}>圖片翻譯</button>}
