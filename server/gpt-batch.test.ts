@@ -870,3 +870,28 @@ test('a report of missing script causes a fresh read of that page and checks the
   assert.deepEqual(visits,[[1,2],[2]])
   assert.equal(log.edits,2);assert.equal(log.proof,2);assert.equal(job.status,'completed')
 })
+
+test('an empty balloon next to a translated one keeps its original, but an unreadable fragment stays unresolved',async t=>{
+  const {batch,model,log,store}=await setup(t)
+  let read=0
+  const translate:typeof translatePanels=async (pages,ctx,key,_request,focused)=>translatePanels(pages,ctx,key,async(_url,init)=>{
+    read++
+    const body=JSON.parse(String(init?.body))
+    assert.match(body.instructions,/clean empty speech balloon/)
+    assert.match(body.instructions,/visible unreadable fragment is unclear/)
+    const result={pages:pages.map(p=>({position:p.position,kind:p.position===1?'letter':'art',
+      lines:p.position===1?['上方・船長，出發吧！']:[],effects:[],seam:'none',decisions:[]}))}
+    return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(result)}]}]})
+  },focused)
+  Object.assign(model,{translate})
+  const edit=model.edit
+  model.edit=async(sheet,...rest)=>{
+    assert.doesNotMatch(sheet.prompt,/RIGHT PAGE|BOTTOM PAGE/)
+    return edit(sheet,...rest)
+  }
+  const [job]=batch.enqueue([101]).jobs;await batch.idle()
+  const record=batch.pages(101,store.listPages(101)).get(2)
+  assert.equal(job.status,'completed');assert.equal(job.skipped_pages,2)
+  assert.equal(read,1);assert.equal(log.edits,1);assert.equal(log.proof,1)
+  assert.ok(record);assert.equal(record.url,undefined);assert.deepEqual(record.notes,[])
+})
