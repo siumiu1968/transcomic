@@ -171,6 +171,7 @@
 .job-heading{align-items:start;gap:6px;width:100%}
 .job-info h2{width:100%;font-size:17px;line-height:1.36;overflow-wrap:anywhere}
 .job-title{text-align:left;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.jobs-active{display:none}
 .job-source{max-width:100%;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;color:var(--muted);font-size:14px}
 .job-info .glass-select-trigger{min-height:36px;padding:6px 12px;max-width:100%}
 .job-overview{margin-top:auto;width:100%;padding-top:7px}

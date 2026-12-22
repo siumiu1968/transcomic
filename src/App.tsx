@@ -136,7 +136,7 @@ export default function App({android}: {android:boolean}) {
     {loading&&!error?<div className="empty" role="status">載入書庫中…</div>:route.read&&!blocked?<Reader android={android} key={route.read} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:
       <div className="inner">
         <header className="mast">
-          <a className="brand" href={hrefFor({area:'explore'})} onClick={e=>{if(!e.metaKey&&!e.ctrlKey){e.preventDefault();go({area:'explore'})}}}>
+          <a className="brand" aria-label="TransComic" href={hrefFor({area:'explore'})} onClick={e=>{if(!e.metaKey&&!e.ctrlKey){e.preventDefault();go({area:'explore'})}}}>
             <img src="/transcomic/logo-1954c1ff.png" width="46" height="46" alt=""/><span>TransComic</span>
           </a>
           <nav aria-label="漫畫導覽" className="nav" onKeyDown={e=>{

@@ -64,7 +64,7 @@ export function SearchBox({ q,setQ,submit,compact=false,allowEmpty=false }: {
   const field = useRef<HTMLInputElement>(null)
   return <form className={compact ? 'searchbox compact' : 'searchbox'} role="search" onSubmit={e=>{e.preventDefault();if (q.trim()||allowEmpty) submit(q.trim());else field.current?.focus()}}>
     <Search/>
-    <input ref={field} aria-label="搜尋 Comix 漫畫" type="search" placeholder="搜尋漫畫名或貼上 Comix 連結" value={q} maxLength={350} enterKeyHint="search" onChange={e=>setQ(e.target.value)}/>
+    <input ref={field} aria-label="搜尋漫畫名或貼上 Comix 連結" type="search" placeholder="書名或連結" value={q} maxLength={350} enterKeyHint="search" onChange={e=>setQ(e.target.value)}/>
     {q && <IconButton label="清除搜尋" onClick={()=>{ setQ('');field.current?.focus() }}><X/></IconButton>}
     <button className="submit" type="submit">搜尋</button>
   </form>
