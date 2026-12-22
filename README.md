@@ -27,7 +27,7 @@ TransComic 是獨立的漫畫閱讀及翻譯網站。你也可以從 Aulama Tran
 ```bash
 cp .env.example .env
 npm ci
-npx patchright install chromium
+npx playwright-core install chromium
 python3 -m venv .venv-ocr
 .venv-ocr/bin/pip install -r requirements-ocr.txt
 ```

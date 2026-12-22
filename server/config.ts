@@ -71,7 +71,7 @@ export const config = {
   trustedHeader: (process.env.TRUSTED_PROXY_HEADER ?? 'x-transcomic-admin').toLowerCase(),
   trustedValue: process.env.TRUSTED_PROXY_VALUE ?? '',
   comixProxyUrl: process.env.COMIX_PROXY_URL,
-  browserExecutablePath: process.env.PATCHRIGHT_EXECUTABLE_PATH || undefined,
+  browserExecutablePath: process.env.BROWSER_EXECUTABLE_PATH || process.env.PATCHRIGHT_EXECUTABLE_PATH || undefined,
   browserHeadless: process.env.BROWSER_HEADLESS !== '0',
   modelFast: translationModel('TRANSLATION_MODEL_FAST'),
   modelBalanced: translationModel('TRANSLATION_MODEL_BALANCED'),
