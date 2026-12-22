@@ -10,7 +10,7 @@ after(() => {
   else process.env.COMIX_ACCESS_BLOCKED = originalAccessBlock
 })
 
-function browserStub(options: { bootstrap?: () => Promise<void>; close?: () => Promise<void>; status?: number; body?: string; chapterStatus?: number } = {}) {
+function browserStub(options: { bootstrap?: () => Promise<void>; close?: () => Promise<void>; status?: number; body?: string; chapterStatus?: number; selected?: boolean } = {}) {
   let closed = false
   let closeCalls = 0
   let mounted = 0
@@ -28,6 +28,14 @@ function browserStub(options: { bootstrap?: () => Promise<void>; close?: () => P
     waitForSelector: async () => {
       mounted += 1
       if(options.chapterStatus)response?.({status:()=>options.chapterStatus,url:()=>'https://comix.ws/api/v1/manga/ab12/chapters?page=1'} as Response)
+      if(options.selected)setImmediate(()=>{
+        for(const [type,id,label] of [['author',125,'Ada'],['artist',516,'Jin'],['tag',12000,'Royalty']]){
+          response?.({
+            url:()=>`https://comix.ws/api/v1/tags/by-ids?type=${type}`,ok:()=>true,status:()=>200,
+            json:async()=>({result:[{id,label},{id:888,label:'Ignore an unrelated item'}]}),
+          } as Response)
+        }
+      })
       await options.bootstrap?.()
     },
     evaluate: async () => undefined,
@@ -64,6 +72,18 @@ test('failed Comix bootstrap closes its browser and a retry mounts a fresh page'
   } finally {
     await client.close()
   }
+})
+
+test('shared links use source names even when they arrive after the titles, without leaking them into another search',async t=>{
+  const stub=browserStub({selected:true})
+  t.mock.method(chromium,'launch',async()=>stub.browser)
+  const client=new ComixClient()
+  try{
+    const page=await client.search('A',1,{authors:'125',artists:'516',genres_in:'23,12000'})
+    assert.deepEqual(page.labels,{author:{125:'Ada'},artist:{516:'Jin'},tag:{12000:'Royalty'}})
+    assert.equal(stub.listening(),false)
+    assert.equal((await client.search('A',1,{types:'manga'})).labels,undefined)
+  }finally{await client.close()}
 })
 
 test('slow public searches recover from one network timeout with a fresh tab', async context => {

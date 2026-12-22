@@ -44,10 +44,11 @@ export function Dialog({ title, children, close, className='', busy=false }: { t
     <div className="dialog-in"><header><h2>{title}</h2><IconButton label="關閉" disabled={busy} onClick={close}><X/></IconButton></header>{children}</div>
   </dialog>
 }
-export function SearchBox({ initial='', submit, compact=false }: { initial?:string; submit:(text:string)=>void; compact?:boolean }) {
-  const [q, setQ] = useState(initial)
+export function SearchBox({ q,setQ,submit,compact=false,allowEmpty=false }: {
+  q:string;setQ:(text:string)=>void;submit:(text:string)=>void;compact?:boolean;allowEmpty?:boolean
+}) {
   const field = useRef<HTMLInputElement>(null)
-  return <form className={compact ? 'searchbox compact' : 'searchbox'} role="search" onSubmit={e=>{e.preventDefault();if (q.trim()) submit(q.trim());else field.current?.focus()}}>
+  return <form className={compact ? 'searchbox compact' : 'searchbox'} role="search" onSubmit={e=>{e.preventDefault();if (q.trim()||allowEmpty) submit(q.trim());else field.current?.focus()}}>
     <Search/>
     <input ref={field} aria-label="搜尋 Comix 漫畫" type="search" placeholder="搜尋漫畫名或貼上 Comix 連結" value={q} maxLength={350} enterKeyHint="search" onChange={e=>setQ(e.target.value)}/>
     {q && <IconButton label="清除搜尋" onClick={()=>{ setQ('');field.current?.focus() }}><X/></IconButton>}

@@ -1,4 +1,5 @@
 import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'patchright'
+import { filterKey, menus, parseFilters, parseTerms, ratingsFor, selectedTerms, termTypes, validTerm, isTermType, type TermLabels, type Filters, type Term, type TermType } from './filters.js'
 import { config } from './config.js'
 import { COMIX, allowedCover, browsePath, discoverFrom, parseChapter, parseSeries, parseShelf, preferredChapters, validChapter, validHid, type BookPage, type Discover, type SearchPage } from './catalog.js'
 import type { SourceChapter, SourcePage, SourceSeries } from './types.js'
@@ -7,7 +8,8 @@ export interface SourceImageRequest { chapterUrl?: string; pagePosition?: number
 export interface SourceImage { body: Buffer; contentType: string }
 export interface ComicSource {
   discover(): Promise<Discover>
-  search(query: string, page?: number): Promise<SearchPage>
+  search(query: string, page?: number, filters?:Filters): Promise<SearchPage>
+  suggest(type:TermType, text:string):Promise<Term[]>
   book(hid: string, page?: number, query?: string): Promise<BookPage>
   getChapterPages(chapter: Pick<SourceChapter, 'id' | 'url'>): Promise<SourcePage[]>
   downloadSource(rawUrl: string, request?: SourceImageRequest): Promise<SourceImage>
@@ -55,6 +57,42 @@ function sourceError(error: unknown) {
   return error instanceof Error && /^(?:Comix |已暫停|章節|圖片|作品)/.test(error.message) && error.message.length < 130 ? error : new Error(readError)
 }
 
+// The public Browse page fetches selected names separately, sometimes just
+// after the results. Only keep requested IDs. A slow label must not block a
+// successful search, and later pages can reuse the first page's labels.
+function watchLabels(page:Page,filters:Filters,previous?:TermLabels){
+  const selected=selectedTerms(filters)
+  const labels:TermLabels=structuredClone(previous??{})
+  const missing=()=>termTypes.some(type=>selected[type].some(id=>!labels[type]?.[id]))
+  let complete!:()=>void
+  const ready=new Promise<void>(resolve=>{complete=resolve})
+  const receive=async(r:Response)=>{
+    const u=new URL(r.url()),type=u.searchParams.get('type')
+    if(u.origin!==COMIX||u.pathname!=='/api/v1/tags/by-ids'||!isTermType(type)||!selected[type].length)return
+    if(r.status()===403||r.status()===429){denied(r.status());complete();return}
+    if(!r.ok())return
+    try {
+      for(const row of parseTerms((await r.json())?.result)){
+        if(selected[type].includes(row.id))(labels[type]??={})[row.id]=row.label
+      }
+      if(!missing())complete()
+    }catch{ /* Names are optional. Keep the selection by ID. */ }
+  }
+  const listen=missing()
+  if(listen)page.on('response',receive)
+  return {
+    async read(){
+      if(missing()){
+        const timer=setTimeout(complete,1500)
+        await ready
+        clearTimeout(timer)
+      }
+      return Object.keys(labels).length?structuredClone(labels):undefined
+    },
+    stop(){if(listen)page.off('response',receive)},
+  }
+}
+
 export class ComixClient implements ComicSource {
   private browser?: Browser
   private context?: BrowserContext
@@ -64,6 +102,8 @@ export class ComixClient implements ComicSource {
   private generation = 0
   private series = new Map<string, SourceSeries>()
   private lastSearch = ''
+  private lastLabels?: TermLabels
+  private suggestions = new Map<string,Term[]>()
   private async ready(): Promise<BrowserContext> {
     if (this.browser?.isConnected() && this.context) return this.context
     if (this.launch) return this.launch
@@ -176,7 +216,46 @@ export class ComixClient implements ComicSource {
     })
   }
 
-  async search(query: string, current = 1): Promise<SearchPage> {
+  // Use the public suggestion controls so Comix remains the source of tag
+  // and creator IDs, including authors who share a display name.
+  async suggest(type:TermType,text:string):Promise<Term[]> {
+    if(!isTermType(type)||!validTerm(text))throw Error('Comix 搜尋條件無效。')
+    const q=text.trim().toLowerCase()
+    const key=type+'\n'+q
+    const cached=this.suggestions.get(key)
+    if(cached)return cached
+    return this.withTab('terms',async({page})=>{
+      const previous=this.suggestions.get(key)
+      if(previous)return previous
+      if(!page.url().startsWith(COMIX+'/browse'))await this.navigate(page,'/browse')
+      const expand=page.getByRole('button',{name:/advanced filters/i})
+      if(await expand.getAttribute('aria-expanded',{timeout:10000})!=='true')await expand.click()
+      const label={author:'AUTHORS',artist:'ARTISTS',tag:'GENRES'}[type]
+      const group=page.locator('.fdrop').filter({has:page.locator('.fdrop__label',{hasText:label})})
+      const trigger=group.locator('.fdrop__btn')
+      if(await trigger.getAttribute('aria-expanded',{timeout:5000})!=='true')await trigger.press('Enter',{timeout:4000})
+      const field=page.getByPlaceholder(type==='tag'?'Type to add a tag, press Enter…':'Type to search '+type+'s…')
+      const pending=page.waitForResponse(r=>{
+        const u=new URL(r.url())
+        return u.origin===COMIX&&u.pathname==='/api/v1/tags/search'&&u.searchParams.get('type')===type&&u.searchParams.get('q')?.toLowerCase()===q
+      },{timeout:9000}).catch(()=>null)
+      await field.fill(q,{timeout:4000})
+      const response=await pending
+      if(response?.status()===403||response?.status()===429)throw denied(response.status())
+      if(!response?.ok())throw Error(readError)
+      // Dismiss the floating menu before opening another field. The tag
+      // panel can otherwise cover the author and artist triggers.
+      if(await trigger.getAttribute('aria-expanded')==='true')await trigger.press('Enter',{timeout:3500})
+      const items=parseTerms((await response.json())?.result).slice(0,30)
+      if(this.suggestions.size>=160)this.suggestions.delete(this.suggestions.keys().next().value!)
+      this.suggestions.set(key,items)
+      return items
+    })
+  }
+
+  async search(query: string, current = 1, filters:Filters={}): Promise<SearchPage> {
+    const values=parseFilters(filters)
+    const key=JSON.stringify([query,filterKey(values)])
     return this.withTab('search', async ({ page }) => {
       // Read only the result of the public browse screen. The site's own page
       // constructs its requests, and authentication challenges are terminal.
@@ -189,17 +268,21 @@ export class ComixClient implements ComicSource {
         if (!r.ok() || !Array.isArray(data?.result?.items)) throw new Error(readError)
         return data.result
       }).catch((e: unknown) => e instanceof Error && e.name === 'TimeoutError' ? e : sourceError(e))
-      const paging = this.lastSearch === query && page.url().startsWith(COMIX + '/browse') ? page.locator('nav[aria-label="Pagination"]').first().getByRole('button', { name: String(current), exact: true }) : undefined
-      if (paging && await paging.count() && !await paging.getAttribute('aria-current')) await paging.press('Enter')
-      else await this.navigate(page, browsePath(query, current))
-      const data = await payload
-      if (data instanceof Error) throw data
-      this.lastSearch = query
-      const meta = data.meta ?? {}
-      if (Number(meta.page) !== current) throw new Error('Comix 搜尋頁碼不符，請重試。')
-      return { items: parseShelf(data.items), meta: {
-        page: current, total: Number(meta.total) || 0, lastPage: Number(meta.lastPage) || current, hasNext: !!meta.hasNext,
-      } }
+      const labels=watchLabels(page,values,this.lastSearch===key?this.lastLabels:undefined)
+      try {
+        const paging = this.lastSearch === key && page.url().startsWith(COMIX + '/browse') ? page.locator('nav[aria-label="Pagination"]').first().getByRole('button', { name: String(current), exact: true }) : undefined
+        if (paging && await paging.count() && !await paging.getAttribute('aria-current')) await paging.press('Enter')
+        else await this.navigate(page, browsePath(query, current, values))
+        const data = await payload
+        if (data instanceof Error) throw data
+        this.lastSearch = key
+        this.lastLabels=await labels.read()
+        const meta = data.meta ?? {}
+        if (Number(meta.page) !== current) throw new Error('Comix 搜尋頁碼不符，請重試。')
+        return { ...(this.lastLabels&&{labels:this.lastLabels}), items: parseShelf(data.items,ratingsFor(values)), meta: {
+          page: current, total: Number(meta.total) || 0, lastPage: Number(meta.lastPage) || current, hasNext: !!meta.hasNext,
+        } }
+      } finally { labels.stop() }
     })
   }
 
@@ -229,7 +312,7 @@ export class ComixClient implements ComicSource {
       if ((!query && requested === 1) || !series || !path.match(new RegExp('^/title/' + hid + '(?:-|$)')) || !(await chapterRoot.count())) {
         const queries = await this.initial(page, '/title/' + hid)
         const key = JSON.stringify(['manga', 'detail', hid])
-        series = parseSeries(queries[key]) ?? undefined
+        series = parseSeries(queries[key],Object.keys(menus.content_rating)) ?? undefined
         if (!series || series.hid !== hid) throw new Error('Comix 暫時未有可閱讀的作品資料。')
         if (this.series.size > 32) this.series.clear()
         this.series.set(hid, series)

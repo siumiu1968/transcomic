@@ -1,3 +1,4 @@
+import { filterKey, type Filters } from './filters.js'
 import { type Store } from './db.js'
 import { type BookPage, type Discover, type SearchPage, parseChapter, preferredChapters, validChapter, validHid } from './catalog.js'
 import { type ComicSource } from './comix.js'
@@ -11,8 +12,10 @@ type Entry = { saved: number; catalogue: string; details: string }
 export type Shelf = Discover & { updated: number; cached?: boolean }
 export type Search = SearchPage & { cached?: boolean; updated?: number }
 const MAX_WAIT = 15 * 60_000
-const searchKey = (query: string, page: number) =>
-  'search-' + createHash('sha256').update(query.toLowerCase() + '\n' + page).digest('hex')
+const searchKey = (query: string, page: number, filters?:Filters) => {
+  const key=filterKey(filters)
+  return 'search-' + createHash('sha256').update(query.toLowerCase() + '\n' + page + (key?'\n'+key:'')).digest('hex')
+}
 const fold = (str: string) => str.toLowerCase().normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, '')
 const statusRank = (row: ChapterRow) => Number(row.translated_pages > 0) * 4 + Number(['queued','translating'].includes(row.status)) * 2 + Number(row.page_count > 0)
 
@@ -53,9 +56,9 @@ export class Books {
 
   // Serve an existing list before a slow refresh, even while a different
   // reader is already updating it. The follow-up request joins that work.
-  snapshot(key: 'discover' | { query: string; page: number }) {
+  snapshot(key: 'discover' | { query: string; page: number; filters?:Filters }) {
     const result = key === 'discover' ? this.read<Shelf>(key) :
-      this.read<Search>(searchKey(key.query,key.page))
+      this.read<Search>(searchKey(key.query,key.page,key.filters))
     if (!result?.updated || Date.now()-result.updated < MAX_WAIT) return
     if ('items' in result && !result.items?.length) return
     return { ...result, stale: true }
@@ -78,11 +81,11 @@ export class Books {
 
   // A Comix search page holds 28 titles. Preserve absolute offsets, including
   // direct links, without fetching every page between the first and the target.
-  async results(query:string, page:number, fresh=false, snapshot=false) {
+  async results(query:string, page:number, fresh=false, snapshot=false, filters:Filters={}) {
     const offset=(page-1)*24, first=Math.floor(offset/28)+1, start=offset%28
     const get=async(n:number)=>{
-      const old=snapshot&&!fresh?this.snapshot({query,page:n}):undefined
-      return old&&'items' in old?old:this.search(query,n,fresh)
+      const old=snapshot&&!fresh?this.snapshot({query,page:n,filters}):undefined
+      return old&&'items' in old?old:this.search(query,n,fresh,filters)
     }
     const left=await get(first)
     const total=left.meta.total || (!left.meta.hasNext && (left.meta.lastPage??first)<=first
@@ -92,7 +95,7 @@ export class Books {
     const items=left.items.slice(start,Math.min(28,start+24))
     if(right)items.push(...right.items.slice(0,start+24-28))
     const lastPage=Math.max(1,Math.ceil(total/24))
-    return {items:[...new Map(items.map(b=>[b.hid,b])).values()],
+    return {items:[...new Map(items.map(b=>[b.hid,b])).values()],labels:left.labels??right?.labels,
       meta:{page,total,lastPage,hasNext:page<lastPage},
       updated:Math.min(left.updated??Infinity,right?.updated??Infinity),
       cached:left.cached||right?.cached,stale:'stale' in left||!!right&&'stale' in right}
@@ -100,11 +103,11 @@ export class Books {
 
   // Walk the source pages, including the four titles beyond the first
   // 24-card screen. search() shares both cached and in-flight user requests.
-  async *searchPages(query:string,total:number) {
+  async *searchPages(query:string,total:number,filters:Filters={}) {
     let last=Math.min(1000,Math.ceil(total/28))
     for(let n=1;n<=last;n++){
       let page:Search
-      try { page=await this.search(query,n) }
+      try { page=await this.search(query,n,false,filters) }
       catch(error){
         if(error instanceof Error&&/拒絕|已達上限|暫停|離線|驗證|403|429/.test(error.message))return
         continue
@@ -117,13 +120,13 @@ export class Books {
     }
   }
 
-  search(query: string, page: number, fresh = false): Promise<Search> {
-    const key = searchKey(query,page)
+  search(query: string, page: number, fresh = false, filters:Filters={}): Promise<Search> {
+    const key = searchKey(query,page,filters)
     return this.once(key, async () => {
       const old = this.read<Search>(key)
       if (!fresh && old?.updated && Date.now() - old.updated < MAX_WAIT) return old
       try {
-        const result = { ...await this.source.search(query, page), updated: Date.now() }
+        const result = { ...await this.source.search(query, page, filters), updated: Date.now() }
         this.save(key, result)
         const entries = fs.readdirSync(this.cacheRoot).filter(k => /^search-[\da-f]{64}\.json$/.test(k))
         if (entries.length > 75) {
@@ -133,8 +136,12 @@ export class Books {
         return result
       } catch (error) {
         if (old) return { ...old, cached: true }
+        // A title-only fallback cannot honour genre exclusions, sort or ranges.
+        if (filterKey(filters)) throw error
         const shelf = this.read<Shelf>('discover')
-        const catalogue = this.store.db.prepare('SELECT * FROM series ORDER BY updated_at DESC').all() as unknown as ReturnType<Store['listSeries']>
+        const catalogue = this.store.db.prepare(`SELECT s.* FROM series s LEFT JOIN book_state b ON b.hid=s.hid
+          WHERE COALESCE(json_extract(b.details,'$.contentRating'),'safe') IN ('safe','suggestive')
+          ORDER BY s.updated_at DESC`).all() as unknown as ReturnType<Store['listSeries']>
         const library: SourceSeries[] = catalogue.map(s => ({
           hid: s.hid, title:s.title, altTitles:JSON.parse(s.alt_titles), originalLanguage:s.source_language, poster:{medium:s.poster_url},
           url:'/title/'+s.hid, status:s.status, type:'', synopsis:s.synopsis, latestChapter:this.store.listChapters(s.hid)[0]?.number ?? 0,

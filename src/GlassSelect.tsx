@@ -1,4 +1,5 @@
 import { Children, isValidElement, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useMenuPosition } from './useMenuPosition'
 import { Check, ChevronDown } from 'lucide-react'
 
 interface Option { value: string; children: string; disabled?: boolean }
@@ -27,42 +28,7 @@ export function GlassSelect({label,value,onChange,disabled,children}:Props) {
     trigger.current?.focus({preventScroll:true})
     onChange(item.value)
   }
-  useLayoutEffect(()=>{
-    if(!open)return
-    const button=trigger.current!,popup=list.current!
-    const place=()=>{
-      const box=button.getBoundingClientRect()
-      const width=Math.min(Math.max(208,box.width),window.innerWidth-24)
-      const below=window.innerHeight-box.bottom-18,above=box.top-18
-      const up=below<Math.min(popup.scrollHeight+2,320)&&above>below
-      Object.assign(popup.style,{
-        width:width+'px',left:Math.max(12,Math.min(box.right-width,window.innerWidth-12-width))+'px',
-        maxHeight:Math.min(320,Math.max(64,up?above:below))+'px',
-        top:up?'auto':box.bottom+6+'px',bottom:up?window.innerHeight-box.top+6+'px':'auto',
-        transformOrigin:up?'bottom right':'top right',
-      })
-    }
-    const outside=(e:Event)=>{
-      const path=e.composedPath()
-      if(!path.includes(button)&&!path.includes(popup))close()
-    }
-    popup.showPopover?.()
-    place()
-    const root=button.getRootNode()
-    root.addEventListener('scroll',place,true)
-    window.addEventListener('resize',place)
-    window.addEventListener('scroll',place,true)
-    window.addEventListener('pointerdown',outside,true)
-    window.addEventListener('focusin',outside,true)
-    return ()=>{
-      root.removeEventListener('scroll',place,true)
-      window.removeEventListener('resize',place)
-      window.removeEventListener('scroll',place,true)
-      window.removeEventListener('pointerdown',outside,true)
-      window.removeEventListener('focusin',outside,true)
-      if(popup.isConnected)popup.hidePopover?.()
-    }
-  },[open])
+  useMenuPosition(open, trigger, list, close)
   useLayoutEffect(()=>{
     if(open)list.current?.children[active]?.scrollIntoView({block:'nearest',behavior:'instant'})
   },[active,open])

@@ -64,7 +64,7 @@ export function statusLabel(status: Chapter['status'] | Job['status']): string {
   return ({ ready: '未翻譯', queued: '等候中', translating: '翻譯中', running: '翻譯中', review: '待核對', completed: '已完成', failed: '失敗', cancelled: '已取消', needs_retranslation: '需要重譯' })[status] ?? status
 }
 export function seriesStatusLabel(status: string): string {
-  return ({ releasing: '連載中', finished: '已完結', on_hiatus: '休刊中', cancelled: '已取消' })[status] ?? status ?? '未知狀態'
+  return ({ releasing: '連載中', finished: '已完結', on_hiatus: '休刊中', discontinued: '已停刊', not_yet_released: '尚未推出', cancelled: '已取消' })[status] ?? status ?? '未知狀態'
 }
 export function synopsisText(value: string): string {
   return value.replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/gu, '$1').replace(/[*_~`#>]+/gu, '').replace(/\s+/gu, ' ').trim()

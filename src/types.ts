@@ -1,3 +1,4 @@
+import type { Filters, TermLabels } from '../server/filters'
 import type { Localizable } from './useChinese'
 
 export interface Series extends Localizable {
@@ -103,6 +104,6 @@ export interface Status {
   source: { blocked: boolean; message?: string }
 }
 export interface Feed { trending: SearchSeries[]; updates: SearchSeries[]; newTitles: SearchSeries[]; updated: number; cached?: boolean }
-export interface Results { items: SearchSeries[]; meta: { page: number; lastPage: number; hasNext: boolean }; cached?: boolean; updated?: number }
-export type Route = { area: 'explore' | 'library' | 'jobs'; q?: string; page?: number; book?: string; read?: number; shelf?: string; imagePage?: number }
+export interface Results { labels?: TermLabels; items: SearchSeries[]; meta: { page: number; total?: number; lastPage: number; hasNext: boolean }; cached?: boolean; updated?: number }
+export type Route = { area: 'explore' | 'library' | 'jobs'; q?: string; page?: number; filters?: Filters; book?: string; read?: number; shelf?: string; imagePage?: number }
 export type Go = (to: Route, replace?: boolean) => void

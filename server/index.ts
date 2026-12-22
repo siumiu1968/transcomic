@@ -7,6 +7,7 @@ import { LinkedSource } from './bridge.js'
 import { accountId, Accounts, type Shelf } from './accounts.js'
 import { Books } from './books.js'
 import { ChineseBooks } from './chinese-books.js'
+import { isTermType, parseFilters, validTerm, type Filters } from './filters.js'
 import { validHid } from './catalog.js'
 import { LibraryMedia } from './media.js'
 import { hasTranslationOutput, Store } from './db.js'
@@ -116,18 +117,33 @@ app.get('/transcomic/api/discover', asyncRoute(async (request, response) => {
   response.json({...lists,trending:cards(lists.trending),updates:cards(lists.updates),newTitles:cards(lists.newTitles)})
 }))
 
+app.get('/transcomic/api/search/suggestions', asyncRoute(async (request, response) => {
+  const {type,q}=request.query
+  if(!isTermType(type)||!validTerm(q)){
+    response.status(400).json({error:'請輸入有效的搜尋詞。'})
+    return
+  }
+  response.json({items:await comix.suggest(type,q)})
+}))
+
 app.get('/transcomic/api/search', asyncRoute(async (request, response) => {
+  let filters:Filters
+  try { filters=parseFilters(request.query) }
+  catch(error) {
+    response.status(400).json({error:error instanceof Error?error.message:'篩選條件無效。'})
+    return
+  }
   const query = chinese.original(String(request.query.q ?? '').trim().slice(0, 100))
   const searchPage = Math.max(1, Math.min(1000, Number.parseInt(String(request.query.page ?? '1'), 10) || 1))
-  if (query.length < 1) {
+  if (!query && !Object.keys(filters).length) {
     response.json({ items: [] })
     return
   }
   const refresh = request.query.refresh === '1'
-  const results=await books.results(query,searchPage,refresh,request.query.snapshot==='1')
+  const results=await books.results(query,searchPage,refresh,request.query.snapshot==='1',filters)
   response.json({...results,items:results.items.map(s=>chinese.card(s))})
   if(request.method==='GET'&&isPremiumAdmin(request)&&!['cross-site','same-site'].includes(request.get('Sec-Fetch-Site')??'')){
-    chinese.pretranslate(query,results,books)
+    chinese.pretranslate(query,results,books,filters)
   }
 }))
 

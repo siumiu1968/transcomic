@@ -1,10 +1,12 @@
 import { createServer, request, type IncomingMessage, type ServerResponse } from 'node:http'
+import { filterKey, isTermType, validFilters, validTerm, type Filters, type Term, type TermType } from './filters.js'
 import { allowedCover, legacyCover, validChapter, validHid, type BookPage, type SearchPage, type Discover } from './catalog.js'
 import { getComixStatus, imageType, type ComicSource, type SourceImage, type SourceImageRequest } from './comix.js'
 import type { SourcePage, SourceChapter } from './types.js'
 
 type ChapterKey = Pick<SourceChapter,'id'|'url'>
-type Operation = { op:'discover' } | { op:'search'; query:string; page:number } |
+type Operation = { op:'discover' } | { op:'search'; query:string; page:number; filters?:Filters } |
+  { op:'suggest'; type:TermType; text:string } |
   { op:'book'; hid:string; page:number; query:string } | { op:'pages'; chapter:ChapterKey } |
   { op:'cover'; url:string } | { op:'page'; chapter:string; position:number }
 const disconnected='Comix 連接器暫時離線，只可閱讀已儲存的頁面。'
@@ -13,7 +15,9 @@ export function allowedOperation(op: Operation) {
   if (!op || typeof op !== 'object') return false
   switch(op.op){
     case 'discover': return true
-    case 'search': return typeof op.query==='string' && op.query.trim().length>0 && op.query.length<=100 && validNumber(op.page,1000)
+    case 'suggest': return isTermType(op.type) && validTerm(op.text)
+    case 'search': return typeof op.query==='string' && op.query.length<=100 && validNumber(op.page,1000) &&
+      (op.filters===undefined||validFilters(op.filters)) && !!(op.query.trim()||filterKey(op.filters))
     case 'book': return typeof op.hid==='string' && validHid(op.hid) && validNumber(op.page,1000) && typeof op.query==='string' && (!op.query || /^\d{1,6}(?:\.\d{1,4})?$/.test(op.query))
     case 'pages': return !!op.chapter && typeof op.chapter.url==='string' && validNumber(op.chapter.id,Number.MAX_SAFE_INTEGER) && validChapter(op.chapter.url,op.chapter.id)
     case 'page': return typeof op.chapter==='string' && validChapter(op.chapter) && validNumber(op.position,1000)
@@ -44,7 +48,8 @@ export function connectorServer(source:ComicSource) {
         res.writeHead(200,{'Content-Type':imageType(data.contentType),'Content-Length':data.body.length}).end(data.body)
         return
       }
-      const data=op.op==='discover'?await source.discover():op.op==='search'?await source.search(op.query,op.page):
+      const data=op.op==='discover'?await source.discover():op.op==='search'?await source.search(op.query,op.page,op.filters):
+        op.op==='suggest'?await source.suggest(op.type,op.text):
         op.op==='book'?await source.book(op.hid,op.page,op.query):await source.getChapterPages({id:op.chapter.id,url:op.chapter.url})
       res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify(data))
     }finally{--pending}
@@ -93,7 +98,8 @@ export class LinkedSource implements ComicSource {
     })
   }
   discover(){return this.send<Discover>({op:'discover'})}
-  search(query:string,page=1){return this.send<SearchPage>({op:'search',query,page})}
+  search(query:string,page=1,filters?:Filters){return this.send<SearchPage>({op:'search',query,page,filters})}
+  suggest(type:TermType,text:string){return this.send<Term[]>({op:'suggest',type,text})}
   book(hid:string,page=1,query=''){return this.send<BookPage>({op:'book',hid,page,query})}
   getChapterPages(chapter:ChapterKey){return this.send<SourcePage[]>({op:'pages',chapter})}
   downloadSource(url:string,options:SourceImageRequest={}){
