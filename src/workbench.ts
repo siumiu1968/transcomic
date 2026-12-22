@@ -110,7 +110,11 @@ export function progressOf(jobs:Job[]){
   const byPage=jobs.every(j=>j.total_pages>0)
   const total=byPage?jobs.reduce((n,j)=>n+j.total_pages,0):jobs.length
   const done=byPage?jobs.reduce((n,j)=>n+Math.min(j.total_pages,Math.max(0,j.current_page)),0):completed
-  const percent=total?Math.min(completed===jobs.length?100:99,Math.round(100*done/total)):0
+  // Until all page counts arrive, each chapter contributes its known fraction.
+  // A review chapter never counts as completed just because it was visited.
+  const units=byPage?done:jobs.reduce((n,j)=>n+(j.status==='completed'?1:
+    j.total_pages>0?Math.min(1,Math.max(0,j.current_page/j.total_pages)):0),0)
+  const percent=total?Math.min(completed===jobs.length?100:99,Math.round(100*units/total)):0
   return {completed,total,done,percent,unit:byPage?'頁':'話'}
 }
 
