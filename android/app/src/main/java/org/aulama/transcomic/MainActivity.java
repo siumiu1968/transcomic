@@ -348,12 +348,47 @@ public final class MainActivity extends ComponentActivity {
                     (() => {
                       if (window.__transcomicAuth) return;
                       window.__transcomicAuth = true;
-                      document.addEventListener('click', event => {
-                        if (event.isTrusted && event.target.closest('#google-login,#google-register,#passkey-login')) {
-                          event.preventDefault();
-                          event.stopImmediatePropagation();
-                          location.assign('/transcomic-downloads/browser');
+                      const style = document.createElement('style');
+                      style.textContent = `
+                        #turnstile-zone { min-width:0; grid-template-columns:minmax(0, 1fr); }
+                        #turnstile-zone .turnstile-shell { grid-template-columns:minmax(0, 1fr); justify-items:center; }
+                        #turnstile-copy, #turnstile-copy-text, #turnstile-widget .turnstile-load-state {
+                          box-sizing:border-box; min-width:0; max-width:100%;
+                          white-space:normal !important; overflow-wrap:anywhere;
+                          height:auto !important; line-height:1.45 !important;
                         }
+                        #turnstile-copy { width:100%; text-align:center; }
+                        @media(max-width:350px) {
+                          #turnstile-zone #turnstile-widget { transform:scale(.82); transform-origin:center; }
+                        }
+                        #login-options .auth-alt-row > button { min-height:46px; height:auto; padding-block:9px; }
+                        #login-options .auth-alt-row > button:focus-visible {
+                          outline:2px solid currentColor; outline-offset:2px;
+                        }
+                      `;
+                      document.head.append(style);
+                      // WebView can lack WebAuthn even when the system browser
+                      // supports passkeys. Keep the browser option inside the
+                      // existing gated sign-in panel.
+                      const key = document.querySelector('#login-options #passkey-login');
+                      if (key && (!window.PublicKeyCredential || !navigator.credentials)) {
+                        const browser = key.cloneNode(true);
+                        browser.id = 'tc-browser-login';
+                        browser.hidden = browser.disabled = false;
+                        browser.removeAttribute('aria-label');
+                        key.after(browser);
+                      }
+                      document.addEventListener('click', event => {
+                        if (!event.isTrusted || !(event.target instanceof Element)) return;
+                        const el = event.target.closest('button');
+                        if (!el || el.disabled || el.closest('[inert],[aria-hidden="true"]')) return;
+                        const google = el.matches('.device-account-select') &&
+                          /Google/i.test(el.querySelector('.device-account-state')?.textContent || '');
+                        if (!google && !el.matches('#google-login,#google-register,#passkey-login,#tc-browser-login')) return;
+                        if (el.id === 'google-register' && !document.getElementById('terms-agree')?.checked) return;
+                        event.preventDefault();
+                        event.stopImmediatePropagation();
+                        location.assign('/transcomic-downloads/browser');
                       }, true);
                     })()
                     """, null);
