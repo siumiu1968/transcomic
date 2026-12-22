@@ -1,11 +1,11 @@
 import { createServer, request, type IncomingMessage, type ServerResponse } from 'node:http'
 import { filterKey, isTermType, validFilters, validTerm, type Filters, type Term, type TermType } from './filters.js'
 import { allowedCover, legacyCover, validChapter, validHid, type BookPage, type SearchPage, type Discover } from './catalog.js'
-import { getComixStatus, imageType, type ComicSource, type SourceImage, type SourceImageRequest } from './comix.js'
+import { getComixStatus, imageType, type ComicSource, type VerificationState, type SourceImage, type SourceImageRequest } from './comix.js'
 import type { SourcePage, SourceChapter } from './types.js'
 
 type ChapterKey = Pick<SourceChapter,'id'|'url'>
-type Operation = { op:'discover' } | { op:'search'; query:string; page:number; filters?:Filters } |
+type Operation = { op:'verification'; focus:boolean } | { op:'discover' } | { op:'search'; query:string; page:number; filters?:Filters } |
   { op:'suggest'; type:TermType; text:string } |
   { op:'book'; hid:string; page:number; query:string } | { op:'pages'; chapter:ChapterKey } |
   { op:'cover'; url:string } | { op:'page'; chapter:string; position:number }
@@ -14,6 +14,7 @@ const validNumber = (val: number,max:number) => Number.isSafeInteger(val) && val
 export function allowedOperation(op: Operation) {
   if (!op || typeof op !== 'object') return false
   switch(op.op){
+    case 'verification': return typeof op.focus==='boolean'&&Object.keys(op).length===2
     case 'discover': return true
     case 'suggest': return isTermType(op.type) && validTerm(op.text)
     case 'search': return typeof op.query==='string' && op.query.length<=100 && validNumber(op.page,1000) &&
@@ -24,6 +25,10 @@ export function allowedOperation(op: Operation) {
     case 'cover': return typeof op.url==='string' && (allowedCover(op.url) || legacyCover(op.url))
     default: return false
   }
+}
+export function publicVerification(state?:VerificationState):VerificationState{
+  if(state?.pending===true)return {pending:true}
+  return state?.completed===true?{pending:false,completed:true}:{pending:false}
 }
 function problem(res:ServerResponse, status:number, message:string) {
   res.writeHead(status, {'Content-Type':'application/json'}).end(JSON.stringify({error:message}))
@@ -41,6 +46,11 @@ export function connectorServer(source:ComicSource) {
     if(pending>=16)return problem(res,429,'Comix 連接器繁忙，請稍後再試。')
     ++pending
     try{
+      if(op.op==='verification'){
+        const state=await source.verificationState?.(op.focus)
+        res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify(publicVerification(state)))
+        return
+      }
       const status=getComixStatus()
       if(status.blocked) return problem(res,503,status.message??disconnected)
       if(op.op==='cover'||op.op==='page'){
@@ -66,8 +76,8 @@ export function connectorServer(source:ComicSource) {
 // The service talks to a private Unix socket on the server. No proxy URLs,
 // browser cookies, account headers or arbitrary target hosts cross the link.
 export class LinkedSource implements ComicSource {
-  constructor(private socketPath:string){}
-  private send<T>(op:Operation):Promise<T> {
+  constructor(private socketPath:string,private catalogue?:ComicSource){}
+  private send<T>(op:Operation,offline?:()=>Promise<T>):Promise<T> {
     if (!allowedOperation(op))return Promise.reject(new Error('Comix 請求資料不完整。'))
     const body=JSON.stringify(op)
     return new Promise((resolve,reject)=>{
@@ -93,17 +103,27 @@ export class LinkedSource implements ComicSource {
         })
       })
       req.setTimeout(115_000,()=>req.destroy())
-      req.on('error',()=>reject(new Error(disconnected)))
+      req.on('error',(error:NodeJS.ErrnoException)=>{
+        // Only fall back if the private socket never accepted the request.
+        if(offline&&(error.code==='ENOENT'||error.code==='ECONNREFUSED')&&error.syscall==='connect'){
+          resolve(offline())
+          return
+        }
+        reject(new Error(disconnected))
+      })
       req.end(body)
     })
   }
-  discover(){return this.send<Discover>({op:'discover'})}
-  search(query:string,page=1,filters?:Filters){return this.send<SearchPage>({op:'search',query,page,filters})}
-  suggest(type:TermType,text:string){return this.send<Term[]>({op:'suggest',type,text})}
-  book(hid:string,page=1,query=''){return this.send<BookPage>({op:'book',hid,page,query})}
-  getChapterPages(chapter:ChapterKey){return this.send<SourcePage[]>({op:'pages',chapter})}
+  verificationState(focus:boolean){return this.send<VerificationState>({op:'verification',focus})}
+  discover(){return this.catalogue?.discover()??this.send<Discover>({op:'discover'})}
+  search(query:string,page=1,filters?:Filters){return this.catalogue?.search(query,page,filters)??this.send<SearchPage>({op:'search',query,page,filters})}
+  suggest(type:TermType,text:string){return this.catalogue?.suggest(type,text)??this.send<Term[]>({op:'suggest',type,text})}
+  book(hid:string,page=1,query=''){return this.send<BookPage>({op:'book',hid,page,query},this.catalogue?()=>this.catalogue!.book(hid,page,query):undefined)}
+  getChapterPages(chapter:ChapterKey){return this.send<SourcePage[]>({op:'pages',chapter},this.catalogue?()=>this.catalogue!.getChapterPages(chapter):undefined)}
   downloadSource(url:string,options:SourceImageRequest={}){
-    return this.send<SourceImage>(options.chapterUrl?{op:'page',chapter:options.chapterUrl,position:options.pagePosition??0}:{op:'cover',url})
+    if(!options.chapterUrl)return this.catalogue?.downloadSource(url,options)??this.send<SourceImage>({op:'cover',url})
+    return this.send<SourceImage>({op:'page',chapter:options.chapterUrl,position:options.pagePosition??0},
+      this.catalogue?()=>this.catalogue!.downloadSource(url,options):undefined)
   }
-  async close(){}
+  async close(){await this.catalogue?.close()}
 }

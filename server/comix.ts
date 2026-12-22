@@ -6,7 +6,10 @@ import type { SourceChapter, SourcePage, SourceSeries } from './types.js'
 
 export interface SourceImageRequest { chapterUrl?: string; pagePosition?: number; scramble?: boolean }
 export interface SourceImage { body: Buffer; contentType: string }
+export const verificationMessage='Comix 需要人機驗證。'
+export interface VerificationState { pending:boolean; completed?:boolean }
 export interface ComicSource {
+  verificationState?(focus:boolean):Promise<VerificationState>
   discover(): Promise<Discover>
   search(query: string, page?: number, filters?:Filters): Promise<SearchPage>
   suggest(type:TermType, text:string):Promise<Term[]>
@@ -145,6 +148,63 @@ export class ComixClient implements ComicSource {
   private lastSearch = ''
   private lastLabels?: TermLabels
   private suggestions = new Map<string,Term[]>()
+  // Only a visible, dedicated connector can offer a human handoff. Keep
+  // the original tab while Comix handles the challenge and its own reload.
+  private verified=false
+  private verification?: {page:Page; url:string; deadline:number; ready:()=>Promise<boolean>}
+  private async pendingVerification() {
+    const v=this.verification
+    if(!v)return
+    if(v.deadline<=Date.now()||v.page.isClosed()||new URL(v.page.url()).href.split('#')[0]!==v.url){
+      if(this.verification===v)this.verification=undefined
+      return
+    }
+    if(await v.ready().catch(()=>false)){
+      if(this.verification===v){this.verified=true;this.verification=undefined}
+      return
+    }
+    return v
+  }
+  async verificationState(focus:boolean): Promise<VerificationState> {
+    const v=await this.pendingVerification()
+    if(!v)return this.verified?{pending:false,completed:true}:{pending:false}
+    if(focus)await v.page.bringToFront()
+    return {pending:true}
+  }
+  private hold(page:Page,ready:()=>Promise<boolean>) {
+    if(config.browserHeadless)return new Error('Comix 要求人機驗證，請連接可操作的瀏覽器後再試。')
+    this.verified=false
+    this.verification??={page,url:page.url().split('#')[0],ready,deadline:Date.now()+15*60_000}
+    return new Error(verificationMessage)
+  }
+
+  private async protectedView<T>(page:Page,hid:string|undefined,view:'reader'|'book',task:(signal:AbortSignal)=>Promise<T>) {
+    let refuse!:(error:Error)=>void
+    const rejection=new Promise<never>((_,reject)=>{refuse=reject})
+    const ctrl=new AbortController()
+    const check=async(response:Response)=>{
+      const status=response.status()
+      if(status!==403&&status!==429)return
+      const url=new URL(response.url())
+      if(!comixOrigin(url.origin)||!url.pathname.startsWith('/api/v1/'))return
+      if(view==='book'&&url.pathname!=='/api/v1/manga/'+hid+'/chapters')return
+      const headers=response.headers?.()??{}
+      if(status===403&&!headers['retry-after']&&headers['cf-mitigated']!=='challenge'&&headers['content-type']?.includes('application/json')){
+        const data=await response.json().catch(()=>null)
+        if(ctrl.signal.aborted)return
+        if(data?.error==='captcha_required'&&comixOrigin(new URL(page.url()).origin)){
+          const selector=view==='book'?'.mpage__chapters .mchap-item':'.rpage-page[data-page]'
+          refuse(this.hold(page,async()=>!!await page.locator(selector).count()))
+          return
+        }
+      }
+      if(view==='book'||/\/chapters?\//.test(url.pathname))refuse(denied(status,hid,headers))
+    }
+    page.on('response',check)
+    try{return await Promise.race([rejection,task(ctrl.signal)])}
+    finally{ctrl.abort();page.off('response',check)}
+  }
+
   private async ready(): Promise<BrowserContext> {
     if (this.browser?.isConnected() && this.context) return this.context
     if (this.launch) return this.launch
@@ -202,11 +262,13 @@ export class ComixClient implements ComicSource {
     const run = async (retry: boolean): Promise<T> => {
       if (generation !== this.generation) throw new Error('Comix 連線已關閉，請重試')
       checkAccess(hid)
+      if(await this.pendingVerification())throw new Error(verificationMessage)
       let tab = this.tabs.get(name)
       try {
         if (!tab || tab.page.isClosed() || !this.browser?.isConnected()) tab = await this.newTab(name)
         return await task(tab)
       } catch (error) {
+        if (tab && this.verification?.page===tab.page) throw sourceError(error)
         if (tab && this.tabs.get(name) === tab) {
           this.tabs.delete(name)
           await tab.page.close().catch(() => undefined)
@@ -326,24 +388,11 @@ export class ComixClient implements ComicSource {
 
   async book(hid: string, requested = 1, query = ''): Promise<BookPage> {
     if (!validHid(hid) || !Number.isInteger(requested) || requested < 1 || requested > 1000 || (query && !/^\d{1,6}(?:\.\d{1,4})?$/.test(query))) throw new Error('作品或章節編號無效')
-    return this.withTab('book', async ({ page }) => {
-      // The detail HTML can succeed while its chapter request is refused.
-      // Stop the pending DOM wait and let the existing cooldown apply.
-      let refuse!: (error:Error) => void
-      const rejection = new Promise<never>((_,reject) => { refuse=reject })
-      const check = (response:Response) => {
-        const status=response.status()
-        if(status!==403&&status!==429)return
-        const url=new URL(response.url())
-        if(comixOrigin(url.origin)&&url.pathname==='/api/v1/manga/'+hid+'/chapters')refuse(denied(status,hid,response.headers?.()))
-      }
-      page.on('response',check)
-      try { return await Promise.race([rejection,this.readBook(page,hid,requested,query)]) }
-      finally { page.off('response',check) }
-    },hid)
+    return this.withTab('book', ({page}) =>
+      this.protectedView(page,hid,'book',signal=>this.readBook(page,hid,requested,query,signal)),hid)
   }
 
-  private async readBook(page:Page,hid:string,requested:number,query:string):Promise<BookPage>{
+  private async readBook(page:Page,hid:string,requested:number,query:string,signal:AbortSignal):Promise<BookPage>{
       let series = this.series.get(hid)
       const path = new URL(page.url()).pathname
       const chapterRoot = page.locator('.mpage__chapters')
@@ -357,10 +406,12 @@ export class ComixClient implements ComicSource {
         if (!series.firstChapterUrl && !series.latestChapterUrl) return { series, chapters: [], page: 1, lastPage: 1, sourceCount: 0, complete: true }
         await chapterRoot.locator('.mchap-item').first().waitFor({ state: 'attached', timeout: 40_000 })
       }
+      signal.throwIfAborted()
       const search = chapterRoot.locator('input[inputmode="numeric"]').first()
       const queryChanged = await search.count() && await search.inputValue() !== query
       if (queryChanged) {
         const change = page.waitForResponse(r => new URL(r.url()).pathname === '/api/v1/manga/' + hid + '/chapters', { timeout: 16_000 }).catch(() => null)
+        signal.throwIfAborted()
         await search.fill(query)
         const result = await change
         if (result && !result.ok()) throw new Error(readError)
@@ -391,6 +442,7 @@ export class ComixClient implements ComicSource {
         const name = numbers.includes(next) ? String(next) : next===1 ? 'First page' : 'Last page'
         const control = nav.getByRole('button', { name, exact: true })
         const previous = await chapterRoot.locator('.mchap-row__primary').first().getAttribute('href')
+        signal.throwIfAborted()
         await control.press('Enter', {timeout:5_000})
         await page.waitForFunction(({n,previous}) => {
           const root = document.querySelector('.mpage__chapters')
@@ -421,7 +473,11 @@ export class ComixClient implements ComicSource {
       return { series, chapters: preferredChapters(chapters), page: requested, lastPage, sourceCount, complete: !query && lastPage === 1 && !result.hasNext }
   }
 
-  private async openReader(tab: Tab, path: string, id?: number) {
+  private openReader(tab:Tab,path:string,id?:number) {
+    return this.protectedView(tab.page,titleId(path),'reader',()=>this.loadReader(tab,path,id))
+  }
+
+  private async loadReader(tab: Tab, path: string, id?: number) {
     if (!validChapter(path, id)) throw new Error('章節來源路徑無效')
     checkAccess(titleId(path))
     const { page, images } = tab
@@ -494,6 +550,8 @@ export class ComixClient implements ComicSource {
 
   async close() {
     this.generation++
+    this.verified=false
+    this.verification=undefined
     const browser = this.browser
     this.browser = undefined
     this.context = undefined

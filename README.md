@@ -31,7 +31,7 @@ python3 -m venv .venv-ocr
 
 - 本機開發可使用 `AUTH_MODE=off`。正式環境使用 `AUTH_MODE=proxy`，只讓可信任的閘道連線至本機服務，並由閘道覆寫身份標頭。所有操作僅限最高管理員。閘道須從 Aulama ID 驗證結果覆寫 `X-Aulama-Subject` 及 `X-Aulama-Role`，並設定與伺服器匹配的私有驗證標頭。未驗證的帳戶不會建立個人資料庫。
 - 只把金鑰放在伺服器。書目、原圖和譯圖存於非公開的 `DATA_DIR`。提交翻譯時，圖片和所需上下文會傳給已設定的模型服務。
-- 可選用私人連接器。在來源端設定 `COMIX_LOCAL_SOCKET` 後執行 `node dist-server/connector.js`，在服務端設定連到該私人通道的 `COMIX_PRIVATE_SOCKET`。兩端均須使用受保護的 Unix socket。來源要求驗證或拒絕存取時會停止該請求。
+- 可選用私人連接器。在來源端設定 `COMIX_LOCAL_SOCKET` 後執行 `node dist-server/connector.js`，在服務端設定連到該私人通道的 `COMIX_PRIVATE_SOCKET`。兩端均須使用受保護的 Unix socket。如只想用連接器讀取章節和內頁，可改設 `COMIX_INTERACTIVE_SOCKET`，並在來源端設定 `BROWSER_HEADLESS=0`。遇到人機驗證時，最高管理員可按「完成 Comix 驗證」，在連接器電腦上的原站視窗完成驗證。關閉或逾時後需手動重試。
 
 ## 使用與授權
 

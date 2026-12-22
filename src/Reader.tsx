@@ -219,7 +219,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     try{if(document.fullscreenElement)await document.exitFullscreen();else await root.current!.requestFullscreen()}
     catch{setNotice('此瀏覽器暫時不支援全螢幕。')}
   }
-  if(!data)return <div className="reader waiting"><Back go={exit} label="返回"/>{error?<Message retry={()=>setReload(n=>n+1)}>{error}</Message>:<Loading>正在載入漫畫頁面…</Loading>}</div>
+  if(!data)return <div className="reader waiting"><Back go={exit} label="返回"/>{error?<Message retry={()=>{setError('');setReload(n=>n+1)}}>{error}</Message>:<Loading>正在載入漫畫頁面…</Loading>}</div>
   const visible=(layout==='long'?data.pages:data.pages.slice(spread.first,spread.after))
     .map(p=>translatedPage(p,notesMode))
   const currentPage=data.pages[current]
