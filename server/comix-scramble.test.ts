@@ -3,7 +3,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { Store } from './db.js'
+import { Store, sourceImageIdentity } from './db.js'
+
+test('official host moves preserve saved reader hashes without merging different editions',()=>{
+  const key=(host:string,id=10)=>sourceImageIdentity('https://comix.'+host+'/title/ab12-test/'+id+'-chapter-1#page=1')
+  assert.equal(key('li'),key('ws'))
+  assert.equal(key('st'),key('ws'))
+  assert.notEqual(key('li',11),key('ws'))
+  assert.notEqual(key('li.example'),key('ws'))
+})
 
 test('scramble metadata invalidates a previously saved source and translation', () => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'transcomic-scramble-test-'))

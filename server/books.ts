@@ -123,7 +123,10 @@ export class Books {
   // Walk the source pages, including the four titles beyond the first
   // 24-card screen. search() shares both cached and in-flight user requests.
   async *searchPages(query:string,total:number,filters:Filters={}) {
-    let last=Math.min(1000,Math.ceil(total/28))
+    // Broad fuzzy matches can return the entire site. Never let one search
+    // evict the visible results and generate hundreds of background requests.
+    if(total>28*60)return
+    let last=Math.min(60,Math.ceil(total/28))
     for(let n=1;n<=last;n++){
       let page:Search
       try { page=await this.search(query,n,false,filters) }
@@ -134,7 +137,7 @@ export class Books {
       yield page.items
       if(page.cached)return
       if(page.meta.total || page.meta.lastPage || page.meta.hasNext){
-        last=Math.min(1000,Math.max(Math.ceil((page.meta.total??0)/28),page.meta.lastPage??0,n+Number(!!page.meta.hasNext)))
+        last=Math.min(60,Math.max(Math.ceil((page.meta.total??0)/28),page.meta.lastPage??0,n+Number(!!page.meta.hasNext)))
       }
     }
   }

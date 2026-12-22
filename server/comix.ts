@@ -1,7 +1,7 @@
 import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'patchright'
 import { filterKey, menus, parseFilters, parseTerms, ratingsFor, selectedTerms, termTypes, validTerm, isTermType, type TermLabels, type Filters, type Term, type TermType } from './filters.js'
 import { config } from './config.js'
-import { COMIX, allowedCover, browsePath, discoverFrom, parseChapter, parseSeries, parseShelf, preferredChapters, validChapter, validHid, type BookPage, type Discover, type SearchPage } from './catalog.js'
+import { COMIX, comixOrigin, comixOrigins, allowedCover, browsePath, discoverFrom, parseChapter, parseSeries, parseShelf, preferredChapters, validChapter, validHid, type BookPage, type Discover, type SearchPage } from './catalog.js'
 import type { SourceChapter, SourcePage, SourceSeries } from './types.js'
 
 export interface SourceImageRequest { chapterUrl?: string; pagePosition?: number; scramble?: boolean }
@@ -24,15 +24,56 @@ export function getComixStatus(): { blocked: boolean; message?: string } {
     : Date.now() < pauseUntil ? pauseReason : undefined
   return message ? { blocked: true, message } : { blocked: false }
 }
-function checkAccess() {
+const pauses = new Map<string,{until:number;message:string}>()
+function titleId(path:string) { return /^\/title\/([a-z0-9]{2,24})(?:-|\/|$)/.exec(path)?.[1] }
+function checkAccess(hid?:string) {
   const { blocked, message } = getComixStatus()
   if (blocked) throw new Error(message)
+  const pause=hid&&pauses.get(hid)
+  if(pause&&pause.until>Date.now())throw new Error(pause.message)
 }
-function denied(status: number) {
-  pauseUntil = Date.now() + 5 * 60_000
+function denied(status: number, hid?:string, headers:Record<string,string>={}) {
+  const now=Date.now(), retry=headers['retry-after']??''
+  const retryAt=/^\d+$/.test(retry)?now+Number(retry)*1000:Date.parse(retry)
+  const until=Math.max(now+5*60_000,Number.isFinite(retryAt)?retryAt:0)
+  if(status===403&&hid&&headers['cf-mitigated']!=='challenge'&&!retry){
+    const message='Comix 拒絕存取這套作品（403），請稍後再試或在原站確認存取權限。'
+    for(const [id,entry] of pauses)if(entry.until<=now)pauses.delete(id)
+    pauses.set(hid,{until,message})
+    return new Error(message)
+  }
+  pauseUntil = Math.max(pauseUntil,until)
   pauseReason = status === 429 ? 'Comix 請求次數已達上限，請稍後再試。' : 'Comix 暫時拒絕連線（403），請稍後再試或在原站確認存取權限'
   return new Error(pauseReason)
 }
+
+// Only transport failures and unavailable servers can use another official
+// origin. Never follow a refusal, challenge or rate limit to another domain.
+const offline = (e:unknown) => e instanceof Error && (e.name==='TimeoutError' ||
+  /(?:net::ERR_(?:NAME_NOT_RESOLVED|CONNECTION_(?:REFUSED|RESET|CLOSED|TIMED_OUT)|TIMED_OUT|NETWORK_CHANGED)|\b(?:ETIMEDOUT|ENOTFOUND|ECONNRESET|ECONNREFUSED|EAI_AGAIN)\b|Timeout \d+ms exceeded)/i.test(e.message))
+type EndpointResponse={status:()=>number;headers:()=>Record<string,string>;dispose?:()=>Promise<void>}
+export async function fromComix<T extends EndpointResponse>(path:string,request:(url:string)=>Promise<T|null>) {
+  const hid=titleId(path)
+  for(const origin of comixOrigins){
+    checkAccess(hid)
+    let response:T|null
+    try{response=await request(origin+path)}
+    catch(error){if(offline(error))continue;throw error}
+    if(!response)throw new Error(readError)
+    const status=response.status(),headers=response.headers?.()??{}
+    if(status===403||status===429||headers['cf-mitigated']==='challenge'){
+      await response.dispose?.()
+      throw denied(status===429?429:403,hid,headers)
+    }
+    if([500,502,503,504,520,521,522,523,524].includes(status)&&!headers['retry-after']){
+      await response.dispose?.()
+      continue
+    }
+    return response
+  }
+  throw new Error(readError)
+}
+const browsePage=(raw:string)=>comixOrigins.some(origin=>raw.startsWith(origin+'/browse'))
 
 export function isAllowedSourceUrl(raw: string): boolean {
   if (allowedCover(raw)) return true
@@ -68,8 +109,8 @@ function watchLabels(page:Page,filters:Filters,previous?:TermLabels){
   const ready=new Promise<void>(resolve=>{complete=resolve})
   const receive=async(r:Response)=>{
     const u=new URL(r.url()),type=u.searchParams.get('type')
-    if(u.origin!==COMIX||u.pathname!=='/api/v1/tags/by-ids'||!isTermType(type)||!selected[type].length)return
-    if(r.status()===403||r.status()===429){denied(r.status());complete();return}
+    if(!comixOrigin(u.origin)||u.pathname!=='/api/v1/tags/by-ids'||!isTermType(type)||!selected[type].length)return
+    if(r.status()===403||r.status()===429){denied(r.status(),undefined,r.headers?.());complete();return}
     if(!r.ok())return
     try {
       for(const row of parseTerms((await r.json())?.result)){
@@ -155,12 +196,12 @@ export class ComixClient implements ComicSource {
     return tab
   }
 
-  private withTab<T>(name: string, task: (tab: Tab) => Promise<T>): Promise<T> {
+  private withTab<T>(name: string, task: (tab: Tab) => Promise<T>, hid?:string): Promise<T> {
     const generation = this.generation
     const started = Date.now()
     const run = async (retry: boolean): Promise<T> => {
       if (generation !== this.generation) throw new Error('Comix 連線已關閉，請重試')
-      checkAccess()
+      checkAccess(hid)
       let tab = this.tabs.get(name)
       try {
         if (!tab || tab.page.isClosed() || !this.browser?.isConnected()) tab = await this.newTab(name)
@@ -190,11 +231,8 @@ export class ComixClient implements ComicSource {
   }
 
   private async navigate(page: Page, path: string) {
-    checkAccess()
-    const response = await page.goto(COMIX + path, { waitUntil: 'commit', timeout: 35_000 })
-    const status = response?.status()
-    if (status === 403 || status === 429) throw denied(status)
-    if (!response?.ok() || new URL(page.url()).origin !== COMIX) throw new Error('Comix 暫時無法提供此內容。')
+    const response = await fromComix(path,url=>page.goto(url,{waitUntil:'commit',timeout:12_000}))
+    if (!response.ok() || !comixOrigin(new URL(page.url()).origin)) throw new Error('Comix 暫時無法提供此內容。')
     await page.waitForSelector('body', { state: 'attached', timeout: 24_000 })
     const text = (await page.locator('body').innerText({ timeout: 4_000 }).catch(() => '')).slice(0, 280)
     if (/you (?:have been blocked|are unable to access)/i.test(text)) throw denied(403)
@@ -227,7 +265,7 @@ export class ComixClient implements ComicSource {
     return this.withTab('terms',async({page})=>{
       const previous=this.suggestions.get(key)
       if(previous)return previous
-      if(!page.url().startsWith(COMIX+'/browse'))await this.navigate(page,'/browse')
+      if(!browsePage(page.url()))await this.navigate(page,'/browse')
       const expand=page.getByRole('button',{name:/advanced filters/i})
       if(await expand.getAttribute('aria-expanded',{timeout:10000})!=='true')await expand.click()
       const label={author:'AUTHORS',artist:'ARTISTS',tag:'GENRES'}[type]
@@ -237,11 +275,11 @@ export class ComixClient implements ComicSource {
       const field=page.getByPlaceholder(type==='tag'?'Type to add a tag, press Enter…':'Type to search '+type+'s…')
       const pending=page.waitForResponse(r=>{
         const u=new URL(r.url())
-        return u.origin===COMIX&&u.pathname==='/api/v1/tags/search'&&u.searchParams.get('type')===type&&u.searchParams.get('q')?.toLowerCase()===q
+        return comixOrigin(u.origin)&&u.pathname==='/api/v1/tags/search'&&u.searchParams.get('type')===type&&u.searchParams.get('q')?.toLowerCase()===q
       },{timeout:9000}).catch(()=>null)
       await field.fill(q,{timeout:4000})
       const response=await pending
-      if(response?.status()===403||response?.status()===429)throw denied(response.status())
+      if(response?.status()===403||response?.status()===429)throw denied(response.status(),undefined,response.headers?.())
       if(!response?.ok())throw Error(readError)
       // Dismiss the floating menu before opening another field. The tag
       // panel can otherwise cover the author and artist triggers.
@@ -261,9 +299,9 @@ export class ComixClient implements ComicSource {
       // constructs its requests, and authentication challenges are terminal.
       const payload = page.waitForResponse(r => {
         const url = new URL(r.url())
-        return url.origin === COMIX && url.pathname === '/api/v1/manga' && r.request().method() === 'GET'
+        return comixOrigin(url.origin) && url.pathname === '/api/v1/manga' && r.request().method() === 'GET'
       }, { timeout: 45_000 }).then(async r => {
-        if (r.status() === 403 || r.status() === 429) throw denied(r.status())
+        if (r.status() === 403 || r.status() === 429) throw denied(r.status(),undefined,r.headers?.())
         const data = await r.json()
         if (!r.ok() || !Array.isArray(data?.result?.items)) throw new Error(readError)
         return data.result
@@ -297,12 +335,12 @@ export class ComixClient implements ComicSource {
         const status=response.status()
         if(status!==403&&status!==429)return
         const url=new URL(response.url())
-        if(url.origin===COMIX&&url.pathname==='/api/v1/manga/'+hid+'/chapters')refuse(denied(status))
+        if(comixOrigin(url.origin)&&url.pathname==='/api/v1/manga/'+hid+'/chapters')refuse(denied(status,hid,response.headers?.()))
       }
       page.on('response',check)
       try { return await Promise.race([rejection,this.readBook(page,hid,requested,query)]) }
       finally { page.off('response',check) }
-    })
+    },hid)
   }
 
   private async readBook(page:Page,hid:string,requested:number,query:string):Promise<BookPage>{
@@ -385,6 +423,7 @@ export class ComixClient implements ComicSource {
 
   private async openReader(tab: Tab, path: string, id?: number) {
     if (!validChapter(path, id)) throw new Error('章節來源路徑無效')
+    checkAccess(titleId(path))
     const { page, images } = tab
     if (new URL(page.url()).pathname !== path || !await page.locator('.rpage-page').count()) {
       images.clear()
@@ -403,7 +442,7 @@ export class ComixClient implements ComicSource {
       }))
       if (!rows.length || rows.length > 1000 || rows.some((row, i) => i + 1 !== row.position || !(row.width > 0 && row.height > 0))) throw new Error('章節頁數或尺寸不完整，請重試。')
       return rows.map(row => ({ width: row.width!, height: row.height!, url: COMIX + chapter.url + '#page=' + row.position, scramble: false }))
-    })
+    },titleId(chapter.url))
   }
 
   async downloadSource(rawUrl: string, request: SourceImageRequest = {}): Promise<SourceImage> {
@@ -433,7 +472,7 @@ export class ComixClient implements ComicSource {
         const png = await container.locator('canvas').evaluate(c => (c as HTMLCanvasElement).toDataURL('image/png'))
         if (png.length > 34_000_000 || !png.startsWith('data:image/png;base64,')) throw new Error('圖片資料無效')
         return { body: Buffer.from(png.slice(22), 'base64'), contentType: 'image/png' }
-      })
+      },titleId(request.chapterUrl))
     }
     if (!isAllowedSourceUrl(rawUrl)) throw new Error('圖片來源網域不受信任')
     return this.readImage(rawUrl).catch(e => { throw sourceError(e) })
@@ -441,7 +480,9 @@ export class ComixClient implements ComicSource {
 
   private async readImage(url: string): Promise<SourceImage> {
     const ctx = await this.ready()
-    const response = await ctx.request.get(url, { timeout: 35_000, maxRedirects: 0 })
+    const response = allowedCover(url)
+      ? await fromComix(new URL(url).pathname,src=>ctx.request.get(src,{timeout:10_000,maxRedirects:0}))
+      : await ctx.request.get(url, { timeout: 35_000, maxRedirects: 0 })
     try {
       if (!response.ok() || Number(response.headers()['content-length']) > 24 * 1024 * 1024) throw new Error('圖片暫時未能載入')
       const contentType = imageType(response.headers()['content-type'] ?? '')

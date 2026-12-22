@@ -152,7 +152,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
     setPicked(prev=>{const next=new Set(prev);if(next.has(c.id))next.delete(c.id);else next.add(c.id);return next})
   }
   return <>
-    <div className="detail-back"><Back go={back} label={relativeLabel(route)}/>{(book||error)&&<a className="source-link" href={'https://comix.ws/title/'+hid} target="_blank" rel="noreferrer">Comix <ExternalLink/></a>}</div>
+    <div className="detail-back"><Back go={back} label={relativeLabel(route)}/>{(book||error)&&<a className="source-link" href={'https://comix.li/title/'+hid} target="_blank" rel="noreferrer">Comix <ExternalLink/></a>}</div>
     {title && <div className="detail">
       <Cover backdrop title={title} url={d?.poster?.large??s?.poster_url??d?.poster?.medium??preview?.url}
         alternate={d?.poster?.medium??preview?.url??s?.poster_url} thumbnail={preview?.url} eager/>

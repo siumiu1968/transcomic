@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test, { after, before } from 'node:test'
 import { chromium, type Browser, type Response } from 'patchright'
-import { ComixClient, getComixStatus } from './comix.js'
+import { ComixClient, fromComix, getComixStatus } from './comix.js'
 
 const originalAccessBlock = process.env.COMIX_ACCESS_BLOCKED
 before(() => { delete process.env.COMIX_ACCESS_BLOCKED })
@@ -19,7 +19,7 @@ function browserStub(options: { bootstrap?: () => Promise<void>; close?: () => P
   const page = {
     isClosed: () => closed,
     goto: async () => ({ status: () => options.status ?? 200, ok: () => true }),
-    url: () => 'https://comix.ws/browse',
+    url: () => 'https://comix.li/browse',
     on: (event:string,cb:(r:Response)=>void) => { if(event==='response')response=cb },
     off: (event:string,cb:(r:Response)=>void) => { if(event==='response'&&response===cb)response=undefined },
     close: async () => { closed = true },
@@ -27,11 +27,11 @@ function browserStub(options: { bootstrap?: () => Promise<void>; close?: () => P
     locator: () => ({ innerText: async () => options.body ?? '' }),
     waitForSelector: async () => {
       mounted += 1
-      if(options.chapterStatus)response?.({status:()=>options.chapterStatus,url:()=>'https://comix.ws/api/v1/manga/ab12/chapters?page=1'} as Response)
+      if(options.chapterStatus)response?.({status:()=>options.chapterStatus,url:()=>'https://comix.li/api/v1/manga/ab12/chapters?page=1'} as Response)
       if(options.selected)setImmediate(()=>{
         for(const [type,id,label] of [['author',125,'Ada'],['artist',516,'Jin'],['tag',12000,'Royalty']]){
           response?.({
-            url:()=>`https://comix.ws/api/v1/tags/by-ids?type=${type}`,ok:()=>true,status:()=>200,
+            url:()=>`https://comix.li/api/v1/tags/by-ids?type=${type}`,ok:()=>true,status:()=>200,
             json:async()=>({result:[{id,label},{id:888,label:'Ignore an unrelated item'}]}),
           } as Response)
         }
@@ -196,6 +196,63 @@ test('a verification page fails immediately without permanently blocking a later
   } finally {
     await client.close()
   }
+})
+
+test('official mirrors preserve path and query through a connection error and a temporary outage',async()=>{
+  const calls:string[]=[]
+  let disposed=0
+  const path='/browse?q=a%20b&page=2'
+  const response=await fromComix(path,async url=>{
+    calls.push(url)
+    if(calls.length===1)throw new Error('net::ERR_NAME_NOT_RESOLVED')
+    return {status:()=>url.includes('.st/')?503:200,headers:()=>({}),dispose:async()=>{disposed++}}
+  })
+  assert.equal(response.status(),200)
+  assert.equal(disposed,1)
+  assert.deepEqual(calls,['li','st','ws'].map(tld=>'https://comix.'+tld+path))
+})
+test('a title refusal never switches mirrors and pauses only the same title across clients',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2018,0,1)})
+  const calls:string[]=[]
+  const request=async(url:string)=>{calls.push(url);return {status:()=>403,headers:()=>({})}}
+  await assert.rejects(fromComix('/title/ab12-harbour',request),/403/)
+  await assert.rejects(fromComix('/title/ab12/111-chapter-1',request),/403/)
+  assert.equal(calls.length,1)
+  assert.equal(getComixStatus().blocked,false)
+  await fromComix('/title/cd34',async url=>{calls.push(url);return {status:()=>200,headers:()=>({})}})
+  assert.equal(calls.length,2)
+  t.mock.timers.tick(300_001)
+  await assert.rejects(fromComix('/title/ab12',request),/403/)
+  assert.equal(calls.length,3)
+})
+test('a refused chapter API stops the title while other searches remain available',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2019,0,1)})
+  const denied=browserStub({chapterStatus:403}),normal=browserStub()
+  let launches=0
+  t.mock.method(chromium,'launch',async()=>++launches===1?denied.browser:normal.browser)
+  const client=new ComixClient()
+  try{
+    await assert.rejects(client.book('ab12'),/403/)
+    await assert.rejects(client.book('ab12',2),/403/)
+    assert.equal(launches,1)
+    assert.deepEqual(await client.search('comic'),normal.result)
+    assert.equal(launches,2)
+  }finally{await client.close()}
+})
+test('verification and rate limits do not fail over and respect retry-after',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2019,4,1)})
+  let calls=0
+  for(const status of [403,429]){
+    await assert.rejects(fromComix('/title/ef34',async()=>{
+      calls++
+      return {status:()=>status,headers:()=>({'retry-after':'900','cf-mitigated':status===403?'challenge':''})}
+    }),/403|已達上限/)
+    t.mock.timers.tick(300_001)
+    assert.equal(getComixStatus().blocked,true)
+    t.mock.timers.tick(600_000)
+    assert.equal(getComixStatus().blocked,false)
+  }
+  assert.equal(calls,2)
 })
 
 test('a refused chapter list interrupts the DOM wait even when the detail page loaded',async context=>{

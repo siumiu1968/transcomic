@@ -1,7 +1,10 @@
 import { menus, parseFilters, ratingsFor, type Filters, type TermLabels } from './filters.js'
 import type { SourceChapter, SourceSeries } from './types.js'
 
-export const COMIX = 'https://comix.ws'
+export const COMIX = 'https://comix.li'
+export const comixOrigins = [COMIX,'https://comix.st','https://comix.ws'] as const
+export const comixOrigin = (origin:string) => comixOrigins.some(base=>base===origin)
+export const comixTitle = (url:string) => comixOrigins.some(base=>url.startsWith(base+'/title/'))
 export const validHid = (id: string) => /^[a-z0-9]{2,24}$/.test(id)
 export const validChapter = (link: string, chapterId?: number, hid?: string) => {
   const match = /^\/title\/([a-z0-9]{2,24})(?:-[\p{L}\p{N}_%.~-]+)?\/(\d+)(?:-chapter-[\d.-]+)?$/u.exec(link)
@@ -16,7 +19,7 @@ export const legacyCover = (raw: string) =>
 export function allowedCover(raw: string): boolean {
   try {
     const u = new URL(raw)
-    return u.origin === COMIX && !u.username && !u.password && !u.search && !u.hash &&
+    return comixOrigin(u.origin) && !u.username && !u.password && !u.search && !u.hash &&
       /^\/images\/covers\/[a-f0-9]{2}\/[a-f0-9]{2}\/[a-f0-9]{16,80}(?:@\d{2,4})?\.(?:jpe?g|webp|png|avif)$/i.test(u.pathname)
   } catch { return false }
 }
@@ -27,7 +30,7 @@ function cover(value: unknown) {
   if (typeof value !== 'string') return undefined
   try {
     const url = new URL(value, COMIX).href
-    if (allowedCover(url)) return url
+    if (allowedCover(url)) return COMIX+new URL(url).pathname
   } catch { /* No usable cover. */ }
   return undefined
 }

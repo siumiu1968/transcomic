@@ -61,7 +61,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T
 }
 
-export const sourceImage = (url?: string) => url && (url.startsWith('https://comix.ws/images/covers/') || url.startsWith('https://static.comix.to/')) ? base + '/source-image?url=' + encodeURIComponent(url) : ''
+export const sourceImage = (url?: string) => url && (/^https:\/\/comix\.(?:li|st|ws)\/images\/covers\//.test(url) || url.startsWith('https://static.comix.to/')) ? base + '/source-image?url=' + encodeURIComponent(url) : ''
 export function parseRoute(): Route {
   const p = new URL(location.href).searchParams
   const area = p.get('view')
