@@ -1,5 +1,7 @@
 /* The reading view has its own controls. Keep the app dock in the catalogue. */
 .tc.android{
+  /* A keyboard dismissal may leave WebView's tap tint on the page underneath. */
+  -webkit-tap-highlight-color:transparent;
   --inset:max(clamp(16px,3.5vw,48px),env(safe-area-inset-left),env(safe-area-inset-right));
   --dock-height:72px;
   --dock-bottom:calc(12px + env(safe-area-inset-bottom));
