@@ -42,7 +42,7 @@ function failed(response: Response, code: unknown) {
 
 const tokens = (n:unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined
 
-export async function editImage(sheet: Pick<PremiumSheet,'model'|'width'|'height'|'prompt'>, source: Buffer, key: string, request = fetch, quality:'high'|'medium'='high'): Promise<ImageResult> {
+export async function editImage(sheet: Pick<PremiumSheet,'model'|'width'|'height'|'prompt'>, source: Buffer, key: string, request = fetch): Promise<ImageResult> {
   if (!key || sheet.model !== imageModel || !validImageSize(sheet.width,sheet.height) || source.length > 32 * 1024 * 1024) {
     throw new PremiumInputError('圖片或模型設定不符。')
   }
@@ -51,7 +51,7 @@ export async function editImage(sheet: Pick<PremiumSheet,'model'|'width'|'height
   form.set('image', new Blob([new Uint8Array(source)], {type:'image/png'}),'pages.png')
   form.set('prompt',sheet.prompt)
   form.set('size',sheet.width+'x'+sheet.height)
-  form.set('quality',quality)
+  form.set('quality','high')
   form.set('complexity','high')
   form.set('output_format','png')
   form.set('n','1')
