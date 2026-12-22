@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 
-interface Progress { pages: number[]; chapterPages?: Record<number,number[]>; lastPage: number; sourceCount: number; refreshed: number; official: Record<string, boolean> }
+interface Progress { imported?:boolean; groups?:Record<number,string>; pages: number[]; chapterPages?: Record<number,number[]>; lastPage: number; sourceCount: number; refreshed: number; official: Record<string, boolean> }
 type Entry = { saved: number; catalogue: string; details: string }
 export type Shelf = Discover & { updated: number; cached?: boolean }
 export type Search = SearchPage & { cached?: boolean; updated?: number }
@@ -193,15 +193,17 @@ export class Books {
     const row = this.store.getSeries(hid)
     if (!row) return
     const { progress, details, saved } = this.state(hid)
-    const chapters = dedupRows(this.store.listChapters(hid), progress.official)
+    // Keep all releases addressable. Existing readers and whole-book jobs still get one per number.
+    const editions = this.store.listChapters(hid).map(c=>({...c,group:progress.groups?.[c.id]}))
+    const chapters = dedupRows(editions, progress.official)
     const series = { ...row, chapter_count: chapters.length, translated_count: chapters.filter(c => c.status === 'completed').length }
     const { pages, lastPage, refreshed } = progress
     const complete = lastPage > 0 && pages.length === lastPage && pages.every((page,i) => page === i+1)
     const chapterPages=complete?undefined:progress.chapterPages??{}
-    return { series, chapters, chapterPages, details, saved, complete, lastPage, loadedPages: pages.length, nextPage: complete ? null : pages.findIndex((n,i) => n !== i+1) === -1 ? pages.length+1 : pages.findIndex((n,i) => n !== i+1)+1, refreshed }
+    return { series, chapters, editions, chapterPages, details, saved, imported:!!progress.imported, complete, lastPage, loadedPages: pages.length, nextPage: complete ? null : pages.findIndex((n,i) => n !== i+1) === -1 ? pages.length+1 : pages.findIndex((n,i) => n !== i+1)+1, refreshed }
   }
 
-  record(data: BookPage, query = '') {
+  record(data: BookPage, query = '', imported = false) {
     const { series, page, lastPage, sourceCount } = data
     const hid = series.hid
     if (!validHid(hid) || data.chapters.some(c => !validChapter(c.url, c.id, hid))) throw new Error('章節連結不屬於此作品。')
@@ -209,6 +211,7 @@ export class Books {
     const chapters = preferredChapters(data.chapters)
     if (!query) {
       if (progress.sourceCount !== sourceCount || progress.lastPage !== lastPage ||
+          !progress.groups && data.chapters.some(c=>c.group) && progress.pages.length ||
           page===1 && progress.chapterPages?.[1] && progress.chapterPages[1][0]!==chapters[0]?.number) {
         progress.pages = []
         progress.chapterPages = {}
@@ -220,6 +223,7 @@ export class Books {
       progress.lastPage = lastPage
       progress.pages = [...new Set([...progress.pages, page])].sort((a,b) => a-b)
       if (page === 1) {
+        progress.imported = imported
         progress.refreshed = Date.now()
         // Keep the Start reading shortcut available without claiming the
         // source's first chapter was part of the newest page.
@@ -229,14 +233,16 @@ export class Books {
         }
       }
     }
-    for (const c of chapters) {
+    const releases=[...new Map([...chapters,...data.chapters].map(c=>[c.id,c])).values()]
+    for (const c of releases) {
+      if(c.group)(progress.groups??={})[c.id]=c.group
       if (c.isOfficial) progress.official[c.id] = true
       const stored = this.store.getChapter(c.id)
       if (stored && stored.series_hid !== hid) throw new Error('章節與書庫資料不一致。')
       if (stored && !c.name) c.name = stored.name
     }
     this.store.upsertSeries(series)
-    this.store.upsertChapters(hid, chapters, false)
+    this.store.upsertChapters(hid, releases, false)
     this.store.db.prepare(`INSERT INTO book_state(hid,saved,details,catalogue) VALUES(?,?,?,?)
       ON CONFLICT(hid) DO UPDATE SET details=excluded.details,catalogue=excluded.catalogue`).run(hid,Number(saved),JSON.stringify(series),JSON.stringify(progress))
     return this.info(hid)!

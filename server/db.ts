@@ -265,8 +265,8 @@ export class Store {
   listSeries(): SeriesRow[] {
     return this.db.prepare(`
       SELECT s.*,
-        COUNT(c.id) AS chapter_count,
-        COALESCE(SUM(CASE WHEN c.status='completed' THEN 1 ELSE 0 END), 0) AS translated_count
+        COUNT(DISTINCT c.number) AS chapter_count,
+        COUNT(DISTINCT CASE WHEN c.status='completed' THEN c.number END) AS translated_count
       FROM series s LEFT JOIN chapters c ON c.series_hid=s.hid
       LEFT JOIN book_state b ON b.hid=s.hid
       WHERE COALESCE(b.saved,1)=1
@@ -277,8 +277,8 @@ export class Store {
   getSeries(hid: string): SeriesRow | undefined {
     return this.db.prepare(`
       SELECT s.*,
-        COUNT(c.id) AS chapter_count,
-        COALESCE(SUM(CASE WHEN c.status='completed' THEN 1 ELSE 0 END), 0) AS translated_count
+        COUNT(DISTINCT c.number) AS chapter_count,
+        COUNT(DISTINCT CASE WHEN c.status='completed' THEN c.number END) AS translated_count
       FROM series s LEFT JOIN chapters c ON c.series_hid=s.hid
       WHERE s.hid=? GROUP BY s.hid
     `).get(hid) as unknown as SeriesRow | undefined

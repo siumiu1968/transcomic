@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Book, Chapter } from './types'
-import { chapterBatch, chapterList, eligibleSelection, filterChapters, moreChapters } from './workbench'
+import { batchChapters, releaseGroups, readingSequence, editionRows, chapterBatch, chapterList, eligibleSelection, filterChapters, moreChapters } from './workbench'
 
 function chapter(id: number, status: Chapter['status'], name = '', number = id): Chapter {
   return {
@@ -15,6 +15,22 @@ function chapter(id: number, status: Chapter['status'], name = '', number = id):
     updated_at: '2026-09-30T00:00:00.000Z',
   }
 }
+
+test('source filtering preserves distinct release IDs for searches, selections and adjacent chapters',()=>{
+  const edition=(id:number,number:number,group:string)=>({...chapter(id,id===5?'completed':'ready','',number),group})
+  const editions=[edition(8,2,'South'),edition(7,2,'North'),edition(6,1,'South'),edition(5,1,'North'),edition(4,1,'North')]
+  const book={chapters:[editions[0],editions[3]],editions,complete:true} as Book
+  assert.deepEqual(releaseGroups(book),['North','South'])
+  assert.equal(chapterList(book,false,'all','').matching.length,5)
+  assert.deepEqual(chapterList(book,true,'all','','South').matching.map(c=>c.id),[6,8])
+  assert.deepEqual(chapterList(book,true,'completed','1','North').matching.map(c=>c.id),[5])
+  assert.deepEqual(eligibleSelection(editionRows(book,'South'),new Set([5,6])).map(c=>c.id),[6])
+  assert.deepEqual(batchChapters(book,'').map(c=>c.id),[8,5])
+  assert.deepEqual(batchChapters({...book,editions:[...editions].reverse()},'North').map(c=>c.id),[5,7])
+  assert.deepEqual(readingSequence(book,4).map(c=>c.id),[7,4])
+  assert.deepEqual(readingSequence(book,8).map(c=>c.id),[8,6])
+  assert.deepEqual(editionRows({chapters:book.chapters} as Book),book.chapters)
+})
 
 test('switching books cannot submit chapter IDs retained from the previous book', () => {
   const activeChapters = [chapter(201, 'ready'), chapter(202, 'completed')]

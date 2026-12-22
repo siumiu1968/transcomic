@@ -32,6 +32,7 @@ export interface SearchSeries extends Localizable {
 }
 
 export interface Chapter {
+  group?: string
   id: number
   series_hid: string
   number: number
@@ -49,6 +50,7 @@ export interface Chapter {
 export interface Book {
   series: Series
   chapters: Chapter[]
+  editions?: Chapter[]
   details: Partial<SearchSeries>
   saved: boolean
   complete: boolean
@@ -56,6 +58,7 @@ export interface Book {
   nextPage: number | null
   chapterPages?: Record<number,number[]>
   loadedPages: number
+  imported?: boolean
   refreshed: number
 }
 export interface Job {

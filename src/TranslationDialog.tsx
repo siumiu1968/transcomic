@@ -10,6 +10,7 @@ interface Props {
   name:string
   chapters:Chapter[]
   whole?:Book
+  group?:string
   status?:Status
   update?:(book:Book)=>void
   openImages?:()=>void
@@ -17,7 +18,7 @@ interface Props {
   done:(message:string)=>void
 }
 
-export function TranslationDialog({title,name,chapters,whole,status,update,openImages,close,done}:Props){
+export function TranslationDialog({title,name,chapters,whole,group,status,update,openImages,close,done}:Props){
   const [redo,setRedo]=useState(false)
   const [busy,setBusy]=useState(false)
   const [loading,setLoading]=useState(false)
@@ -54,7 +55,7 @@ export function TranslationDialog({title,name,chapters,whole,status,update,openI
         return
       }
       setBusy(true)
-      const scope={wholeSeries:whole?.series.hid,chapterIds:chapters.map(c=>c.id)}
+      const scope={wholeSeries:group?undefined:whole?.series.hid,chapterIds:chapters.map(c=>c.id)}
       const {jobs,reused,joined}=await api<{jobs:unknown[];reused:number[];joined:number[]}>('/premium/batch',{
         method:'POST',body:JSON.stringify({...scope,language:'zh-Hant',retranslate,reuseOnly}),
       })
@@ -67,7 +68,7 @@ export function TranslationDialog({title,name,chapters,whole,status,update,openI
   const single=!whole&&chapters.length===1?chapters[0]:undefined
   return <Dialog title={title} close={close} busy={busy} className="translation">
     <h3>{name}</h3>
-    <p>{missing?'載入完整目錄後，可確認話數及譯文。':single?'第 '+single.number+' 話'+(single.page_count?' · '+single.page_count+' 頁':''):'已選 '+chapters.length+' 話'}</p>
+    <p>{missing?'載入完整目錄後，可確認話數及譯文。':single?'第 '+single.number+' 話'+(single.group&&!group?' · '+single.group:'')+(single.page_count?' · '+single.page_count+' 頁':''):'已選 '+chapters.length+' 話'}</p>
     <div className="form-row"><strong>GPT 圖片翻譯</strong><span>繁體中文</span></div>
     {!missing&&hasPages&&<label className="redo-option">
       <input type="checkbox" checked={redo} disabled={busy||!!active} onChange={e=>{setRedo(e.target.checked);setError('')}}/>

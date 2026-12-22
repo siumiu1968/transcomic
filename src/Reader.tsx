@@ -1,3 +1,5 @@
+import { readingSequence } from './workbench'
+import { ChromeImport } from './ChromeImport'
 import { PageDirectory } from './PageDirectory'
 import { captureAnchor, readingWindow, restoreAnchor, translatedPage, type Anchor, type NotesMode } from './reading'
 import { GlassSelect } from './GlassSelect'
@@ -14,7 +16,7 @@ type Layout = 'long' | 'single' | 'double'
 type Modal = '' | 'settings' | 'index' | 'studio' | 'translation'
 const modes=[['long','長條',GalleryVerticalEnd],['single','單頁',BookOpen],['double','雙頁',Columns2]] as const
 
-function PageImage({page,translated,enabled,advance,onRead}:{page:ReaderPage;translated:boolean;enabled:boolean;advance?:()=>void;onRead?:()=>void}) {
+function PageImage({page,translated,enabled,advance,onRead,onMissing}:{onMissing:()=>void;page:ReaderPage;translated:boolean;enabled:boolean;advance?:()=>void;onRead?:()=>void}) {
   const [retry,setRetry]=useState(0)
   const [state,setState]=useState('loading')
   const show=translated && !!page.translatedUrl
@@ -25,7 +27,7 @@ function PageImage({page,translated,enabled,advance,onRead}:{page:ReaderPage;tra
   const ratio=(page.width||2)+' / '+(page.height||3)
   return <figure className={'page '+state+(caption?' annotated':'')} data-index={page.position-1} style={{'--ratio':ratio} as CSSProperties}>
     {start && <img src={url+(retry?(url.includes('?')?'&':'?')+'retry='+retry:'')} alt={'第 '+page.position+' 頁'+(show?'譯文':'原文')} width={page.width||undefined} height={page.height||undefined} decoding="async" draggable="false"
-      onLoad={()=>{setState('ready');onRead?.()}} onError={()=>setState('error')} onClick={advance}/>}
+      onLoad={()=>{setState('ready');onRead?.()}} onError={()=>{setState('error');if(!show&&url.includes('/source-image?'))onMissing()}} onClick={advance}/>}
     {state==='loading' && enabled && <div className="page-state"><LoaderCircle className="spin"/>第 {page.position} 頁</div>}
     {state==='error' && <div className="page-state" role="status"><ImageOff/><span>第 {page.position} 頁未能載入</span><button className="secondary" onClick={()=>{setState('loading');setRetry(Date.now())}}>重試</button></div>}
     {caption&&<figcaption className="page-notes">
@@ -41,6 +43,8 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const [book,setBook]=useState<Book>()
   const [error,setError]=useState('')
   const [reload,setReload]=useState(0)
+  const [imageFailure,setImageFailure]=useState(false)
+  const [retryImage,setRetryImage]=useState(0)
   const [layout,setLayout]=useState<Layout>(()=>readLocal<Layout>('layout','long'))
   const [rtl,setRtl]=useState(()=>readLocal('rtl',true))
   const [translated,setTranslated]=useState(()=>readLocal('translated',true))
@@ -70,12 +74,14 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     setTranslated(true);writeLocal('translated',true)
     jump(page-1)
   }
-  const idx=book?.chapters.findIndex(c=>c.id===chapterId)??-1
+  const sequence=book?readingSequence(book,chapterId):[]
+  const idx=sequence.findIndex(c=>c.id===chapterId)
+  const group=sequence[idx]?.group
   // A partial catalogue may contain only the first and latest chapters.
   const adjacent=(offset:number)=>{
     if(!book||idx<0)return
-    const item=book.chapters[idx+offset]
-    if(item&&(book.complete||Math.abs(item.number-book.chapters[idx].number)<=1))return item
+    const item=sequence[idx+offset]
+    if(item&&(book.complete||Math.abs(item.number-sequence[idx].number)<=1))return item
   }
   const next=adjacent(-1)
   const previous=adjacent(1)
@@ -219,7 +225,13 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     try{if(document.fullscreenElement)await document.exitFullscreen();else await root.current!.requestFullscreen()}
     catch{setNotice('此瀏覽器暫時不支援全螢幕。')}
   }
-  if(!data)return <div className="reader waiting"><Back go={exit} label="返回"/>{error?<Message retry={()=>{setError('');setReload(n=>n+1)}}>{error}</Message>:<Loading>正在載入漫畫頁面…</Loading>}</div>
+  const retrySource=()=>{setError('');setImageFailure(false);setReload(n=>n+1);setRetryImage(n=>n+1)}
+  if(!data)return <div className="reader waiting"><Back go={exit} label="返回"/>
+    {error?status?.premium.allowed&&/Comix|章節未有可用圖片/.test(error)&&!error.includes('次數已達上限')
+      ?<ChromeImport message={error} chapter={chapterId} retry={retrySource}/>
+      :<Message retry={retrySource}>{error}</Message>
+      :<Loading>正在載入漫畫頁面…</Loading>}
+  </div>
   const visible=(layout==='long'?data.pages:data.pages.slice(spread.first,spread.after))
     .map(p=>translatedPage(p,notesMode))
   const currentPage=data.pages[current]
@@ -230,7 +242,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
   const zoomer=<div className="zoom"><IconButton label="縮小" disabled={zoom<=.6} onClick={()=>setZoom(z=>Math.max(.6,z-.15))}><ZoomOut/></IconButton><button className="zoom-value" aria-label="重設縮放" onClick={()=>setZoom(1)}>{Math.round(zoom*100)}%</button><IconButton label="放大" disabled={zoom>=2} onClick={()=>setZoom(z=>Math.min(2,z+.15))}><ZoomIn/></IconButton></div>
   return <div ref={root} className={'reader'+(clean?' immersive':'')}>
     {!clean&&<header className="reader-header">
-      <div className="reader-title"><IconButton label="返回" onClick={exit}><ArrowLeft/></IconButton><button onClick={()=>go({...route,read:undefined,book:data.series.hid})}><b>{name}</b><span>第 {data.chapter.number} 話</span></button></div>
+      <div className="reader-title"><IconButton label="返回" onClick={exit}><ArrowLeft/></IconButton><button onClick={()=>go({...route,read:undefined,book:data.series.hid})}><b>{name}</b><span>第 {data.chapter.number} 話{group&&' · '+group}</span></button></div>
       <div className="wide-tools">{switcher}{zoomer}</div>
       <div className="read-actions">{status?.premium.allowed&&<button className="language" aria-pressed={showTranslation} onClick={translateToggle} title={showTranslation?'關閉譯文':any?'顯示譯文':'翻譯這一話'}><Languages/>{translationLabel}</button>}
         {status?.premium.allowed&&any&&<IconButton label="圖片翻譯" onClick={imageDialog}><ImageIcon/></IconButton>}
@@ -271,7 +283,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
           else setClean(v=>!v)
         },245)}
       }}>
-      <div className={'paper '+(layout==='double'&&rtl?'rtl':'')}>{visible.map(p=><PageImage key={p.position+'-'+(showTranslation?p.translatedUrl:'original')+'-'+(layout!=='long'||Math.abs(p.position-current-1)<=1)} page={p} enabled={Math.abs(p.position-current-1)<=1 || layout!=='long'} translated={showTranslation} onRead={()=>setReady(v=>v.has(p.position)?v:new Set([...v,p.position]))}/>)}</div>
+      <div className={'paper '+(layout==='double'&&rtl?'rtl':'')}>{visible.map(p=><PageImage onMissing={()=>setImageFailure(true)} key={retryImage+'-'+p.position+'-'+(showTranslation?p.translatedUrl:'original')+'-'+(layout!=='long'||Math.abs(p.position-current-1)<=1)} page={p} enabled={Math.abs(p.position-current-1)<=1 || layout!=='long'} translated={showTranslation} onRead={()=>setReady(v=>v.has(p.position)?v:new Set([...v,p.position]))}/>)}</div>
       {layout==='long'&&<div className="end"><span>第 {data.chapter.number} 話完</span>{next?<button className="primary" onClick={()=>openChapter(next.id)}>第 {next.number} 話</button>:<button className="secondary" onClick={exit}>返回目錄</button>}</div>}
     </div>
     {!clean&&<nav aria-label="閱讀進度" className="reader-footer">
@@ -281,6 +293,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
       <button className="page-counter" onClick={()=>setModal('index')}>{spread.after-spread.first>1?(spread.first+1)+'–'+spread.after:current+1} / {pageCount}</button>
       <IconButton label={atEnd&&next?'下一話':'下一頁'} disabled={atEnd&&!next} onClick={()=>move(1)}><ChevronRight/></IconButton>
     </nav>}
+    {imageFailure&&status?.premium.allowed&&<div className="reader-import"><ChromeImport chapter={chapterId} retry={retrySource} message="Comix 圖片未能載入。"/></div>}
     {notice&&<div role="status" className="toast">{notice}</div>}
     {modal==='index'&&<PageDirectory id={chapterId} pages={data.pages} current={current} jump={jump} close={()=>setModal('')}/>}
     {modal==='settings'&&<Dialog title="閱讀設定" close={()=>setModal('')}>
@@ -295,6 +308,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
         <option value="show">全部顯示</option>
         <option value="hide">全部隱藏</option>
       </GlassSelect></div>}
+      {status?.premium.allowed&&!imageFailure&&<ChromeImport chapter={chapterId} retry={()=>{setModal('');retrySource()}} message=""/>}
       <div className="sheet-actions"><button className="secondary" onClick={()=>{setReload(v=>v+1);setModal('')}}>更新譯文</button>
         {status?.premium.allowed&&<button className="secondary" onClick={imageDialog}>圖片翻譯</button>}
         <button className="secondary" onClick={()=>{setClean(true);setModal('')}}>隱藏工具列</button></div>
@@ -302,7 +316,7 @@ export function Reader({chapterId,go,route,status,refresh}:Props) {
     </Dialog>}
     {modal==='studio'&&status?.premium.allowed&&<Studio data={data} current={current} refresh={refresh} viewImage={viewImage} close={()=>setModal('')}/>}
     {modal==='translation'&&status?.premium.allowed&&<TranslationDialog title="翻譯這一話" name={name||data.series.title}
-      chapters={[data.chapter]} status={status} close={()=>setModal('')} openImages={()=>setModal('studio')}
+      chapters={[{...data.chapter,group}]} status={status} close={()=>setModal('')} openImages={()=>setModal('studio')}
       done={message=>{
         setTranslated(true);writeLocal('translated',true);setModal('')
         refresh();setReload(n=>n+1);setNotice(message)

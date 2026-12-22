@@ -6,6 +6,8 @@ import { ComixClient, getComixStatus } from './comix.js'
 import { LinkedSource, publicVerification } from './bridge.js'
 import { accountId, Accounts, type Shelf } from './accounts.js'
 import { Books } from './books.js'
+import { ChapterImport, checkedCatalogue, ImportError, maxPage } from './chrome-import.js'
+import type { SourceSeries } from './types.js'
 import { ChineseBooks } from './chinese-books.js'
 import { isTermType, parseFilters, validTerm, type Filters } from './filters.js'
 import { validHid } from './catalog.js'
@@ -29,19 +31,21 @@ const books = new Books(store, comix, config.dataDir)
 const chinese = new ChineseBooks(store)
 function libraryCard(s:NonNullable<ReturnType<Store['getSeries']>>){
   const progress=batch.progress(s.hid)
-  const complete=progress.size?store.listChapters(s.hid).filter(c=>c.page_count>0&&c.page_count===progress.get(c.id)).length:0
+  const complete=progress.size?new Set(store.listChapters(s.hid).filter(c=>c.page_count>0&&c.page_count===progress.get(c.id)).map(c=>c.number)).size:0
   return chinese.card({...s,translated_count:complete})
 }
 function localBook(book:NonNullable<ReturnType<Books['info']>>,saved:boolean){
   const progress=batch.progress(book.series.hid)
   const busy=batch.activeChapters(book.series.hid)
-  const chapters=book.chapters.map(c=>{
+  const editions=book.editions.map(c=>{
     const count=progress.get(c.id)??0
     return {...c,premiumPages:count,premiumBusy:busy.has(c.id),translated_pages:count,
       status:busy.has(c.id)?'translating':count&&count===c.page_count?'completed':count?'needs_retranslation':'ready'}
   })
-  const translated_count=chapters.filter(c=>c.status==='completed').length
-  return {...book,series:chinese.card({...book.series,translated_count},true),saved,chapters}
+  const byId=new Map(editions.map(c=>[c.id,c]))
+  const chapters=book.chapters.map(c=>byId.get(c.id)!)
+  const translated_count=new Set(editions.filter(c=>c.status==='completed').map(c=>c.number)).size
+  return {...book,series:chinese.card({...book.series,translated_count},true),saved,chapters,editions}
 }
 const media = new LibraryMedia(config.dataDir, store, comix)
 const premium = new PremiumStore(config.dataDir)
@@ -108,6 +112,9 @@ async function ensurePages(chapterId: number): Promise<void> {
   if (storedPages.length > 0 && saved.page_count === storedPages.length && storedPages.every((page,i) => page.position === i+1 && (page.scramble === 0 || page.scramble === 1))) return
   const pages = await comix.getChapterPages({ id: chapter.id, url: chapter.source_url })
   if (pages.length === 0) throw new Error('章節未有可用圖片')
+  // A Chrome import may have finished while the source was loading.
+  const current=store.listPages(chapterId)
+  if(current.length!==storedPages.length||current.some((p,i)=>p.original_path!==storedPages[i]?.original_path))return
   store.upsertPages(chapterId, pages)
 }
 
@@ -163,7 +170,46 @@ app.get('/transcomic/api/translation-status', (request, response) => {
   response.json({provider:'gpt',configured:premium.automatic,model:premium.model,languages:['zh-Hant'],source:getComixStatus(),premium})
 })
 
-// Only the administrator can bring the existing verification page forward.
+const incoming=new ChapterImport(store,config.dataDir,id=>batch.busy(id)||!!store.db.prepare(
+  "SELECT 1 FROM premium_edits WHERE chapter_id=? AND status='running' UNION SELECT 1 FROM jobs WHERE chapter_id=? AND status IN ('queued','running')"
+).get(id,id))
+const chromeApi='/transcomic/api/chrome'
+app.use(chromeApi,(request,response,next)=>{
+  if(!isPremiumAdmin(request)||request.get('Sec-Fetch-Site')!=='same-origin'||
+    request.get('X-Transcomic-Scope')!==response.locals.accountId){
+    response.status(403).json({error:'請由 TransComic 開始匯入。'});return
+  }
+  next()
+})
+app.get(chromeApi+'/chapters/:id',(req,res)=>{
+  res.json(incoming.source(parseId(req.params.id)))
+})
+app.post(chromeApi+'/books/:hid',(req,res)=>{
+  const hid=String(req.params.hid)
+  if(!validHid(hid))throw new ImportError('作品編號無效。')
+  const current=books.info(hid)
+  let filters:Filters
+  try{filters=parseFilters(req.query)}catch{throw new ImportError('篩選條件無效。')}
+  const known=current?.details.hid===hid?current.details as SourceSeries:books.preview(hid,
+    chinese.original(String(req.query.q??'').trim().slice(0,100)),Number(req.query.page??1),filters)
+  const page=checkedCatalogue(store,hid,req.body,known)
+  const result=books.record(page,'',true)
+  res.json({book:localBook(result,shelf(res).saved(hid))})
+})
+app.post(chromeApi+'/chapters/:id',(req,res)=>{
+  const token=incoming.begin(res.locals.accountId,parseId(req.params.id),req.body)
+  res.status(201).json({token})
+})
+app.put(chromeApi+'/incoming/:token/:n',express.raw({type:'application/octet-stream',limit:maxPage,inflate:false}),
+  asyncRoute(async(req,res)=>{
+    res.json(await incoming.append(res.locals.accountId,String(req.params.token),parseId(req.params.n),req.body))
+  }))
+app.delete(chromeApi+'/incoming/:token',(req,res)=>{
+  incoming.cancel(res.locals.accountId,String(req.params.token))
+  res.json({cancelled:true})
+})
+
+// Compatibility with older dedicated connector clients.
 app.post('/transcomic/api/comix/verification',asyncRoute(async(request,response)=>{
   if(!isPremiumAdmin(request)||request.get('Sec-Fetch-Site')!=='same-origin'||
     request.get('X-Transcomic-Scope')!==response.locals.accountId){
@@ -175,7 +221,7 @@ app.post('/transcomic/api/comix/verification',asyncRoute(async(request,response)
     response.status(400).json({error:'驗證要求無效。'})
     return
   }
-  const state=await comix.verificationState(body.focus)
+  const state=await comix.verificationState(false)
   response.json(publicVerification(state))
 }))
 
@@ -473,6 +519,8 @@ app.use('/transcomic/assets', (_req, res) => { res.status(404).end() })
 app.get(/^\/transcomic(?:\/.*)?$/, (_request, response) => response.set('Cache-Control', 'private, no-store').sendFile(path.join(staticRoot, 'index.html')))
 
 app.use((error: unknown, _request: Request, response: Response, _next: NextFunction) => {
+  if(error instanceof ImportError){response.status(error.status).json({error:error.message});return}
+  if((error as {type?:string})?.type==='entity.too.large'){response.status(413).json({error:'圖片或資料過大。'});return}
   const message = error instanceof Error ? error.message : '伺服器發生錯誤'
   const safe = /^(?:Comix|找不到|已暫停|章節|作品|圖片|識別碼|漫畫)/.test(message) || error instanceof PremiumInputError
   const status = error instanceof PremiumInputError ? 422 : message.includes('找不到') ? 404 : message.startsWith('Comix') ? 503 : 500
