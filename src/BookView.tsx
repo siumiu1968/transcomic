@@ -235,7 +235,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
         onClick={loadMore}>
         {loading?'載入目錄中…':'載入更多章節'}
       </button>}
-      {!!barCount && <div ref={bar} inert={!showBar} className="selection-bar"><span>已選 {barCount} 話</span><button className="primary" onClick={()=>setBatch({whole:false,ids:chosen.map(c=>c.id)})}>翻譯所選章節</button><IconButton label="取消選擇" onClick={()=>{setSelecting(false);setPicked(new Set())}}><X/></IconButton></div>}
+      {!!barCount && <div ref={bar} inert={!showBar} className="selection-bar"><span>已選 {barCount} 話</span><button className="primary" aria-label="翻譯所選章節" onClick={()=>setBatch({whole:false,ids:chosen.map(c=>c.id)})}>翻譯<span>所選章節</span></button><IconButton label="取消選擇" onClick={()=>{setSelecting(false);setPicked(new Set())}}><X/></IconButton></div>}
       {batch&&status?.premium.allowed&&<TranslationDialog title={batch.whole?(group?'翻譯此來源':'翻譯全套'):'翻譯所選章節'} name={info?.title??s.title}
         chapters={batch.whole?book.chapters:chapters.filter(c=>batch.ids.includes(c.id))} book={book} whole={batch.whole} group={group}
         read={c=>{writeLocal('translated',true);if(c.group)writeLocal('group:'+hid,c.group);go({...route,read:c.id,imagePage:undefined})}}

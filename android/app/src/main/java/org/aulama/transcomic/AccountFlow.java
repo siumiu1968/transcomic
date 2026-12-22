@@ -173,7 +173,10 @@ final class AccountFlow {
                 return;
             }
             String state = begin(pending, SystemClock.elapsedRealtime());
-            AuthTabIntent intent = new AuthTabIntent.Builder().build();
+            // A regular browser session can redirect a new registration straight
+            // back to the account that is already signed in on the device.
+            AuthTabIntent intent = new AuthTabIntent.Builder()
+                    .setEphemeralBrowsingEnabled(register).build();
             intent.intent.setPackage(browser);
             intent.launch(launcher, entry(register, true, state), HOST, RETURN);
         } catch (ActivityNotFoundException | SecurityException e) {

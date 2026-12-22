@@ -198,7 +198,7 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
     </article>
   }
   return <>
-    <div className="title-line"><h1>翻譯進度</h1>
+    <div className="title-line jobs-line"><h1>翻譯進度{active>0&&<span className="jobs-active">{active} 項處理中</span>}</h1>
       <Segments label="翻譯狀態">{filters.map(([key,label])=><button key={key} aria-pressed={filter===key} onClick={()=>setFilter(key)}>{label}{key==='active'&&active>0&&<b>{active}</b>}</button>)}</Segments>
     </div>
     {!groups.length && <div className="empty"><ListChecks/><h2>{!items.length?'未有翻譯紀錄':'沒有符合條件的翻譯紀錄'}</h2>{!items.length&&<button className="primary" onClick={()=>go({area:'explore'})}>探索漫畫</button>}</div>}

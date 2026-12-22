@@ -7,16 +7,21 @@
 }
 .tc.android .inner{padding-bottom:calc(var(--dock-space) + 12px)}
 .tc.android .mast{
+  container:mast / inline-size;
   display:flex;gap:8px;min-height:0;
   padding:calc(12px + env(safe-area-inset-top)) 0 12px
 }
 .tc.android .mast-end{gap:8px}
-.tc.android .brand{min-height:44px}
+.tc.android .brand{min-width:44px;min-height:44px;flex-shrink:1}
+.tc.android .brand span{min-width:0;white-space:nowrap}
+.tc.android .mast-end,.tc.android .mast-end>.translate-link{flex:none}
+.tc.android .profile .account-avatar{line-height:1}
 .tc.android .mast-end>:is(.translate-link,.ico){min-width:44px;height:44px}
 .tc.android .account-panel{max-height:calc(100dvh - env(safe-area-inset-top) - 84px);overscroll-behavior:contain}
 .tc.android .account-panel [role=menuitem]{min-height:48px;font-size:15px}
 
 .tc.android .nav{
+  container:dock / inline-size;
   --slot:0;
   position:fixed;z-index:10;inset:auto 0 var(--dock-bottom);margin-inline:auto;
   display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0;
@@ -36,7 +41,8 @@
 .tc.android .nav svg{display:block;width:22px;height:22px}
 .tc.android .nav a[aria-current]{color:var(--active)}
 .tc.android .nav a[aria-current]::after{content:none}
-.tc.android .nav a b{position:absolute;top:2px;left:calc(50% + 12px);min-width:18px;padding-inline:4px;font-size:11px;line-height:18px;border-radius:12px}
+.tc.android .nav a b{position:absolute;top:2px;left:calc(50% + 6px);min-width:18px;padding-inline:4px;font-size:11px;line-height:1.3;min-height:18px;display:grid;place-items:center;border-radius:12px}
+.tc.android .nav a:has(b) svg{margin-right:20px}
 .tc.android[data-keyboard=true] .nav a:focus-visible{outline-offset:-3px}
 @media(prefers-reduced-motion:no-preference){
   .tc.android .nav::before{transition:transform .26s cubic-bezier(.2,.75,.25,1)}
@@ -54,6 +60,25 @@
 .tc.android .dialog-in>header>.ico,.tc.android .job .ico{min-width:44px;min-height:44px}
 .tc.android .job-problems :is(.quiet,.job-jump,.disclosure){min-width:44px;min-height:44px}
 .tc.android .job-error[role=alert]{color:var(--error)}
+.tc.android .job-number .status{white-space:normal;min-width:0}
+.tc.android .job-number .status:is(.running,.queued){gap:3px}
+.tc.android .job-number .status svg{flex:none}
+.tc.android .job:has(.ico) .job-read{padding-right:4px}
+.tc.android .jobs-line h1{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.tc.android .jobs-line .jobs-active{display:inline;font-size:14px;color:var(--muted);font-weight:500}
+.tc.android .jobs-line .seg button b{display:none}
+.tc.android .reader .zoom-value{width:auto;min-width:47px;padding-inline:4px;white-space:nowrap}
+.tc.android .reader .form-row .zoom{gap:5px}
+.tc.android .detail-actions{container:actions / inline-size}
+.tc.android .detail-actions>*{min-width:0;white-space:normal;overflow-wrap:anywhere;line-height:1.35;text-align:center}
+.tc.android .chapter-heading{container:heading / inline-size}
+.tc.android .selection-bar{display:grid;grid-template-columns:1fr auto auto;container:selection / inline-size}
+.tc.android .selection-bar .primary{gap:0}
+.tc.android .selection-bar>span{min-width:0;overflow-wrap:anywhere}
+.tc.android .selection-line{gap:8px}
+.tc.android .selection-line .quiet:first-child{min-width:0;white-space:normal;text-align:left}
+.tc.android .selection-line .quiet:last-child{flex:none}
+.tc.android .quick button{min-width:0;white-space:normal;overflow-wrap:anywhere}
 .tc.android .main :is(.chapter-heading .secondary,.selection-line .quiet,.dialog-actions .quiet,.quick button){min-height:44px}
 .tc.android .main :is(.searchbox,.title-line .filter,.chapter-toolbar .filter,.term-search) input{min-height:44px}
 .tc.android .filter-pop :is(.filter-choice,.term-options button,.chosen-term,.topic-head .quiet){min-width:44px;min-height:44px}
@@ -71,6 +96,8 @@
   .tc.android .chapter-toolbar .glass-select-trigger{width:100%}
 }
 @media(max-width:420px){
+  .tc.android .detail-actions{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .tc.android .detail-actions :is(.ink,.secondary){padding-inline:6px}
   .tc.android .pager{display:grid;grid-template-columns:repeat(4,44px);gap:8px}
   .tc.android .pager form{grid-column:1/-1;grid-row:1;justify-content:center;gap:12px}
   .tc.android .pager input{width:4em}
@@ -82,7 +109,7 @@
   .tc.android .brand img{width:32px;height:32px}
   .tc.android .splash-art{height:52vw;right:-18%}
   .tc.android .splash-content{background:linear-gradient(0deg,#ffd638 42%,#ffd63800 58%)}
-  .tc.android .quick{display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:12px}
+  .tc.android .quick{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;font-size:12px}
   .tc.android .main .quick button{text-align:center}
 }
 @media(min-width:416px) and (max-width:525px){
@@ -96,5 +123,37 @@
   .tc.android .identity{display:grid}
   .tc.android .profile{padding-inline:4px 12px}
   .tc.android .nav a{flex-direction:row;gap:8px;font-size:15px}
+  .tc.android .nav a:has(b) svg{margin:0}
   .tc.android .nav a b{position:static}
+}
+
+/* Font zoom in WebView changes glyph sizes independently of the display width. */
+@container mast (width < 65ch){
+  .tc.android .identity,.tc.android .account-caret{display:none}
+  .tc.android .profile{padding:4px}
+}
+@container mast (width < 40ch){
+  .tc.android .mast-end>.translate-link{width:44px;padding:0}
+  .tc.android .translate-link span{display:none}
+}
+@container mast (width < 29ch){
+  .tc.android .brand span{display:none}
+  .tc.android .brand{justify-content:center}
+}
+@container dock (width < 24ch){
+  .tc.android .nav a{font-size:12px}
+  .tc.android .nav a b{font-size:10px;left:auto;right:2px}
+  .tc.android .nav a:has(b) svg{margin-right:34px}
+}
+@container actions (width < 27ch){
+  .tc.android .detail-actions :is(.secondary,.ink) svg:not(.spin){display:none}
+}
+@container selection (width < 30ch){
+  .tc.android .selection-bar .primary span{display:none}
+  .tc.android .selection-bar .primary{padding-inline:14px}
+}
+@container heading (width < 26ch){
+  .tc.android .chapter-heading .head-ops{gap:4px}
+  .tc.android .chapter-heading .secondary{padding-inline:9px}
+  .tc.android .chapter-heading .secondary svg:not(.spin){display:none}
 }
