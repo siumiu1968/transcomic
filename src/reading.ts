@@ -83,3 +83,72 @@ export function restoreAnchor(view:HTMLElement,anchor:Anchor) {
   view.scrollBy({left:sheet.left-bounds.left+sheet.width*anchor.u-view.clientWidth*anchor.x,
     top:sheet.top-bounds.top+sheet.height*anchor.v-line,behavior:'instant'})
 }
+
+type Fingers=ArrayLike<{clientX:number;clientY:number}>
+export function pinchPoints(touches:Fingers){
+  if(touches.length!==2)return
+  const a=touches[0],b=touches[1]
+  return {x:(a.clientX+b.clientX)/2,y:(a.clientY+b.clientY)/2,
+    distance:Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY)}
+}
+export function pinchScale(initial:number,start:number,distance:number){
+  if(start<1)return initial
+  const value=Math.max(Math.min(initial,1),Math.min(2,initial*distance/start))
+  return Math.abs(value-1)<.02?1:value
+}
+
+// Resize just the paper at frame rate. React commits the final scale on release.
+export function bindPinch(view:HTMLElement,current:()=>number,commit:(zoom:number)=>void){
+  let pinch:{anchor:Anchor;start:number;initial:number;scale:number}|undefined
+  let frame=0
+  const draw=()=>{
+    frame=0
+    if(!pinch)return
+    view.style.setProperty('--zoom',String(pinch.scale))
+    restoreAnchor(view,pinch.anchor)
+  }
+  const end=()=>{
+    if(!pinch)return
+    view.removeEventListener('touchmove',move)
+    if(frame){cancelAnimationFrame(frame);draw()}
+    commit(pinch.scale)
+    pinch=undefined
+  }
+  const start=(e:TouchEvent)=>{
+    if(e.touches.length<2)return
+    if(e.cancelable)e.preventDefault()
+    end()
+    const point=pinchPoints(e.touches)
+    if(!point||point.distance<1)return
+    const root=view.getRootNode() as Document|ShadowRoot
+    const page=root.elementFromPoint(point.x,point.y)?.closest<HTMLElement>('[data-index]')
+    const anchor=captureAnchor(view,page&&view.contains(page)?Number(page.dataset.index):current(),point)
+    if(!anchor)return
+    const initial=Number(view.style.getPropertyValue('--zoom'))||1
+    pinch={initial,start:point.distance,scale:initial,anchor}
+    // Leave native one-finger scrolling off the JS move path.
+    view.addEventListener('touchmove',move,{passive:false})
+  }
+  const move=(e:TouchEvent)=>{
+    if(!pinch)return
+    if(e.cancelable)e.preventDefault()
+    const point=pinchPoints(e.touches)
+    if(!point)return
+    const bounds=view.getBoundingClientRect()
+    pinch.anchor.x=(point.x-bounds.left)/view.clientWidth
+    pinch.anchor.y=(point.y-bounds.top)/view.clientHeight
+    pinch.scale=pinchScale(pinch.initial,pinch.start,point.distance)
+    if(!frame)frame=requestAnimationFrame(draw)
+  }
+  view.addEventListener('touchstart',start,{passive:false})
+  view.addEventListener('touchend',end)
+  view.addEventListener('touchcancel',end)
+  return ()=>{
+    cancelAnimationFrame(frame)
+    if(pinch)view.style.setProperty('--zoom',String(pinch.initial))
+    view.removeEventListener('touchstart',start)
+    view.removeEventListener('touchmove',move)
+    view.removeEventListener('touchend',end)
+    view.removeEventListener('touchcancel',end)
+  }
+}

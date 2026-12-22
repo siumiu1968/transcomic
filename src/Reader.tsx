@@ -2,7 +2,7 @@ import { editionRows, readingSequence } from './workbench'
 import { existingTranslations } from './translationSources'
 import { ChromeImport } from './ChromeImport'
 import { PageDirectory } from './PageDirectory'
-import { androidTapStep, captureAnchor, observeStrip, readingWindow, restoreAnchor, translatedPage, type Anchor } from './reading'
+import { androidTapStep, bindPinch, captureAnchor, observeStrip, readingWindow, restoreAnchor, translatedPage, type Anchor } from './reading'
 import { GlassSelect } from './GlassSelect'
 import { Fold } from './Fold'
 import { useChinese } from './useChinese'
@@ -171,6 +171,14 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
   },[align,pageCount,forgetTap])
   const position=useRef(current)
   useLayoutEffect(()=>{position.current=current},[current])
+  useLayoutEffect(()=>{
+    const viewport=view.current
+    if(!android||!viewport||!pageCount||modal)return
+    return bindPinch(viewport,()=>position.current,value=>{
+      anchor.current=captureAnchor(viewport,position.current)
+      setZoom(value)
+    })
+  },[android,pageCount,layout,modal,chapterId])
   // Measurements live in page coordinates, so changing zoom or adding a note above
   // the visible frame does not discard the reader's place within a long strip.
   useLayoutEffect(()=>{
