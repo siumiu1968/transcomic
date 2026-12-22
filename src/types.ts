@@ -61,7 +61,13 @@ export interface Book {
   imported?: boolean
   refreshed: number
 }
+export const dialogueModels={
+  'gpt-6-luna':'GPT-6 Luna',
+  'gpt-5.4-mini':'GPT-5.4 mini',
+  'gpt-5.4':'GPT-5.4',
+} as const
 export interface Job {
+  dialogue_model?:keyof typeof dialogueModels
   phase?: 'waiting_source' | 'loading_source'
   target_page?: number
   retry_at?: number

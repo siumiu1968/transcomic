@@ -3,6 +3,12 @@ import { PremiumInputError, type PremiumSheet, validImageSize } from './premium.
 
 export const imageModel = 'gpt-image-2.6-sunburst'
 export const dialogueModel = 'gpt-6-luna'
+export type DialogueModel=typeof dialogueModel|'gpt-5.4-mini'|'gpt-5.4'
+export function translationModel(value:unknown):DialogueModel {
+  if(value===undefined||value===dialogueModel)return dialogueModel
+  if(value==='gpt-5.4-mini'||value==='gpt-5.4')return value
+  throw new PremiumInputError('請選擇支援的判讀及翻譯模型。')
+}
 export interface ImageResult {
   image: Buffer
   inputTokens?: number

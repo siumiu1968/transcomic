@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { ChevronDown, ChevronRight, ListChecks, LoaderCircle, RotateCw, X } from 'lucide-react'
 import { api, errorText, writeLocal } from './api'
 import { Segments, IconButton, Message, Dialog } from './Shared'
-import type { Go, Job, Status } from './types'
+import { dialogueModels, type Go, type Job, type Status } from './types'
 import { groupJobs, jobBusy, progressOf, statusLabel } from './workbench'
 
 function Meter({label,value}:{label:string;value:ReturnType<typeof progressOf>}){
@@ -45,7 +45,7 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
       if(page)await api('/premium/jobs/'+encodeURIComponent(job.id)+'/retry-page',{method:'POST',body:JSON.stringify({position:page})})
       else if(jobBusy(job))await api('/jobs/'+encodeURIComponent(job.id)+'/cancel',{method:'POST'})
       else await api('/premium/batch',{method:'POST',body:JSON.stringify({
-        chapterIds:[job.chapter_id],language:'zh-Hant',retranslate:!!job.retranslate,
+        chapterIds:[job.chapter_id],language:'zh-Hant',dialogueModel:job.dialogue_model,retranslate:!!job.retranslate,
       })})
       refresh()
     }catch(e){setError(errorText(e))}finally{setPending('');setRetry(undefined)}
@@ -78,6 +78,7 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
           return <article key={job.id} className="job">
             <div className="job-name"><b>{name}{sheets&&' · 第 '+job.positions?.join('、')+' 頁'}</b>
               <JobState job={job} stale={stale}/>
+              {job.dialogue_model&&job.dialogue_model!=='gpt-6-luna'&&<small>{dialogueModels[job.dialogue_model]}</small>}
               {!!job.target_page&&jobBusy(job)&&<small>第 {job.target_page} 頁</small>}
               {!!job.total_pages&&job.reused_pages===job.total_pages&&<small>沿用譯文</small>}
               {count>1&&<button className="job-toggle" aria-expanded={open} aria-label={name+' · '+count+' 頁待核對'}
