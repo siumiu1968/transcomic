@@ -23,7 +23,9 @@ test('only actual Comix cover paths are public image inputs', () => {
   assert.equal(allowedCover(url),true)
   for (const candidate of [url + '?token=x',url.replace('ws/', 'ws.example/'),url.replace('ws/', 'ws:8000/'), url.replace('//', '//user@'), 'https://comix.ws/api/v1/user', 'https://static.comix.to/a.jpg']) assert.equal(allowedCover(candidate),false)
   const entry = { hid:'pvry', title:'One Piece', poster:{medium:'/images/covers/'+filename}, contentRating:'safe' }
-  assert.equal(parseSeries(entry)?.poster.medium,url)
+  assert.equal(parseSeries(entry)?.poster.medium,url.replace('comix.ws','comix.li'))
+  assert.ok(allowedCover(url.replace('comix.ws','comix.st')))
+  assert.ok(allowedCover(url.replace('comix.ws','comix.li')))
   assert.equal(parseSeries({...entry,contentRating:'explicit'}),null)
   assert.equal(parseSeries({...entry,poster:{medium:'https://example.com/x'}})?.poster.medium,undefined)
 })

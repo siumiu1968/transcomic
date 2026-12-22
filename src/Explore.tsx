@@ -41,7 +41,7 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
   const key = sections.find(k=>k===shelf)
   const open=(hid:string)=>go({...route,book:hid})
   const submit=(text:string,options:Filters=draft)=>{
-    const match = text.match(/^https?:\/\/(?:www\.)?comix\.(?:ws|to|li|st)\/title\/([a-z0-9]{2,24})(?:-|\/|\?|#|$)/i)
+    const match = text.match(/^(?:https?:\/\/)?(?:www\.)?comix\.(?:ws|to|li|st)\/title\/([a-z0-9]{2,24})(?:-|\/|\?|#|$)/i)
     if (match) { go({area:'explore',book:match[1].toLowerCase()});return }
     try {
       const selected=parseFilters(options)
@@ -118,7 +118,7 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
       <Pager page={page} last={Math.min(results.meta.lastPage||1,1000)} move={n=>go({...route,page:n})}/></>)}
     {!searching && feed && (key ? <><h1 className="results-title">{shelves[key]}</h1><div className="book-grid">{feed[key].map(s=><Card key={s.hid} item={s} open={open}/>)}</div></> :
       sections.filter(k=>feed[k]?.length).map((k,i)=><Shelf key={k} title={shelves[k]} items={feed[k]} first={i===0} open={open} all={()=>go({area:'explore',shelf:k})}/>))}
-    {!searching && !key && <footer className="credit">漫畫來源 <a href="https://comix.ws/" target="_blank" rel="noreferrer">Comix</a></footer>}
+    {!searching && !key && <footer className="credit">漫畫來源 <a href="https://comix.li/" target="_blank" rel="noreferrer">Comix</a></footer>}
   </>
 }
 export function Library({library,go,loading}:{library:Series[];go:Go;loading:boolean}) {

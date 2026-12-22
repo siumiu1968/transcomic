@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { comixTitle } from './catalog.js'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { assertTranslationModel, config, isFreeOpenRouterModel } from './config.js'
@@ -39,6 +40,8 @@ export function reusablePage(page: Pick<PageRow, 'translated_path' | 'translatio
 export function sourceImageIdentity(value: string): string {
   try {
     const url = new URL(value)
+    // Keep the original identity used in stored translation hashes across mirrors.
+    if(comixTitle(value))url.hostname='comix.ws'
     url.hash = ''
     // Expiring access signatures do not change the image. Preserve all other
     // parameters, since sources can identify or transform an image by query.
@@ -322,8 +325,8 @@ export class Store {
         const scramble = page.scramble ? 1 : 0
         // A reader link identifies the same legacy chapter and position. Keep
         // the previous bytes when its dimensions match the rendered page.
-        const sameEdition = previous && page.url.startsWith('https://comix.ws/title/')
-          && !previous.source_url.startsWith('https://comix.ws/title/')
+        const sameEdition = previous && comixTitle(page.url)
+          && !comixTitle(previous.source_url)
           && !!previous.original_path && previous.width === page.width && previous.height === page.height
           && page.url.split('/').at(-1)?.startsWith(String(chapterId) + '-chapter-')
           && page.url.endsWith('#page=' + String(index + 1))

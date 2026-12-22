@@ -370,6 +370,18 @@ test('long searches respect backpressure, skip a failed page, and stop at the so
   assert.equal(translated.length,560)
   assert.equal(c.card({...series,hid:'x21b27'}).title,'海港')
 })
+test('a catalogue-sized fuzzy search does not crawl hundreds of pages or displace the visible results',async t=>{
+  const pages:number[]=[]
+  const {books}=setup(t,{search:async(_q,n=1)=>{
+    pages.push(n)
+    return {items:[series],meta:{page:n,total:17164,lastPage:613}}
+  }})
+  const visible=await books.results('harbour',1)
+  for await(const _ of books.searchPages('harbour',visible.meta.total))assert.fail('unexpected background fetch')
+  assert.deepEqual(pages,[1])
+  assert.equal(books.preview(series.hid,'harbour',1,{})?.hid,series.hid)
+})
+
 test('no background source work after stop, on stale snapshots, expired settings or quota exhaustion',async t=>{
   const fetched:number[]=[]
   const {books,store}=setup(t,{search:async(_q,n=1)=>{
