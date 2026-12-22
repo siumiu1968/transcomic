@@ -117,6 +117,11 @@ test('series progress weights pages, counts the newest retry once, and preserves
   assert.equal(progressOf([job(1,28,28,'review')]).percent,99)
   assert.equal(progressOf([done,job(2,0,0,'queued')]).unit,'話')
   assert.equal(progressOf([done,job(2,0,0,'queued')]).percent,50)
+  const waiting=Array.from({length:42},(_,i)=>job(i+3,0,0,'queued'))
+  const some=progressOf([job(1,96,97,'review'),job(2,45,106,'running'),...waiting])
+  assert.deepEqual(some,{completed:0,done:0,total:44,percent:3,unit:'話'})
+  assert.equal(progressOf([job(1,96,97,'review'),job(2,104,106,'running'),...waiting]).percent,4)
+  assert.equal(progressOf(waiting).percent,0)
   assert.equal(progressOf([done,job(2,28,28,'completed'),job(3,28,28,'completed')]).percent,100)
 })
 

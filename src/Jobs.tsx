@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ChevronRight, ListChecks, LoaderCircle, RotateCw, X } from 'lucide-react'
+import { ChevronDown, ChevronRight, ListChecks, LoaderCircle, RotateCw, X } from 'lucide-react'
 import { api, errorText, writeLocal } from './api'
 import { Segments, IconButton, Message, Dialog } from './Shared'
 import type { Go, Job, Status } from './types'
@@ -7,9 +7,9 @@ import { groupJobs, jobBusy, progressOf, statusLabel } from './workbench'
 
 function Meter({label,value}:{label:string;value:ReturnType<typeof progressOf>}){
   return <div className="job-bar">
-    <span>{value.done}/{value.total} {value.unit}</span>
+    <span>{value.unit==='話'&&'已完成 '}{value.done}/{value.total} {value.unit}</span>
     <progress aria-label={label} value={value.percent} max={100}/>
-    <strong>{value.percent}%</strong>
+    <strong>{value.unit==='話'&&value.percent>0&&'約 '}{value.percent}%</strong>
   </div>
 }
 
@@ -25,6 +25,7 @@ function JobState({job,stale}:{job:Job;stale:boolean}){
 
 export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:boolean; items:Job[];active:number;go:Go;status?:Status;refresh:()=>void }) {
   const [filter,setFilter]=useState('all')
+  const [expanded,setExpanded]=useState<Set<string>>(()=>new Set())
   const [error,setError]=useState('')
   const [pending,setPending]=useState('')
   const [retry,setRetry]=useState<{job:Job;page?:number}>()
@@ -70,12 +71,21 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
         </header>
         {group.visible.filter(j=>visible.has(j)).map(job=>{
           const name='第 '+job.chapter_number+' 話'
+          const count=job.problems?.length??0
+          const open=expanded.has(job.id)
           return <article key={job.id} className="job">
             <div className="job-name"><b>{name}{sheets&&' · 第 '+job.positions?.join('、')+' 頁'}</b>
               <JobState job={job} stale={stale}/>
               {!!job.target_page&&jobBusy(job)&&<small>第 {job.target_page} 頁</small>}
               {!!job.total_pages&&job.reused_pages===job.total_pages&&<small>沿用譯文</small>}
               {!!job.printed&&<small>旁譯 {job.printed} 頁</small>}
+              {count>1&&<button className="job-toggle" aria-expanded={open} aria-label={name+' · '+count+' 頁待核對'}
+                onClick={()=>setExpanded(current=>{
+                  const next=new Set(current)
+                  if(next.has(job.id))next.delete(job.id)
+                  else next.add(job.id)
+                  return next
+                })}>{count} 頁待核對<ChevronDown aria-hidden="true"/></button>}
             </div>
             {!job.total_pages?<span className="job-unknown">等候頁數</span>:<Meter label={name+'進度'} value={progressOf([job])}/>}
             <div className="job-actions">
@@ -88,7 +98,7 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
               }}><ChevronRight/></IconButton>
             </div>
             {!!job.error&&(job.status!=='review'||!job.problems?.length)&&<div className="job-error">{job.error}</div>}
-            {!!job.problems?.length&&<div className="job-problems">
+            {!!job.problems?.length&&(count===1||open)&&<div className="job-problems">
               {job.problems.map(({position,reason})=><div key={position}>
                 <button className="job-jump" onClick={()=>go({area:'jobs',book:job.series_hid,read:job.chapter_id,imagePage:position})}>第 {position} 頁</button>
                 <span>{reason}</span>

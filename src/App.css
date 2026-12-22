@@ -175,7 +175,8 @@
 .job-bar span{min-width:78px;text-align:right}
 .job-bar strong{min-width:3.25em;text-align:right}
 .job-summary progress{height:8px}
-.job-summary strong{font-size:20px;color:var(--active)}
+.job-summary strong{font-size:20px;color:var(--active);white-space:nowrap}
+.job-summary .job-title span{white-space:normal}
 .job-summary .job-bar{grid-column:2/-1}
 .job-unknown{grid-column:2}
 .job-error{grid-column:1/-1;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
@@ -187,6 +188,9 @@
 .job .status.review,.job .status.retrying{color:var(--focus)}
 .job-light{height:8px;width:8px;margin-inline:4px;border-radius:50%;background:currentColor}
 .job .status.queued .job-light,.job .status.cancelled .job-light{background:none;border:1.5px solid}
+.job-toggle{display:inline-flex;align-items:center;gap:4px;min-height:34px;color:var(--active);font-size:13px}
+.job-toggle svg{width:15px;height:15px}
+.job-toggle[aria-expanded=true] svg{transform:rotate(180deg)}
 .job-problems{grid-column:1/-1;font-size:13px;color:var(--muted)}
 .job-problems>div{display:flex;align-items:center;gap:4px 12px;flex-wrap:wrap}
 .job-jump{min-height:36px;text-decoration:underline;text-underline-offset:3px}
