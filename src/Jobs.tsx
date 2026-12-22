@@ -7,10 +7,21 @@ import { dialogueModels, type Go, type Job, type Status } from './types'
 import { groupJobs, jobBusy, jobSource, progressOf, sourceLabel, statusLabel } from './workbench'
 
 type SeriesJobs=ReturnType<typeof groupJobs>[number]
+function JobActivity({activity,stale,prefix=''}:{activity:SeriesJobs['activity'];stale:boolean;prefix?:string}){
+  const {running,queued,review,failed}=activity
+  return <>
+    {(running||queued)&&stale?<span>{prefix}等待同步</span>:<>
+      {!!running&&<span className="status running"><LoaderCircle aria-hidden="true" className="spin"/>{running} 項{prefix}處理中</span>}
+      {!!queued&&<span>{queued} 項{prefix}等候中</span>}
+    </>}
+    {!!review&&<span className="status review">{review} 項{prefix}待核對</span>}
+    {!!failed&&<span className="status failed">{failed} 項{prefix}失敗</span>}
+  </>
+}
+
 function JobSummary({group,stale}:{group:SeriesJobs;stale:boolean}){
-  const {summary,first,count,versions,running,queued,review,failed}=group
+  const {summary,first,count,versions,activity,editActivity}=group
   const unit=!count?'項校訂':versions?'個版本':'話'
-  const active=running||queued
   return <div className="job-overview">
     <div className="job-totals">
       <span>{summary.completed}/{count||group.editCount} {unit}</span>
@@ -18,13 +29,9 @@ function JobSummary({group,stale}:{group:SeriesJobs;stale:boolean}){
     </div>
     <progress aria-label={first.series_title+(count?'翻譯進度':'校訂進度')} value={summary.percent} max={100}/>
     <div className="job-metrics">
-      {active&&stale?<span>等待同步</span>:<>
-        {!!running&&<span className="status running"><LoaderCircle aria-hidden="true" className="spin"/>{running} 項處理中</span>}
-        {!!queued&&<span>{queued} 項等候中</span>}
-      </>}
-      {!!review&&<span className="status review">{review} 項待核對</span>}
-      {!!failed&&<span className="status failed">{failed} 項失敗</span>}
-      {!active&&!review&&!failed&&summary.unit==='頁'&&<span>{summary.done}/{summary.total} 頁</span>}
+      <JobActivity activity={activity} stale={stale}/>
+      {!Object.values(activity).some(Boolean)&&summary.unit==='頁'&&<span>{summary.done}/{summary.total} 頁</span>}
+      {editActivity&&<JobActivity activity={editActivity} prefix="校訂" stale={stale}/>}
     </div>
   </div>
 }
@@ -72,9 +79,10 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
   }
   const chapter=(job:Job,showSource:boolean)=>{
     const sheets=job.engine==='image'
-    const name='第 '+job.chapter_number+' 話'+(sheets&&job.positions?.length?' · 第 '+job.positions?.join('、')+' 頁':'')
+    const name='第 '+job.chapter_number+' 話'
+    const pages=sheets&&job.positions?.length?'第 '+job.positions.join('、')+' 頁':''
     const source=showSource?sourceLabel(jobSource(job)):''
-    const label=name+(source?' · '+source:'')
+    const label=[name,pages,source].filter(Boolean).join(' · ')
     const count=job.problems?.length??0
     const busy=jobBusy(job)
     const done=job.status==='completed'
@@ -85,6 +93,7 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
           {done?<Check className="job-done" aria-label="已完成"/>:<JobState job={job} stale={stale}/>}
         </span>
         {source&&<span className="job-edition">{source}</span>}
+        {pages&&<span className="job-pages">{pages}</span>}
         {!sheets&&<span className="job-pages">{job.total_pages?
           (done?job.total_pages:job.current_page+'/'+job.total_pages)+' 頁':'等候頁數'}
           {!!job.target_page&&busy&&' · 第 '+job.target_page+' 頁'}

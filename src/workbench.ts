@@ -121,6 +121,14 @@ export function progressOf(jobs:Job[]){
 export const jobSource=(job:Job)=>job.group?.trim()||'Unknown Group'
 export const sourceLabel=(source:string)=>source==='Unknown Group'?'未標示來源':source
 
+function activityOf(jobs:Job[]){
+  const counts={running:0,queued:0,review:0,failed:0}
+  for(const {status} of jobs){
+    if(status!=='completed'&&status!=='cancelled')counts[status]++
+  }
+  return counts
+}
+
 // The API returns current attempts first. Keep releases with the same chapter
 // number separate, but put page corrections under the same cover.
 export function groupJobs(items:Job[],filter='all',selected:ReadonlyMap<string,string>=new Map()){
@@ -148,11 +156,11 @@ export function groupJobs(items:Job[],filter='all',selected:ReadonlyMap<string,s
     const rows=chapters.filter(matches)
     const corrections=edits.filter(matches)
     // Filtering by status must not turn a half-finished book into a 100% one.
-    const summary=progressOf(chapters.length?chapters:edits)
+    const primary=chapters.length?chapters:edits
+    const summary=progressOf(primary)
     const versions=new Set(chapters.map(j=>j.chapter_number)).size<chapters.length
     return [{key,first:all[0],sources,matchingSources,source,rows,corrections,summary,versions,
-      count:chapters.length,editCount:edits.length,running:scoped.filter(j=>j.status==='running').length,
-      queued:scoped.filter(j=>j.status==='queued').length,review:scoped.filter(j=>j.status==='review').length,
-      failed:scoped.filter(j=>j.status==='failed').length}]
+      count:chapters.length,editCount:edits.length,activity:activityOf(primary),
+      editActivity:chapters.length&&edits.length?activityOf(edits):undefined}]
   })
 }
