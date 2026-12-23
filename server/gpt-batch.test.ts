@@ -64,7 +64,7 @@ async function setup(t:TestContext,options:{provider?:boolean;blank?:boolean;edi
     },
     review:async(pages:DirectPage[],_images:Buffer[],_context:StoryContext,key:string)=>{
       assert.equal(key,settings.key);log.reviewed++
-      return {pages:pages.map(p=>({position:p.position,problem:options.reject&&p.position===2?'漏了文字':'',notes:[]})),...usage}
+      return {pages:pages.map(p=>({position:p.position,problem:options.reject&&p.position===2?'漏了文字':''})),...usage}
     },
   }
   const batch=new GptBatch(store,dir,sourcePages,images,config,model)
@@ -133,6 +133,93 @@ test('a solid chapter never opens the model, artwork alone never consumes image 
   const b=await setup(t,{art:true})
   b.batch.enqueue([101]);await b.batch.idle()
   assert.equal(b.log.edits,0);assert.equal(b.log.proof,0);assert.equal(b.batch.progress('captain').get(101),3)
+})
+
+test('routine sounds stay in the original, only a plot-critical clue survives, without an image request',async t=>{
+  const {batch,store,model,log}=await setup(t)
+  const clue={essential:true,translation:'警報',bounds:[300,430,100,100],space:[405,450,70,60]}
+  const read:typeof translatePanels=async(pages,ctx,key)=>translatePanels(pages,ctx,key,async(_url,init)=>{
+    const body=JSON.parse(String(init?.body))
+    assert.match(body.instructions,/ordinary door sounds/)
+    const effects=body.text.format.schema.properties.pages.items.properties.effects
+    assert.deepEqual(effects.items.required,['essential','translation','bounds','space'])
+    const result={pages:pages.map(p=>({position:p.position,kind:'letter',seam:'none',lines:[],decisions:[],
+      effects:p.position===1?[{...clue,translation:'開門聲'}]:[clue]}))}
+    return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(result)}]}]})
+  })
+  Object.assign(model,{translate:read})
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle()
+  assert.equal(job.status,'completed')
+  assert.equal(log.edits+log.proof+log.reviewed,0)
+  const pages=batch.pages(101,store.listPages(101))
+  assert.equal(pages.get(1)?.inlineUrl,undefined)
+  assert.deepEqual(pages.get(1)?.notes,[])
+  assert.ok(pages.get(2)?.inlineUrl)
+  assert.deepEqual(batch.lettering(101,2,job.id)?.notes,[clue])
+  assert.deepEqual((await batch.correctionContext(101,2)).lines,[])
+})
+
+test('a plot clue stays out of dialogue and is not painted twice, even on an image fallback',async t=>{
+  const clue={essential:true as const,translation:'警報',bounds:[300,430,100,100],space:[405,450,70,60]}
+  for(const decline of [undefined,1]){
+    const {batch,model,log}=await setup(t,{decline})
+    const translated=model.translate
+    const read:typeof translatePanels=async(pages,context,key)=>{
+      const result=await translated(pages,context,key)
+      return {...result,pages:result.pages.map(p=>({...p,effects:[clue]}))}
+    }
+    Object.assign(model,{translate:read})
+    const edit=model.edit
+    model.edit=async(sheet,image,key)=>{
+      assert.doesNotMatch(sheet.prompt,/警報/)
+      return edit(sheet,image,key)
+    }
+    const [job]=batch.enqueue([101]).jobs
+    await batch.idle()
+    assert.equal(job.status,'completed')
+    assert.equal(log.edits,1)
+    const record=batch.lettering(101,1,job.id)!
+    assert.equal(record.dialogue,decline?1:0)
+    assert.deepEqual(record.notes.slice(record.dialogue),[clue])
+    assert.deepEqual((await batch.correctionContext(101,1)).lines,['右上・船長，出發吧！'])
+  }
+})
+
+test('old printed, mixed and sound-only pages hide free-form notes without changing dialogue or the saved edition',async t=>{
+  const {store,batch,log,model}=await setup(t)
+  const old={source:'',position:'上格右',translation:'人物旁的擬聲字樣：開門聲'}
+  const speech={source:'',position:'右上',translation:'你聽見開門聲嗎？'}
+  model.review=async pages=>({...usage,pages:pages.map(p=>({position:p.position,problem:'',notes:['右上・沙沙']}))})
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle()
+  const read=()=>batch.pages(101,store.listPages(101))
+  assert.equal(read().get(1)?.inlineUrl,undefined)
+  const db=store.db
+  const original=read().get(1)?.url
+  db.prepare('UPDATE gpt_pages SET notes=? WHERE chapter_id=101 AND position=1').run(JSON.stringify([old]))
+  db.prepare("UPDATE gpt_pages SET file='',notes=? WHERE chapter_id=101 AND position=2").run(JSON.stringify([speech,old]))
+  db.prepare("UPDATE gpt_pages SET notes=? WHERE chapter_id=101 AND position=3").run(JSON.stringify([old]))
+  for(const position of [2,3]){
+    db.prepare(`INSERT OR REPLACE INTO gpt_scripts SELECT chapter_id,position,source,? FROM gpt_pages
+      WHERE chapter_id=101 AND position=?`).run(JSON.stringify({kind:'letter',lines:position===2?['右上・'+speech.translation]:[],
+      effects:['上格右・'+old.translation]}),position)
+  }
+  const pages=read()
+  assert.equal(pages.get(1)?.url,original)
+  assert.ok(original)
+  for(const n of [1,3]){
+    assert.equal(pages.get(n)?.inlineUrl,undefined)
+    assert.deepEqual(pages.get(n)?.notes,[])
+    assert.deepEqual(batch.lettering(101,n,job.id)?.notes,[])
+  }
+  assert.equal(pages.get(3)?.url,undefined)
+  assert.deepEqual(pages.get(2)?.notes,[speech])
+  assert.deepEqual(batch.lettering(101,2,job.id)?.notes,[speech])
+  assert.deepEqual((await batch.correctionContext(101,2)).lines,['右上・'+speech.translation])
+  assert.equal(db.prepare('SELECT notes FROM gpt_pages WHERE chapter_id=101 AND position=2').get()?.notes,JSON.stringify([speech,old]))
+  assert.deepEqual(batch.enqueue([101]).reused,[101])
+  assert.equal(log.edits,1)
 })
 
 test('only explicit content refusals qualify for checked notes',async()=>{
@@ -241,13 +328,14 @@ test('translation, proof and review constrain output to the actual batch, includ
       assert.match(body.instructions,/vernacular Cantonese/)
       if(name!=='review_spread')assert.match(JSON.stringify(body.input),/referenceOnly/)
       const {minItems,maxItems,items}=schema.properties.pages
+      if(name==='review_spread')assert.equal(items.properties.notes,undefined)
       assert.equal(minItems,positions.length)
       assert.equal(maxItems,positions.length)
       assert.deepEqual(items.properties.position.enum,positions)
       assert.ok(items.required.includes('position'))
       const pages=positions.toReversed().map(position=>name==='lettering'?
         {position,kind:'letter',lines:['右上・你好'],effects:[],decisions:[]}:name==='verify_translation'?
-        {position,complete:true,changes:[]}:{position,problem:'',notes:[],kind:'pass',line:0,bounds:[]})
+        {position,complete:true,changes:[]}:{position,problem:'',kind:'pass',line:0,bounds:[]})
       return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify({pages})}]}]})
     }
     const draft=await translatePanels(originals,context,settings.key,send)
@@ -263,7 +351,7 @@ test('wrong, missing and repeated review positions never pass as a matched pair'
   const pages=[11,12].map(position=>({position,width:90,height:135,image,blank:false}))
   for(const positions of [[1,2],[11],[11,11]]){
     const send=async()=>Response.json({status:'completed',output:[{content:[{type:'output_text',
-      text:JSON.stringify({pages:positions.map(position=>({position,problem:'',notes:[]}))})}]}]})
+      text:JSON.stringify({pages:positions.map(position=>({position,problem:''}))})}]}]})
     await assert.rejects(reviewSpread(pages,[image,image],{story,number:1,terms:[]},settings.key,send),/校對頁碼不符/)
   }
 })
@@ -274,7 +362,8 @@ test('correction requires a valid page and line, and cannot preserve decisions t
   const draft:Lettering[]=[{position:8,kind:'letter',lines:['右上・他是船長。'],effects:[],journal:[{anchor:'Captain',choice:'船長',context:'身分',position:8,number:1,confirmed:true}]}]
   const response=(line:number)=>async()=>Response.json({status:'completed',output:[{content:[{type:'output_text',
     text:JSON.stringify({pages:[{position:8,complete:true,changes:[{line,translation:'他是醫生。'}]}]})}]}]})
-  const args=[pages,draft,{story,number:1,terms:[]},settings.key] as const
+  const context:StoryContext={story,number:1,terms:[]}
+  const args=[pages,draft,context,settings.key] as const
   const edited=await proofread(...args,response(1))
   assert.deepEqual(edited.pages[0].lines,['右上・他是醫生。'])
   assert.deepEqual(edited.pages[0].journal,[])
@@ -656,7 +745,7 @@ test('an undecodable paid edit retains checked lines once and never replaces a p
 
 test('only a single evidenced, internal lettering issue qualifies for a small correction, with every outside pixel unchanged',async()=>{
   const dimensions={width:1024,height:1536}
-  const report:PageReport={kind:'lettering',line:1,notes:[],bounds:[250,310,145,113],position:1,problem:'對白缺字'}
+  const report:PageReport={kind:'lettering',line:1,bounds:[250,310,145,113],position:1,problem:'對白缺字'}
   const lines=['中央・明天見。']
   for(const invalid of [{kind:'meaning' as const},{kind:'missing' as const},{line:2},{problem:''},{bounds:[0,0,22,80]},
     {bounds:[40,40,810,240]},{bounds:[120,120,420,410]},{bounds:[30.5,12,42,36]},{bounds:[100,40,400]}])
@@ -694,8 +783,8 @@ test('a visual issue locks the script, leaves the clean sibling intact, and rech
     visits.push(pages.map(p=>p.position))
     if(visits.length===2)assert.ok(previous?.image.length&&previous.problem==='右上缺字')
     return {...usage,pages:pages.map((p):PageReport=>p.position===1&&!previous?
-      {position:1,kind:'lettering',problem:'右上缺字',line:1,bounds:[280,350,140,150],notes:[]}:
-      {position:p.position,kind:'pass',problem:'',notes:[]})}
+      {position:1,kind:'lettering',problem:'右上缺字',line:1,bounds:[280,350,140,150]}:
+      {position:p.position,kind:'pass',problem:''})}
   }
   const edit=model.edit
   model.edit=async(sheet,image,key)=>{
@@ -719,7 +808,7 @@ test('if rechecking a paid fix is interrupted, a restart verifies the saved cand
   let round=0
   model.review=async pages=>{
     if([2,3].includes(++round))throw new PageProblem('校對連線中斷。',true)
-    return {pages:pages.map(p=>({position:p.position,problem:p.position===1&&round===1?'漏字':'',notes:[]})),...usage}
+    return {pages:pages.map(p=>({position:p.position,problem:p.position===1&&round===1?'漏字':''})),...usage}
   }
   const [job]=batch.enqueue([101]).jobs
   await batch.idle();await batch.stop()
@@ -808,7 +897,7 @@ test('a single outage during image proof recovers automatically with no second i
 
 test('an uncertain visual report preserves checked dialogue without a speculative new edit',async t=>{
   const {batch,model,log}=await setup(t)
-  model.review=async pages=>({...usage,pages:pages.map(p=>({position:p.position,kind:'uncertain',problem:'證據不足',notes:[]}))})
+  model.review=async pages=>({...usage,pages:pages.map(p=>({position:p.position,kind:'uncertain',problem:'證據不足'}))})
   const [job]=batch.enqueue([101]).jobs;await batch.idle()
   assert.equal(job.status,'completed');assert.equal(job.printed,2);assert.equal(log.edits,1)
 })
@@ -836,7 +925,7 @@ test('if two pages need attention a malformed recheck on the first does not supp
   const {batch,model,log,store}=await setup(t)
   const review:typeof reviewSpread=async(pages,_image,_context,_key,_send,_script,previous)=>{
     if(previous&&pages[0].position===1)throw new PageProblem('核對頁碼不符。')
-    return {...usage,pages:pages.map(p=>({position:p.position,notes:[],problem:previous?'':'畫框缺角',kind:previous?'pass' as const:'art' as const}))}
+    return {...usage,pages:pages.map(p=>({position:p.position,problem:previous?'':'畫框缺角',kind:previous?'pass' as const:'art' as const}))}
   }
   Object.assign(model,{review})
   const [job]=batch.enqueue([101]).jobs;await batch.idle()
@@ -863,7 +952,7 @@ test('a report of missing script causes a fresh read of that page and checks the
   const review:typeof reviewSpread=async(pages,_image,_context,_key,_send,script,previous)=>{
     if(previous)assert.deepEqual(script,[['右上・船長，出發吧！','中央・稍等一下。']])
     return {...usage,pages:pages.map((p):PageReport=>p.position===2&&!previous?
-      {position:2,notes:[],problem:'少了一句',kind:'missing'}:{position:p.position,notes:[],problem:'',kind:'pass'})}
+      {position:2,problem:'少了一句',kind:'missing'}:{position:p.position,problem:'',kind:'pass'})}
   }
   Object.assign(model,{review})
   const [job]=batch.enqueue([101]).jobs;await batch.idle()

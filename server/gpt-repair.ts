@@ -6,7 +6,6 @@ import type { DirectPage } from './gpt-direct.js'
 export interface PageReport {
   position:number
   problem:string
-  notes:string[]
   kind?:'pass'|'lettering'|'meaning'|'missing'|'art'|'uncertain'
   line?:number
   bounds?:number[]

@@ -15,7 +15,8 @@ import { solidPage } from './page-plan.js'
 import { bestLayout } from './image-layout.js'
 import { mergeRepair, repairBox, type PageReport } from './gpt-repair.js'
 import { cachedOriginalPath, PremiumInputError } from './premium.js'
-import type { PageNote, PageRow } from './types.js'
+import { plotEffects, type InlineNote } from './plot-effects.js'
+import type { PageRow } from './types.js'
 
 type Status='queued'|'running'|'failed'|'review'|'cancelled'|'completed'
 interface Job {
@@ -25,6 +26,7 @@ interface Job {
 }
 interface Saved {
   chapter_id:number;position:number;source:string;file:string;notes:string;job_id:string
+  dialogue?:number|null
 }
 interface PageSource {
   opening?:(hid:string)=>Promise<{number:number;id:number}[]>
@@ -32,14 +34,23 @@ interface PageSource {
   original:(chapter:number,position:number)=>Promise<Buffer>
 }
 const providers={readStory,translate:translatePanels,proofread,edit:editImage,review:reviewSpread}
-function sideNoteCount(records:Map<number,Saved>){
-  return [...records.values()].filter(p=>!p.file&&JSON.parse(p.notes).length>0).length
+// Older pages store free-form sound descriptions after the checked dialogue.
+// The original script (same source only) supplies the boundary, not a word list.
+function visibleNotes(page:Saved){
+  const saved=JSON.parse(page.notes) as InlineNote[]
+  const dialogue=page.file?0:Math.min(page.dialogue??saved.length,saved.length)
+  const notes=[...saved.slice(0,dialogue),...plotEffects(saved.slice(dialogue))]
+  return {notes,dialogue}
 }
-function notes(lines:string[]):PageNote[]{
-  return lines.map(s=>{
+function sideNoteCount(records:Map<number,Saved>){
+  return [...records.values()].filter(p=>!p.file&&visibleNotes(p).notes.length>0).length
+}
+function notes(row:Lettering):InlineNote[]{
+  const dialogue=row.lines.map(s=>{
     const [label,...body]=s.split('・')
-    return {source:'',position:body.length?label.slice(0,18):'音效',translation:(body.length?body.join('・'):s).slice(0,360)}
+    return {source:'',position:body.length?label.slice(0,18):'',translation:(body.length?body.join('・'):s).slice(0,360)}
   })
+  return [...dialogue,...plotEffects(row.effects)]
 }
 type Context={job:Job;hid:string;number:number;terms:[string,string][];sources:Map<number,string>;warnings:Set<number>;
   revision?:{pages:Map<number,Saved>;scripts:Map<number,Lettering>}}
@@ -188,7 +199,10 @@ export class GptBatch {
   }
 
   private records(id:number,rows:PageRow[]) {
-    const saved=this.store.db.prepare('SELECT * FROM gpt_pages WHERE chapter_id=?').all(id) as unknown as Saved[]
+    const saved=this.store.db.prepare(`SELECT p.*, CASE WHEN p.file='' AND p.notes<>'[]'
+      THEN (SELECT json_array_length(s.content,'$.lines') FROM gpt_scripts s
+        WHERE s.chapter_id=p.chapter_id AND s.position=p.position AND s.source=p.source)
+      ELSE 0 END AS dialogue FROM gpt_pages p WHERE p.chapter_id=?`).all(id) as unknown as Saved[]
     const current=new Map(rows.map(p=>[p.position,p]))
     return new Map(saved.filter(r=>{
       const p=current.get(r.position)
@@ -198,23 +212,22 @@ export class GptBatch {
   }
 
   pages(id:number,rows:PageRow[]) {
-    return new Map([...this.records(id,rows)].map(([n,r])=>[n,{
-      version:r.job_id,
-      url:r.file?'/transcomic/api/premium/batch/'+id+'/'+n+'?v='+r.job_id:undefined,
-      inlineUrl:JSON.parse(r.notes).length?'/transcomic/api/premium/lettering/'+id+'/'+n+'?v='+r.job_id:undefined,
-      notes:JSON.parse(r.notes) as PageNote[],
-    }]))
+    return new Map([...this.records(id,rows)].map(([n,r])=>{
+      const {notes}=visibleNotes(r)
+      return [n,{
+        version:r.job_id,
+        url:r.file?'/transcomic/api/premium/batch/'+id+'/'+n+'?v='+r.job_id:undefined,
+        inlineUrl:notes.length?'/transcomic/api/premium/lettering/'+id+'/'+n+'?v='+r.job_id:undefined,
+        notes,
+      }] as const
+    }))
   }
   lettering(id:number,n:number,version:string){
     const rows=this.store.listPages(id)
     const r=this.records(id,rows).get(n)
-    if(!r||r.job_id!==version)return
-    const notes=JSON.parse(r.notes) as PageNote[]
-    if(!notes.length)return
-    const script=this.store.db.prepare("SELECT json_array_length(content,'$.lines') AS count FROM gpt_scripts WHERE chapter_id=? AND position=? AND source=?")
-      .get(id,n,r.source) as {count:number}|undefined
-    // A printed page already contains the dialogue. Only its effects remain.
-    return {notes,dialogue:r.file?0:script?.count??notes.length,file:r.file,original:rows.find(p=>p.position===n)?.original_path}
+    if(!r||r.job_id!==version||r.notes==='[]')return
+    // An already-open reader may still have a URL for a now-hidden overlay.
+    return {...visibleNotes(r),file:r.file,original:rows.find(p=>p.position===n)?.original_path}
   }
   file(id:number,n:number,version:string){
     const r=this.records(id,this.store.listPages(id)).get(n)
@@ -382,7 +395,7 @@ export class GptBatch {
       else this.slots++
     }
   }
-  private async save(c:Context,p:DirectPage,notes:PageNote[],image?:Buffer){
+  private async save(c:Context,p:DirectPage,notes:InlineNote[],image?:Buffer){
     const j=c.job,id=j.chapter_id,n=p.position
     this.check(j)
     const file=image?'premium-books/'+id+'/'+j.id+'-'+n+'.png':''
@@ -555,7 +568,7 @@ export class GptBatch {
     const row:Lettering|undefined=script&&JSON.parse(String(script.content))
     const context=active?this.before({job:active,hid,number:chapter.number,terms,sources:new Map(),warnings:new Set()},story,position)
       :{story,terms,number:chapter.number,position}
-    return {context,lines:[...row?.lines??[],...row?.effects??[]]}
+    return {context,lines:row?.lines??[]}
   }
 
   private async script(c:Context,panels:DirectPage[]){
@@ -568,7 +581,7 @@ export class GptBatch {
         .get(job.chapter_id,p.position,c.sources.get(p.position)!) as {content:string}|undefined
       if(saved){
         const stored=JSON.parse(saved.content) as Lettering
-        if(stored.kind!=='unclear'&&![...stored.lines,...stored.effects].some(hasDialect))scripts.set(p.position,stored)
+        if(stored.kind!=='unclear'&&!stored.lines.some(hasDialect))scripts.set(p.position,{...stored,effects:plotEffects(stored.effects)})
       }
     }
     const missing=panels.filter(p=>!scripts.has(p.position))
@@ -588,7 +601,7 @@ export class GptBatch {
         // glossary when the pair was translated. Check the second page again
         // locally before deciding whether it needs a focused read.
         const updated=row.journal?.length&&page.position!==panels[0].position?this.before(c,story,page.position):context
-        if(row.kind==='unclear'||[...row.lines,...row.effects].some(hasDialect)||
+        if(row.kind==='unclear'||row.lines.some(hasDialect)||
           row.journal?.length&&conflictingTerms(row,sceneContext(updated).glossary).length){
           const focus={...this.before(c,story,page.position),edges:await this.nearby(c,page.position)}
           try{
@@ -607,7 +620,7 @@ export class GptBatch {
             row={...original,kind:'unclear'}
           }
         }
-        if([...row.lines,...row.effects].some(hasDialect))row={...row,kind:'unclear'}
+        if(row.lines.some(hasDialect))row={...row,kind:'unclear'}
         scripts.set(row.position,row)
         if(row.kind!=='unclear'){
           if(c.revision)c.revision.scripts.set(row.position,row)
@@ -689,12 +702,12 @@ export class GptBatch {
     const edit:DirectPage[]=[],text:Lettering[]=[]
     for(const [i,page] of panels.entries()){
       const row=rows[i]
-      const dialect=[...row.lines,...row.effects].some(hasDialect)
+      const dialect=row.lines.some(hasDialect)
       if(row.kind==='unclear'||dialect){
         if(!c.warnings.has(page.position))this.flag(c,page.position,dialect?'譯文仍含粵語口語。':'未能完整核對對白，請檢查跨頁或細字。')
         continue
       }
-      if(row.kind==='art'||!row.lines.length){await this.save(c,page,notes(row.effects));continue}
+      if(row.kind==='art'||!row.lines.length){await this.save(c,page,notes(row));continue}
       edit.push(page);text.push(row)
     }
     if(!edit.length)return
@@ -714,14 +727,14 @@ export class GptBatch {
       if(c.revision&&!fits(fresh))throw new PageProblem('譯圖尺寸不符，已保留原有版本。')
       const output=fits(fresh)?await this.render(c,fresh,text.filter((_,i)=>!staged[i]),context):undefined
       if(!output){
-        for(const [i,page] of edit.entries())if(!staged[i])await this.save(c,page,notes([...text[i].lines,...text[i].effects]))
+        for(const [i,page] of edit.entries())if(!staged[i])await this.save(c,page,notes(text[i]))
       }else{
         await fs.promises.mkdir(drafts,{recursive:true,mode:0o700})
         for(const [i,page] of fresh.entries()){
           if(await solidPage(output[i])){
             const row=text[edit.indexOf(page)]
             if(c.revision)this.flag(c,page.position,'譯圖沒有內容。')
-            else await this.save(c,page,notes([...row.lines,...row.effects]))
+            else await this.save(c,page,notes(row))
             continue
           }
           const name=file(job.id,page.position)
@@ -758,7 +771,6 @@ export class GptBatch {
     const {job}=c,id=job.chapter_id
     if(detection.position!==p.position)throw new PageProblem('校對頁碼不符。')
     let issue=detection.problem.trim().slice(0,350)
-    let effects=detection.notes
     if(issue){
       const focus={...context,position:p.position,edges:await this.nearby(c,p.position)}
       // A verified script stays locked for a purely visual defect. A reported
@@ -772,7 +784,7 @@ export class GptBatch {
         row=checked.pages[0]
       }
       if(row.position!==p.position)throw new PageProblem('校對頁碼不符。')
-      if(row.kind!=='letter'||!row.lines.length||[...row.lines,...row.effects].some(hasDialect)){
+      if(row.kind!=='letter'||!row.lines.length||row.lines.some(hasDialect)){
         this.flag(c,p.position,'譯稿與原圖未能核對。')
         if(!c.revision)this.store.db.prepare('DELETE FROM gpt_scripts WHERE chapter_id=? AND position=?').run(id,p.position)
       }else{
@@ -802,12 +814,12 @@ export class GptBatch {
             const review=await this.inspectDraft(job,[p],[corrected],focus,[row.lines],{image:edited,problem:issue})
             if(review.pages[0].position!==p.position)throw new PageProblem('校對頁碼不符。')
             issue=review.pages[0].problem.trim().slice(0,350)
-            if(!issue){edited=corrected;effects=review.pages[0].notes}
+            if(!issue)edited=corrected
           }
         }
         if(issue){
           if(c.revision)this.flag(c,p.position,'譯圖與已核對的譯稿不符。')
-          else await this.save(c,p,notes([...row.lines,...row.effects]))
+          else await this.save(c,p,notes(row))
         }
       }
     }
@@ -815,7 +827,7 @@ export class GptBatch {
       if(!c.revision)this.store.db.prepare('INSERT OR REPLACE INTO gpt_review(chapter_id,position,source,feedback) VALUES(?,?,?,?)')
         .run(id,p.position,c.sources.get(p.position)!,issue)
     }else{
-      await this.save(c,p,notes((row.effects.length?row.effects:effects).slice(0,5)),edited)
+      await this.save(c,p,plotEffects(row.effects),edited)
     }
     await fs.promises.unlink(file).catch(()=>{})
     if(!c.revision)this.store.db.prepare('DELETE FROM gpt_drafts WHERE chapter_id=? AND position=?').run(id,p.position)
