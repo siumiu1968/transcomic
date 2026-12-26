@@ -728,6 +728,7 @@ export class GptBatch {
       for(const [i,p] of panels.entries())for(const edge of p.seams??[])if(edge.clean){
         const side=edge.upper===p.position?'bottom':'top'
         sheet.prompt+='\nStrip '+(i+1)+', '+side+' edge: remove all clipped source lettering, preserving the background. '+
+          (edge.inverse?'Remove the white letters and their glow. Preserve the underlying art and contrast. Never add a white patch. ':'')+
           (edge.owner===p.position?'Set its complete approved sentence inside the source text area clear of the cut.':
             'The other strip holds the whole sentence. Restore only the background under this fragment. Keep unrelated lettering as scripted.')
       }

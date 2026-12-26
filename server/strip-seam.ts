@@ -3,15 +3,81 @@ import { balloons, sideRoom } from './balloons.js'
 import { inputImage } from './gpt-story.js'
 import type { DirectPage } from './gpt-direct.js'
 
-export type Seam={upper:number;lower:number;image:Buffer;owner?:number;aligned?:boolean;fixed?:boolean;room?:{x:number;width:number};cut?:number[];clean?:boolean}
+export type Seam={upper:number;lower:number;image:Buffer;owner?:number;aligned?:boolean;fixed?:boolean;room?:{x:number;width:number};cut?:number[];clean?:boolean;inverse?:boolean}
 export const seamInstructions='joinedEdge identifies a possible cut between strips. Any accompanying close-up is context only, never another page. When aligned=true, all original lettering is already on owner within its original balloon. Leave its opposite empty half blank. When fixed=true, a neighboring translation is protected. Never transfer dialogue to or from that strip. Use the close-up to read clipped words and mark unclear if placement cannot be resolved. Otherwise translate a split balloon once on owner, or the strip with more lettering (upper on ties). Do not combine separate balloons. Ignore decorative sounds.'
 export function addSeams(content:Record<string,unknown>[],pages:DirectPage[]){
-  for(const {image,upper,lower,owner,aligned,fixed,cut,clean} of new Set(pages.flatMap(p=>p.seams??[]))){
-    content.push({type:'input_text',text:JSON.stringify({joinedEdge:{upper,lower,owner,aligned,fixed,cut:!!cut&&!aligned||undefined,clean}})})
+  for(const {image,upper,lower,owner,aligned,fixed,cut,clean,inverse} of new Set(pages.flatMap(p=>p.seams??[]))){
+    content.push({type:'input_text',text:JSON.stringify({joinedEdge:{upper,lower,owner,aligned,fixed,cut:!!cut&&!aligned||undefined,clean,inverse}})})
     // No extra vision tokens when all the source letters are already on the
     // owner strip. Send a single reference only for an unresolved cut.
     if(!aligned)content.push(inputImage(image))
   }
+}
+
+// White captions can be surrounded by dark ink even on a bright picture.
+// Follow connected letter shapes across the cut, never the dark gaps or
+// shadows between them. The result is evidence for review, not an erase mask.
+export function inverseStrokes(data:Buffer,w:number,cut:number){
+  const h=data.length/(w*4),radius=Math.round(w*.105)
+  if(cut<=0||cut>=h)return []
+  const start=Math.max(0,cut-radius),end=Math.min(h,cut+radius)
+  const lit=(p:number)=>{
+    const i=p*4
+    return data[i+3]===255&&Math.min(data[i],data[i+1],data[i+2])>190&&data[i]+data[i+1]+data[i+2]>652
+  }
+  const seeds:number[]=[]
+  for(let x=1;x<w-1;x++){
+    const p=cut*w+x
+    if(lit(p)&&lit(p-w)&&!lit(p-1))seeds.push(p)
+  }
+  if(seeds.length<4)return []
+  const seen=new Uint16Array((end-start)*w),queue=new Int32Array(seen.length)
+  const letters:{x:number;right:number;top:number;bottom:number;area:number;marks:number[]}[]=[]
+  for(const seed of seeds){
+    if(seen[seed-start*w])continue
+    const id=seed%w
+    let left=w,right=0,top=h,bottom=0,count=1
+    seen[seed-start*w]=id;queue[0]=seed
+    const visit=(n:number)=>{
+      const j=n-start*w
+      if(j<0||j>=seen.length||seen[j]||!lit(n))return
+      seen[j]=id;queue[count++]=n
+    }
+    for(let i=0;i<count;i++){
+      const p=queue[i],x=p%w,row=Math.floor(p/w)
+      left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,row);bottom=Math.max(bottom,row)
+      visit(p-w);visit(p+w)
+      if(x>0)visit(p-1)
+      if(x<w-1)visit(p+1)
+    }
+    const height=bottom-top+1,width=right-left+1
+    if(!left||right===w-1||top===start||bottom===end-1||
+       height<Math.max(7,w*.013)||height>w*.091||width<height*.17||width>height*1.4||
+       count<height*width*.17||count>height*width*.79)continue
+    // A pale island inside an outlined letter (e.g. D) is not another glyph.
+    const last=letters.at(-1)
+    if(last&&left<last.right&&top>last.top&&bottom<last.bottom)continue
+    const marks:number[]=[]
+    const crossing=(x:number)=>seen[(cut-start)*w+x]===id&&seen[(cut-start-1)*w+x]===id
+    for(let x=left;x<=right;x++){
+      if(!crossing(x))continue
+      const first=x
+      while(x<right&&crossing(x+1))x++
+      marks.push(Math.floor((first+x)/2))
+    }
+    if(marks.length)letters.push({x:left,right,top,bottom,area:count,marks})
+  }
+  const strokes:number[]=[]
+  for(let i=3;i<letters.length;i++){
+    const group=letters.slice(i-3,i+1)
+    const height=group[0].bottom-group[0].top+1
+    if(group.some((g,j)=>Math.abs(g.top-group[0].top)>height*.19||Math.abs(g.bottom-group[0].bottom)>height*.19||
+      j&&g.x-group[j-1].x>height*1.75))continue
+    const area=group.map(g=>g.area)
+    if(Math.max(...area)<Math.min(...area)*1.12)continue
+    for(const g of group)strokes.push(...g.marks)
+  }
+  return [...new Set(strokes)]
 }
 
 // Look for several thin strokes continuing through the actual cut, separated
@@ -77,9 +143,15 @@ export async function inspectSeam(a:DirectPage,b:DirectPage){
      Math.max(a.height,b.height)<=w*1.65||Math.min(a.height,b.height)<w*.31)return
   const depth=Math.min(Math.floor(w*.82),Math.floor(a.height/2),Math.floor(b.height/2),Math.floor(2_000_000/w))
   const data=Buffer.concat(await Promise.all([strip(a,depth,true),strip(b,depth,false)]))
-  if(!edgeText(data,w,depth))return
-  const targets=balloons(data,w,depth*2).filter(({ink,linked})=>linked===undefined&&ink.y+2<depth&&ink.y+ink.height-2>depth)
+  const light=inverseStrokes(data,w,depth)
+  if(!light.length&&!edgeText(data,w,depth))return
+  const targets=light.length?[]:balloons(data,w,depth*2).filter(({ink,linked})=>linked===undefined&&ink.y+2<depth&&ink.y+ink.height-2>depth)
   const target=targets.length===1?targets[0]:undefined
+  const top=cutStrokes(data,w,depth-1),bottom=cutStrokes(data,w,depth)
+  const cut=top.filter(x=>bottom.some(z=>Math.abs(x-z)<=2))
+  // The narrow gaps in a regular row of bright dots or ornaments can also
+  // resemble dark ink. Ignore exact repeats outside a confirmed balloon.
+  if(!light.length&&!target&&cut.length>=6&&cut.every((x,i)=>!i||x-cut[i-1]===cut[1]-cut[0]))return
   // Give ambiguous lettering (including narration on a background) joined
   // pixels as reference only. Do not erase or relocate it.
   const crop=target?.ink
@@ -89,9 +161,8 @@ export async function inspectSeam(a:DirectPage,b:DirectPage){
   const image=await sharp(data,raw(w,depth*2)).extract({left,top:depth-band,width:right-left,height:band*2})
     .resize({width:800,withoutEnlargement:true}).jpeg({quality:94}).toBuffer()
   const ref:Seam={upper:a.position,lower:b.position,image}
-  const top=cutStrokes(data,w,depth-1),bottom=cutStrokes(data,w,depth)
-  const cut=top.filter(x=>bottom.some(z=>Math.abs(x-z)<=2))
-  if(cut.length>=4)ref.cut=cut
+  if(light.length){ref.cut=light;ref.inverse=true}
+  else if(cut.length>=4)ref.cut=cut
   if(target)ref.owner=sideRoom(target,depth).y<depth?a.position:b.position
   return {ref,target,data,depth}
 }
@@ -149,7 +220,12 @@ export async function clippedDialogue(page:DirectPage,edited:Buffer){
       const top=page.position===edge.upper?page.height-1:0
       const row=await sharp(edited).extract({left:0,top,width:page.width,height:1})
         .removeAlpha().greyscale().raw().toBuffer()
-      if(edge.cut.filter(x=>row[x]<172).length>=edge.cut.length*.5)return true
+      // A restored pale background is not a surviving white letter. The
+      // original bright core must still contrast with its local shadow.
+      const margin=Math.ceil(page.width*.012)
+      const retained=edge.cut.filter(x=>edge.inverse?
+        row[x]>204&&row.subarray(Math.max(0,x-margin),x+margin+1).some(tone=>tone<185):row[x]<172)
+      if(retained.length>=edge.cut.length*.5)return true
     }
     if(!edge.aligned||!edge.room)continue
     const {x,width}=edge.room
