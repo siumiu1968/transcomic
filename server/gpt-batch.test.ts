@@ -85,16 +85,51 @@ async function setup(t:TestContext,options:{provider?:boolean;blank?:boolean;edi
 
 // Outlined ABCD, cut through every glyph. Paths keep the fixture independent
 // of fonts installed on the build host.
-async function cutWord(position=6){
-  const spread=Buffer.from(`<svg width="400" height="1600"><rect width="400" height="1600" fill="#8ca"/>
+const glyphs='M145 813L155 787L165 813M149 804H161 M175 813V787H185Q199 793 185 800Q199 813 185 813Z '+
+  'M220 792Q198 776 198 800T220 808 M230 813V787H240Q261 800 240 813Z'
+async function cutWord(position=6,content=`<rect width="400" height="1600" fill="#8ca"/>
     <ellipse cx="200" cy="840" rx="140" ry="190" fill="white" stroke="black" stroke-width="4"/>
-    <path d="M145 813L155 787L165 813M149 804H161 M175 813V787H185Q199 793 185 800Q199 813 185 813Z
-      M220 792Q198 776 198 800T220 808 M230 813V787H240Q261 800 240 813Z" stroke="#803030" stroke-width="4" fill="none"/></svg>`)
+    <path d="${glyphs}" stroke="#803030" stroke-width="4" fill="none"/>`){
+  const spread=Buffer.from(`<svg width="400" height="1600">${content}</svg>`)
   return Promise.all([0,1].map(async(i):Promise<DirectPage>=>({
     image:await sharp(spread).extract({left:0,top:i*800,width:400,height:800}).png().toBuffer(),
     position:position+i,width:400,height:800,blank:false,
   })))
 }
+
+test('cross-strip white lettering is read as a pair, never erased as white paper, and checked on both edges',async()=>{
+  for(const color of ['#131433','#f5f5f5']){
+    const [a,b]=await cutWord(6,`<rect width="400" height="1600" fill="${color}"/>
+      <path d="${glyphs}" stroke="#252552" stroke-width="14" stroke-linecap="round" fill="none"/>
+      <path d="${glyphs}" stroke="white" stroke-width="4" fill="none"/>`)
+    const originals=[a.image,b.image]
+    const seam=await inspectSeam(a,b)
+    assert.ok(seam?.ref.inverse)
+    assert.ok((seam.ref.cut?.length??0)>=4)
+    assert.equal(seam.target,undefined)
+    assert.equal(await alignSeam(a,b,seam),false)
+    a.seams=b.seams=[seam.ref]
+    const context:Record<string,unknown>[]=[]
+    addSeams(context,[a,b])
+    assert.equal(context.filter(v=>v.type==='input_image').length,1)
+    seam.ref.clean=true
+    const cleared=await sharp({create:{width:400,height:800,channels:3,background:color}}).png().toBuffer()
+    for(const [i,p] of [a,b].entries()){
+      assert.equal(p.image,originals[i])
+      assert.equal(await clippedDialogue(p,p.image),true)
+      assert.equal(await clippedDialogue(p,cleared),false)
+    }
+  }
+})
+
+test('bright patterns, outlines and halftones do not request joined context',async()=>{
+  for(const mark of ['<circle r="6"/>','<circle r="6" stroke="white" stroke-width="2" fill="none"/>',
+    '<rect width="3" y="-150" height="310"/>','<path d="M0 -10l2 8l7 2l-7 2l-2 8l-2-8l-7-2l7-2z"/>']){
+    const ornaments=Array.from({length:16},(_,i)=>`<g transform="translate(${54+18*i} 800)">${mark}</g>`)
+    const [a,b]=await cutWord(6,`<rect width="400" height="1600" fill="#101020"/><g fill="white">${ornaments.join('')}</g>`)
+    assert.equal(await inspectSeam(a,b),undefined,mark)
+  }
+})
 
 test('a cut word is moved intact to one side, without changing page geometry or drawing outside its balloon',async()=>{
   const [a,b]=await cutWord(),original=[a.image,b.image]
