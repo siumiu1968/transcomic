@@ -1,4 +1,5 @@
-import sharp from 'sharp'
+import sharp,{type OverlayOptions} from 'sharp'
+import { balloons, pagePixels, replaceDialogue, type Balloon } from './balloons.js'
 import { balanceTranslationLines, normalizeDisplayText } from './renderer.js'
 import { plotEffects, type InlineNote, type PlotEffect } from './plot-effects.js'
 
@@ -15,7 +16,7 @@ function texture(data:Buffer,width:number,height:number){
     let total=0
     for(let x=0;x<width;x++){
       const i=y*width+x
-      total+=Math.min(1,((x?Math.abs(data[i]-data[i-1]):0)+(y?Math.abs(data[i]-data[i-width]):0))/60)
+      total+=(data[i]<238?.35:0)+Math.min(1,((x?Math.abs(data[i]-data[i-1]):0)+(y?Math.abs(data[i]-data[i-width]):0))/60)
       map[(y+1)*stride+x+1]=total+map[y*stride+x+1]
     }
   }
@@ -37,7 +38,7 @@ function pixels([x,y,width,height]:number[],w:number,h:number):Box{
 
 // A sound must fit the nominated blank patch beside its own lettering.
 // Never search another panel or move/shrink dialogue to make room for it.
-function soundLabels(effects:PlotEffect[],placed:Label[],w:number,h:number){
+function soundLabels(effects:PlotEffect[],placed:Label[],w:number,h:number,reserved:Box[]){
   const originals=effects.map(e=>pixels(e.bounds,w,h))
   const size=Math.min(32,Math.round(w*.017))
   if(size<10)return
@@ -49,18 +50,21 @@ function soundLabels(effects:PlotEffect[],placed:Label[],w:number,h:number){
     const box={x,y,w:width,h:height}
     const dx=Math.max(0,x-origin.x-origin.w,origin.x-x-width)
     const dy=Math.max(0,y-origin.y-origin.h,origin.y-y-height)
-    if(Math.hypot(dx,dy)>size*3||originals.some(o=>overlaps(o,box))||placed.some(p=>overlaps(p,box)))continue
+    if(Math.hypot(dx,dy)>size*3||[...originals,...placed,...reserved].some(o=>overlaps(o,box)))continue
     placed.push({...box,lines:[e.translation],size,effect:true,origin})
   }
 }
 
-export function layoutLabels(notes:InlineNote[],dialogue:number,w:number,h:number,cost:(b:Box,w:number,h:number)=>number){
+export function layoutLabels(notes:InlineNote[],dialogue:number,w:number,h:number,cost:(b:Box,w:number,h:number)=>number,reserved:Box[]=[]){
   const entries=notes.slice(0,dialogue).flatMap(note=>'position' in note?
     [{position:note.position,text:normalizeDisplayText(note.translation)}]:[]).filter(n=>n.text)
   const effects=plotEffects(notes.slice(dialogue))
-  // Retry packing at a smaller font if different lines share a location.
-  for(let size=Math.max(1,Math.min(76,Math.round(w*.041)));size>=1;size--){
+  const preferred=Math.max(1,Math.min(42,Math.round(w*.028)))
+  let best:Label[]=[],bestScore=Infinity
+  // A slightly smaller label on blank paper is preferable to touching art.
+  for(let size=preferred;size>=1;size--){
     const placed:Label[]=[]
+    let busy=0
     for(const {position,text} of entries){
       const font=size
       const lines=balanceTranslationLines(text,w*(text.length>38?.74:.44),font)
@@ -75,25 +79,104 @@ export function layoutLabels(notes:InlineNote[],dialogue:number,w:number,h:numbe
         const x=gap+Math.round(rx*xi/16),y=gap+Math.round(ry*yi/24)
         if(placed.some(p=>x<p.x+p.w+gap&&x+bw+gap>p.x&&y<p.y+p.h+gap&&y+bh+gap>p.y))continue
         const box={x,y,w:bw,h:bh}
-        const candidate=cost(box,w,h)*1.4+((x+bw/2)/w-ax)**2+((y+bh/2)/h-ay)**2*1.7
+        if(reserved.some(other=>overlaps(other,box)))continue
+        const detail=cost(box,w,h)
+        // Give an empty patch absolute priority for old, unlocated text.
+        // On a full-bleed page prefer quiet outer margins over the focal area.
+        const edge=Math.min(x/w,(w-x-bw)/w,y/h,(h-y-bh)/h)
+        const candidate=(detail>.006?2+edge:0)+detail*9+((x+bw/2)/w-ax)**2+((y+bh/2)/h-ay)**2*1.7
         if(candidate<score){score=candidate;chosen={...box,lines,size:font,effect:false}}
       }
       if(!chosen)break
+      const detail=cost(chosen,w,h)
+      if(detail>.006)busy+=1+detail
       placed.push(chosen)
     }
     if(placed.length===entries.length){
-      soundLabels(effects,placed,w,h)
-      return placed
+      const penalty=busy+(preferred-size)/preferred
+      if(penalty<bestScore){best=placed;bestScore=penalty}
+      if(!busy||size<=preferred*.77){
+        soundLabels(effects,best,w,h,reserved)
+        return best
+      }
     }
   }
+  if(best.length){soundLabels(effects,best,w,h,reserved);return best}
   throw new Error('譯文字數超出畫面可放置範圍。')
 }
 
-export async function inlineLettering(file:string|Buffer,notes:InlineNote[],dialogue:number){
-  const base=sharp(file,{limitInputPixels:40_000_000}).rotate()
+// Match in both directions. Two scripts pointing at one bubble, two plausible
+// bubbles for one hint, or a contradictory hint must not erase either source.
+function distance(note:InlineNote,target:Balloon,w:number,h:number){
+  if(!('position' in note)||/旁白|標題|招牌|格外/u.test(note.position))return Infinity
+  const {x,y,width,height}=target.ink
+  const dx=(x+width/2)/w-(/左/.test(note.position)?.24:/右/.test(note.position)?.76:.5)
+  const dy=(y+height/2)/h-(/上|頂/.test(note.position)?.18:/下|底/.test(note.position)?.82:.5)
+  return dx*dx+dy*dy
+}
+function matches(note:InlineNote,targets:Balloon[],w:number,h:number){
+  const scores=targets.map(target=>({target,score:distance(note,target,w,h)})).sort((a,b)=>a.score-b.score)
+  if(scores.length&&scores[0].score<.16&&(!scores[1]||scores[1].score-scores[0].score>.045))return scores[0].target
+}
+
+export function matchDialogue(speech:InlineNote[],targets:Balloon[],w:number,h:number){
+  const score=(i:number,t:Balloon)=>distance(speech[i],t,w,h)
+  if(speech.length===2&&targets.length===2){
+    const [a,b]=targets
+    const ab=score(0,a)+score(1,b),ba=score(0,b)+score(1,a)
+    const [first,last]=ab<ba?[a,b]:[b,a]
+    // "Upper" and "lower" in a linked pair are relative to that pair.
+    // Require both cues to agree with the order inside that very balloon.
+    const linked=a.linked!==undefined&&a.linked===b.linked
+    const upper=speech[first.ink.y<last.ink.y?0:1],lower=speech[first.ink.y<last.ink.y?1:0]
+    const ordered=linked&&'position' in upper&&'position' in lower&&/上|頂/u.test(upper.position)&&/下|底/u.test(lower.position)
+    const max=ordered?.30:.16
+    if(Math.abs(ab-ba)>.08&&score(0,first)<max&&score(1,last)<max)return [first,last]
+  }
+  const mapping=speech.map(note=>matches(note,targets,w,h))
+  return mapping.map((t,i)=>{
+    if(!t||t.linked!==undefined&&!targets.filter(other=>t.linked===other.linked).every(other=>mapping.includes(other)))return
+    const other=mapping.findIndex((v,j)=>v===t&&i!==j)
+    if(other<0||speech.length===2&&score(i,t)<.035&&score(other,t)>.12)return t
+  })
+}
+
+export function inlineLettering(file:string|Buffer,notes:InlineNote[],dialogue:number):Promise<Buffer>
+export function inlineLettering(file:string|Buffer,notes:InlineNote[],dialogue:number,strict:true):Promise<Buffer|undefined>
+export async function inlineLettering(file:string|Buffer,notes:InlineNote[],dialogue:number,strict=false):Promise<Buffer|undefined>{
+  let base=sharp(file,{limitInputPixels:40_000_000}).rotate()
   const {width:w,height:h}=(await base.metadata()).autoOrient
-  const preview=dialogue?await base.clone().resize(120,240,{fit:'inside'}).removeAlpha().greyscale().raw().toBuffer({resolveWithObject:true}):null
-  const labels=layoutLabels(notes,dialogue,w,h,preview?texture(preview.data,preview.info.width,preview.info.height):()=>0)
+  const reserved:Box[]=[]
+  if(dialogue&&w*h<=4_000_000){
+    const data=await pagePixels(file)
+    const targets=balloons(data,w,h)
+    if(!targets.length)targets.push(...balloons(data,w,h,true))
+    for(const {room:{x,y,width,height}} of targets)reserved.push({x,y,w:width,h:height})
+    const speech=notes.slice(0,dialogue),rest:InlineNote[]=[]
+    const mapping=matchDialogue(speech,targets,w,h)
+    const layers:OverlayOptions[]=[]
+    for(const [i,note] of speech.entries()){
+      const target=mapping[i]
+      const layer=target&&await replaceDialogue(data,w,target,note.translation)
+      if(!layer&&target?.linked!==undefined){
+        // Discard the entire working copy if either linked text cannot fit.
+        layers.length=0
+        break
+      }
+      if(!layer||!target){rest.push(note);continue}
+      layers.push(layer)
+    }
+    if(layers.length){
+      const edited=sharp(data,{raw:{width:w,height:h,channels:4}}).composite(layers).png({compressionLevel:2})
+      if(!rest.length&&notes.length===dialogue)return edited.toBuffer()
+      base=sharp(await edited.toBuffer())
+      notes=[...rest,...notes.slice(dialogue)]
+      dialogue=rest.length
+    }
+  }
+  if(strict&&dialogue)return
+  const preview=dialogue?await base.clone().resize(300,600,{fit:'inside'}).removeAlpha().greyscale().raw().toBuffer({resolveWithObject:true}):null
+  const labels=layoutLabels(notes,dialogue,w,h,preview?texture(preview.data,preview.info.width,preview.info.height):()=>0,reserved)
   const safe:Label[]=[]
   for(const label of labels){
     if(label.origin){
@@ -113,10 +196,10 @@ export async function inlineLettering(file:string|Buffer,notes:InlineNote[],dial
   if(!safe.length)return base.png({compressionLevel:2}).toBuffer()
   const overlay=safe.map(({x,y,w:width,h:height,size,lines,effect})=>{
     const cx=x+width/2,cy=y+height/2
-    const plate=effect?'':'<rect x="'+(x+1)+'" y="'+(y+1)+'" width="'+(width-2)+'" height="'+(height-2)+'" rx="'+size*.48+'" fill="#fff" fill-opacity=".97" stroke="#24202a" stroke-width="'+Math.max(1,size*.045)+'"/>'
-    return plate+lines.map((line,i)=>{
+    return lines.map((line,i)=>{
       const tag='<text x="'+cx+'" y="'+(cy+size*(.355+(i-(lines.length-1)/2)*1.28))+'" text-anchor="middle" font-size="'+size+'" font-weight="'+(effect?500:600)+'"'
-      return tag+' fill="#18141c">'+xml(line)+'</text>'
+      const halo=effect?'':tag+' stroke="#fff" stroke-width="'+(size*.15)+'" stroke-linejoin="round">'+xml(line)+'</text>'
+      return halo+tag+' fill="#18141c">'+xml(line)+'</text>'
     }).join('')
   }).join('')
   const input=Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="'+w+'" height="'+h+'" font-family="Noto Sans CJK HK, sans-serif">'+overlay+'</svg>')
