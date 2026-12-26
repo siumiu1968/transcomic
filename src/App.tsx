@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { BookMarked, Compass, Languages, ListChecks, Moon, Sun } from 'lucide-react'
-import { AccessCheckError, api, errorText, hrefFor, parseRoute, readLocal, writeLocal } from './api'
+import { AccessCheckError, api, ConnectionError, errorText, hrefFor, parseRoute, readLocal, resumeReadingSync, writeLocal } from './api'
+import { useReconnect } from './useReconnect'
 import { Account } from './Account'
 import { useAccount } from './useAccount'
 import { BookView } from './BookView'
@@ -17,24 +18,48 @@ const areas = [
   {id:'library', label:'我的書庫',icon:BookMarked},
   {id:'jobs', label:'翻譯進度',icon:ListChecks},
 ] as const
+// A failed shelf must not discard a successful permission check or leave
+// its error on every tab. Keep the last good response during a refresh.
+function useResource<T>(path:string, version:number, visible:boolean) {
+  const [value,setValue]=useState<T>()
+  const [error,setError]=useState<unknown>()
+  const [retry,setRetry]=useState(0)
+  useReconnect(error instanceof ConnectionError,()=>setRetry(n=>n+1),visible)
+  useEffect(()=>{
+    const c=new AbortController()
+    void api<T>(path,{signal:c.signal}).then(result=>{
+      if(!c.signal.aborted){setValue(result);setError(undefined)}
+    }).catch(e=>{if(!c.signal.aborted)setError(e)})
+    return()=>c.abort()
+  },[path,version,retry])
+  return {value,error}
+}
+
 export default function App({android}: {android:boolean}) {
   const user = useAccount()
   const [route,setRoute]=useState(parseRoute)
   const { root, remember, beforeRoute, preview }=useCardTravel(route)
   useMotion(root)
-  const [library,setLibrary]=useState<Series[]>([])
-  const [loading,setLoading]=useState(true)
+  const [version,setVersion]=useState(0)
+  const onShelf=route.area==='library'&&!route.book
+  const onJobs=route.area==='jobs'&&!route.book
+  const shelf=useResource<{items:Series[]}>('/library',version,onShelf||!!route.read)
+  const permissions=useResource<Status>('/translation-status',version,onJobs||!!route.book||!!route.read)
+  const library=shelf.value?.items??[]
+  const status=permissions.value
+  const loading=(!shelf.value&&!shelf.error)||(!status&&!permissions.error)
   const [jobs,setJobs]=useState<Job[]>([])
   const [active,setActive]=useState(0)
-  const [status,setStatus]=useState<Status>()
-  const [initialError,setInitialError]=useState<unknown>()
   const [jobsError,setJobsError]=useState<unknown>()
-  const error=initialError??(route.area==='jobs'&&!route.book?jobsError:undefined)
-  const blocked=error instanceof AccessCheckError
+  const access=[shelf.error,permissions.error,onJobs&&jobsError].find(e=>e instanceof AccessCheckError)
+  const error=access??(onJobs?jobsError:undefined)
+    ??(onShelf||route.read?shelf.error:undefined)
+    ??(onJobs||route.book||route.read?permissions.error:undefined)
+  const readerReady=!access&&shelf.value&&status
+  const blocked=!!access||!!route.read||(onShelf&&!shelf.value)||(onJobs&&!!jobsError&&!jobs.length)
   const [toast,notify]=useState('')
   const [theme,setTheme]=useState(()=>readLocal<'light'|'dark'|'auto'>('theme','auto'))
   const [keyboard,setKeyboard]=useState(false)
-  const [version,setVersion]=useState(0)
   const [systemDark,setSystemDark]=useState(()=>matchMedia('(prefers-color-scheme: dark)').matches)
   const main=useRef<HTMLDivElement>(null)
   const dark=theme==='auto'?systemDark:theme==='dark'
@@ -78,14 +103,6 @@ export default function App({android}: {android:boolean}) {
   },[toast])
   useEffect(()=>{
     const c=new AbortController()
-    const signal=c.signal
-    void Promise.all([api<{items:Series[]}>('/library',{signal}),api<Status>('/translation-status',{signal})])
-      .then(([response,s])=>{if(!signal.aborted){setLibrary(response.items);setStatus(s);setInitialError(undefined)}})
-      .catch(e=>{if(!signal.aborted)setInitialError(e)}).finally(()=>{if(!signal.aborted)setLoading(false)})
-    return()=>c.abort()
-  },[version])
-  useEffect(()=>{
-    const c=new AbortController()
     const full=route.area==='jobs'&&!route.book
     let timer=0,loading=false,dirty=false
     let stream:EventSource|undefined
@@ -96,9 +113,10 @@ export default function App({android}: {android:boolean}) {
       loading=true
       let delay=full?10_000:25_000
       try {
-        const data=await api<{items:Job[];active?:number}>('/jobs'+(full?'?full=1':''),{signal:AbortSignal.any([c.signal,AbortSignal.timeout(15_000)])})
+        const data=await api<{items:Job[];active?:number}>('/jobs'+(full?'?full=1':''),{signal:c.signal})
         if(c.signal.aborted)return
         setJobsError(undefined)
+        resumeReadingSync()
         setJobs(data.items)
         const count=data.active??data.items.filter(j=>j.status==='queued'||j.status==='running').length
         setActive(count)
@@ -134,7 +152,7 @@ export default function App({android}: {android:boolean}) {
 
   return <div ref={root} onClickCapture={remember} className={'tc '+(dark?'dark ':'light ')+'standalone'+(android?' android':'')} data-keyboard={keyboard?'true':'false'}>
     {/* The loading animation must not transform the next screen's fixed navigation. */}
-    {loading&&!error?<div key="loading" className="empty" role="status">載入書庫中…</div>:route.read&&!blocked?<Reader android={android} key={route.read} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:
+    {loading&&!error?<div key="loading" className="empty" role="status">載入書庫中…</div>:route.read&&readerReady?<Reader android={android} key={route.read} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:
       <div className="inner">
         <header className="mast">
           <a className="brand" aria-label="TransComic" href={hrefFor({area:'explore'})} onClick={e=>{if(!e.metaKey&&!e.ctrlKey){e.preventDefault();go({area:'explore'})}}}>

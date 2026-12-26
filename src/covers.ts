@@ -51,8 +51,9 @@ export async function loadCover(sources: string[], signal: AbortSignal, draw: (u
   }
 }
 
-export function drawCover(img: HTMLImageElement, src: string, signal: AbortSignal) {
+export function loadImage(img: HTMLImageElement, src: string, signal: AbortSignal, timeoutMs=15_000) {
   return new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted()
     const finish = (ok: boolean) => {
       clearTimeout(timeout)
       signal.removeEventListener('abort', fail)
@@ -60,11 +61,11 @@ export function drawCover(img: HTMLImageElement, src: string, signal: AbortSigna
       if (ok) resolve()
       else {
         img.removeAttribute('src')
-        reject(new Error('封面暫時無法載入'))
+        reject(new Error('圖片暫時無法載入'))
       }
     }
     const fail = () => finish(false)
-    const timeout = setTimeout(fail, 15000)
+    const timeout = setTimeout(fail, timeoutMs)
     signal.addEventListener('abort', fail, { once: true })
     img.onload = () => finish(img.naturalWidth > 0)
     img.onerror = fail

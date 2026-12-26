@@ -1,4 +1,22 @@
 import type { ReaderPage } from './types'
+import { waitForRetry } from './api'
+import { loadImage } from './covers'
+
+// Do not hold a reader open on a dead connection or retry off-screen pages.
+export async function loadPageImage(img:HTMLImageElement, url:string, signal:AbortSignal, retry:boolean) {
+  const delays=[0,500,1500]
+  for(const [attempt,delay] of delays.entries()){
+    if(delay)await waitForRetry(delay,signal)
+    signal.throwIfAborted()
+    const suffix=retry||attempt?(url.includes('?')?'&':'?')+'retry='+Date.now():''
+    try{
+      await loadImage(img,url+suffix,signal,30_000)
+      return
+    }catch(e){
+      if(signal.aborted||attempt===delays.length-1||navigator.onLine===false)throw e
+    }
+  }
+}
 
 export function translatedPage(page:ReaderPage) {
   return {...page,translatedUrl:page.premiumUrl??null}

@@ -3,7 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type Comp
 import { usePresence } from './motion'
 import { ArrowLeft, ArrowRight, ChevronsLeft, ChevronsRight, ChevronLeft, ChevronRight, LoaderCircle, Search, X } from 'lucide-react'
 import { sourceImage } from './api'
-import { coverSources, drawCover, loadCover } from './covers'
+import { coverSources, loadImage, loadCover } from './covers'
 import type { SearchSeries, Series } from './types'
 import { seriesStatusLabel } from './workbench'
 
@@ -89,7 +89,7 @@ export function Cover({ url, alternate, title, thumbnail, eager=false, backdrop=
       if (busy || signal.aborted) return
       busy = true
       setFailed('')
-      void loadCover(sources, signal, src => drawCover(img, src, signal)).then(() => {
+      void loadCover(sources, signal, src => loadImage(img, src, signal)).then(() => {
         if (!signal.aborted) {
           if (art.current) art.current.src = img.currentSrc || img.src
           setReady(primary)

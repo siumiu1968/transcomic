@@ -17,7 +17,7 @@ function browser(t:TestContext){
     const data=new Map<string,string>()
     return {getItem:(k:string)=>data.get(k)??null,setItem:(k:string,v:string)=>data.set(k,v),removeItem:(k:string)=>data.delete(k)}
   }
-  const globals={localStorage:storage(),sessionStorage:storage(),document:{documentElement:{style}},
+  const globals={localStorage:storage(),sessionStorage:storage(),window:new EventTarget(),document:{documentElement:{style}},
     location:{pathname:'/transcomic/',search:'?book=example&read=101',replace:(url:string)=>redirects.push(url)}}
   for(const [key,value] of Object.entries(globals)){
     const original=Object.getOwnPropertyDescriptor(globalThis,key)
@@ -111,6 +111,44 @@ test('account loss cancels a queued reading update before it can be sent',async 
   await new Promise(resolve=>setImmediate(resolve))
   assert.equal(calls.mock.callCount(),1)
   assert.deepEqual(client.readingMarks(),[])
+})
+
+test('only the latest unsynced page is resumed, and only in the same account',async t=>{
+  browser(t)
+  t.mock.timers.enable({apis:['setTimeout']})
+  const client=await page('retry')
+  const flush=()=>new Promise<void>(resolve=>setImmediate(resolve))
+  const sent:number[]=[]
+  let offline=true
+  t.mock.method(globalThis,'fetch',async(url:string,init:RequestInit)=>{
+    if(url.endsWith('/library'))return library('a')
+    assert.equal(new Headers(init.headers).get('X-Transcomic-Scope'),'a')
+    sent.push(JSON.parse(String(init.body)).page)
+    if(offline)throw new TypeError('Failed to fetch')
+    return Response.json({ok:true})
+  })
+  await client.api('/library')
+  client.saveMark({...mark,page:4,time:2000})
+  await flush()
+  client.saveMark({...mark,page:6,time:2100})
+  for(let i=0;i<2;i++){t.mock.timers.tick(900);await flush()}
+  assert.deepEqual(sent,[4,6,6])
+  await client.api('/library')
+  assert.equal(client.readingMarks()[0].page,6)
+  offline=false
+  client.resumeReadingSync()
+  client.resumeReadingSync()
+  await flush()
+  assert.deepEqual(sent,[4,6,6,6])
+  offline=true
+  client.saveMark({...mark,page:7,time:2200})
+  await flush()
+  client.clearAccount()
+  t.mock.timers.tick(900)
+  await flush()
+  client.resumeReadingSync()
+  await flush()
+  assert.deepEqual(sent,[4,6,6,6,7])
 })
 
 test('restoring an old history entry as a different account never opens the previous chapter',async t=>{

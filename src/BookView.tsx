@@ -6,7 +6,8 @@ import { TranslationDialog } from './TranslationDialog'
 import { useChinese } from './useChinese'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDownUp, BookOpen, Bookmark, BookmarkCheck, Check, ListChecks, ChevronDown, ChevronRight, ExternalLink, Languages, LoaderCircle, RefreshCw, Search, X } from 'lucide-react'
-import { api, errorText, readLocal, resumeMarks, searchParams, writeLocal } from './api'
+import { api, ConnectionError, errorText, readLocal, resumeMarks, searchParams, writeLocal } from './api'
+import { useReconnect } from './useReconnect'
 import { Segments, Back, Cover, IconButton, Loading, Message } from './Shared'
 import { batchChapters, editionRows, releaseGroups, eligibleSelection, chapterBatch, chapterList, moreChapters, gptReady, translatedChapter, isBusy, seriesStatusLabel, statusLabel, synopsisText, type ChapterFilter } from './workbench'
 import type { Book, Chapter, Go, Job, Route, SearchSeries, Status } from './types'
@@ -28,7 +29,8 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   const [card,setCard]=useState<SearchSeries>()
   const origin=searchParams(route)
   const [loading,setLoading]=useState(false)
-  const [error,setError]=useState('')
+  const [failure,setError]=useState<unknown>()
+  const error=failure?errorText(failure):''
   const [query,setQuery]=useState('')
   const [preferred,setPreferred]=useState(()=>readLocal<string>('group:'+hid,''))
   const groups=useMemo(()=>book?releaseGroups(book):[],[book])
@@ -83,9 +85,11 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
       }
       pending={more:current,view}
       await moreChapters(current,view.ascending,view.filter,view.goal,follow,view.group??readLocal<string>('group:'+hid,''))
-    } catch(e){if(!controller.signal.aborted){setRetry(pending);setError(errorText(e))}}
+    } catch(e){if(!controller.signal.aborted){setRetry(pending);setError(e)}}
     finally{if(!controller.signal.aborted)setLoading(false)}
   },[hid,origin])
+  // A failed save also has a Retry button. Only resume a catalogue read.
+  useReconnect(!!retry&&failure instanceof ConnectionError,()=>void fetchBook(retry))
   useEffect(()=>{
     let mounted=true
     queueMicrotask(()=>{if(mounted)void fetchBook({init:true})})
@@ -142,7 +146,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
       setBook(prev=>prev?{...prev,saved:!book.saved}:prev)
       notify(book.saved?'已移出書庫，閱讀進度及譯圖會保留。':'已加入書庫')
       refresh()
-    }catch(e){setError(errorText(e))}finally{setSaving(false)}
+    }catch(e){setError(e)}finally{setSaving(false)}
   }
   const s=book?.series
   const d=book?.details??card
