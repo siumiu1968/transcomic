@@ -66,6 +66,25 @@ test('a clipped lower line cannot erase an unrelated complete balloon, including
   }
 })
 
+test('hatching and hair at either edge do not block an unrelated complete balloon',async()=>{
+  for(const [top,ink,depth] of [[false,'white',52],[true,'#bcd',18]] as const){
+    const y=top?280:520,edge=top?0:800-depth
+    const svg=Buffer.from(`<svg width="400" height="800"><rect width="400" height="800" fill="white"/>
+      <ellipse cx="200" cy="${y}" rx="110" ry="100" fill="white" stroke="black" stroke-width="3"/>
+      <text x="200" y="${y+10}" text-anchor="middle" font-size="25">OTHER LINE</text>
+      <rect x="120" y="${edge}" width="160" height="${depth}" fill="${ink}"/>
+      ${Array.from({length:6},(_,i)=>`<rect x="${150+i*16}" y="${edge}" width="3" height="${depth}"/>`).join('')}
+      </svg>`)
+    const note=[{source:'',position:top?'上方':'下方',translation:'還能去哪裡？'}]
+    const result=await inlineLettering(svg,note,1,true)
+    assert.ok(result)
+    const before=await pagePixels(svg),after=await pagePixels(result)
+    assert.ok(!before.equals(after))
+    const a=edge*400*4,b=a+depth*400*4
+    assert.ok(before.subarray(a,b).equals(after.subarray(a,b)))
+  }
+})
+
 test('line breaks keep punctuation, complete words and every script character',()=>{
   const sentence='……我被軟禁在這裡，還能去哪兒？'
   const lines=wrapDialogue(sentence,216,36)

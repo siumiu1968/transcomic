@@ -143,6 +143,35 @@ export function matchDialogue(speech:InlineNote[],targets:Balloon[],w:number,h:n
   })
 }
 
+// A single edge lacks the matching half used by inspectSeam. Require
+// closely grouped strokes on light paper with a clear line gap behind
+// them. Hatching that continues into the artwork is not a line of text.
+function hasClippedLine(data:Buffer,w:number,y:number){
+  const marks=cutStrokes(data,w,y)
+  const step=y===0?1:-1
+  const depth=Math.min(Math.ceil(w*.07),data.length/(4*w)-1)
+  const light=(x:number,row:number)=>{
+    const i=(row*w+x)*4
+    return Math.min(data[i],data[i+1],data[i+2])>222
+  }
+  for(let i=3;i<marks.length;i++){
+    const x=marks[i-3],end=marks[i],span=end-x
+    if(span<w*.032||span>w*.27||Math.max(marks[i-2]-x,marks[i-1]-marks[i-2],end-marks[i-1])>w*.15)continue
+    let paper=0
+    for(let k=x;k<end;k++)if(light(k,y))paper++
+    if(paper<span*.40)continue
+    let gap=0
+    for(let dy=1;dy<=depth;dy++){
+      const row=y+step*dy
+      let k=x
+      while(k<=end&&light(k,row))k++
+      if(k<=end)gap=0
+      else if(++gap>=2)return true
+    }
+  }
+  return false
+}
+
 export function inlineLettering(file:string|Buffer,notes:InlineNote[],dialogue:number):Promise<Buffer>
 export function inlineLettering(file:string|Buffer,notes:InlineNote[],dialogue:number,strict:true):Promise<Buffer|undefined>
 export async function inlineLettering(file:string|Buffer,notes:InlineNote[],dialogue:number,strict=false):Promise<Buffer|undefined>{
@@ -158,9 +187,9 @@ export async function inlineLettering(file:string|Buffer,notes:InlineNote[],dial
     const mapping=matchDialogue(speech,targets,w,h)
     // A detached fragment at a strip boundary can be closer to the location
     // cue than the only complete balloon. Never erase that other balloon.
-    const above=cutStrokes(data,w,0),below=cutStrokes(data,w,h-1)
+    const above=hasClippedLine(data,w,0),below=hasClippedLine(data,w,h-1)
     for(const [i,note] of speech.entries())if('position' in note){
-      if(above.length&&/上|頂/u.test(note.position)||below.length&&/下|底/u.test(note.position)){
+      if(above&&/上|頂/u.test(note.position)||below&&/下|底/u.test(note.position)){
         const link=mapping[i]?.linked
         if(link!==undefined)mapping.forEach((t,k)=>{if(t?.linked===link)mapping[k]=undefined})
         mapping[i]=undefined
