@@ -8,6 +8,8 @@
   --dock-space:calc(var(--dock-height) + var(--dock-bottom) + 12px)
 }
 .tc.android .inner{padding-bottom:calc(var(--dock-space) + 12px)}
+.tc.android .notice[role=alert]{padding-block:6px;padding-inline-end:8px}
+.tc.android :is(.notice,.saved-note) button{min-width:44px;min-height:44px}
 .tc.android .mast{
   container:mast / inline-size;
   display:flex;gap:8px;min-height:0;
