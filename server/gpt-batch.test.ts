@@ -66,7 +66,12 @@ async function setup(t:TestContext,options:{provider?:boolean;blank?:boolean;edi
       inflight++;log.peak=Math.max(log.peak,inflight)
       await new Promise(resolve=>setTimeout(resolve,45))
       inflight--
-      return {image,...usage}
+      // A successful edit must actually replace the source lettering.
+      const {rects=[]}=sheet as {rects?:{left:number;top:number;width:number;height:number}[]}
+      const ink=Buffer.from('<svg width="175" height="55"><rect width="175" height="55" fill="white"/><text x="87" y="35" font-size="22" text-anchor="middle">船長，出發吧！</text></svg>')
+      const layers=rects.filter(r=>r.width===680&&r.height===920)
+        .map(r=>({left:r.left+423,top:r.top+124,input:ink}))
+      return {image:layers.length?await sharp(image).composite(layers).png().toBuffer():image,...usage}
     },
     review:async(pages:DirectPage[],_images:Buffer[],_context:StoryContext,key:string)=>{
       assert.equal(key,settings.key);log.reviewed++
@@ -165,7 +170,8 @@ test('a seam spanning a reader chunk and render batch resumes one failed side fr
   const list=()=>batch.pages(101,store.listPages(101))
   assert.equal(list().size,5)
   assert.equal(batch.progress('captain').get(101),6)
-  const sibling=batch.file(101,6,job.id)!
+  assert.equal(batch.file(101,6,job.id),undefined)
+  const sibling=store.db.prepare('SELECT file FROM gpt_pages WHERE chapter_id=101 AND position=6').get()!.file as string
   assert.ok(sibling)
   const before=readFileSync(path.join(dir,sibling))
   retry=true
@@ -220,9 +226,145 @@ test('a manual neighbor is reference only, never a candidate for rearranging the
   Object.assign(model,{translate:read})
   const [job]=batch.enqueue([101]).jobs
   await batch.idle()
-  assert.equal(job.status,'completed')
+  assert.equal(job.status,'review')
+  assert.equal(batch.pages(101,store.listPages(101)).size,1)
   assert.deepEqual(groups,[[1,2]])
   assert.equal(images.pageUrls(101,store.listPages(101)).get(1),'/trusted/manual')
+})
+
+async function cutCaption(t:TestContext) {
+  const data=await setup(t)
+  const {store,sourcePages,blank}=data
+  const svg=Buffer.from(`<svg width="400" height="1600"><rect width="400" height="1600" fill="white"/>
+    <ellipse cx="200" cy="520" rx="110" ry="100" fill="white" stroke="black" stroke-width="3"/>
+    <text x="200" y="530" text-anchor="middle" font-size="25">OTHER LINE</text>
+    <text x="200" y="810" font-size="31" text-anchor="middle">ABCDEF</text>
+    <circle cx="180" cy="1140" r="70"/></svg>`)
+  const originals=await Promise.all([0,1].map(i=>sharp(svg).extract({left:0,top:800*i,width:400,height:800}).png().toBuffer()))
+  store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+  for(const [i,image] of originals.entries()){
+    writeFileSync(path.join(data.dir,i+'.png'),image)
+    store.db.prepare('UPDATE pages SET original_path=? WHERE chapter_id=101 AND position=?').run(i+'.png',i+1)
+  }
+  sourcePages.original=async(_,n)=>originals[n-1]??blank
+  return {...data,originals}
+}
+
+test('an unresolved cut cannot silently pass as two art pages, while decorative strokes keep both originals',async t=>{
+  for(const decorative of [false,true]){
+    const {batch,store,model,log}=await cutCaption(t)
+    const groups:number[][]=[]
+    const read:typeof translatePanels=async(pages,ctx,key)=>translatePanels(pages,ctx,key,async(_url,init)=>{
+      groups.push(pages.map(p=>p.position))
+      const body=JSON.parse(String(init?.body))
+      assert.match(body.instructions,/previousCut/)
+      const role=decorative||groups.length>1?'decoration':'none'
+      const result={pages:pages.map(p=>({position:p.position,kind:'art',lines:[],effects:[],seam:'none',decisions:[],
+        previousCut:p.position===1?'none':role,nextCut:p.position===1?role:'none'}))}
+      return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(result)}]}]})
+    })
+    Object.assign(model,{translate:read})
+    const [job]=batch.enqueue([101]).jobs
+    await batch.idle()
+    assert.equal(job.status,decorative?'completed':'review')
+    assert.equal(batch.pages(101,store.listPages(101)).size,decorative?3:1)
+    assert.equal(log.edits+log.proof+log.reviewed,0)
+    if(!decorative){
+      batch.retryPage(job.id,2)
+      await batch.idle()
+      assert.deepEqual(groups,[[1,2],[1,2]])
+      assert.equal(batch.pages(101,store.listPages(101)).size,3)
+      assert.equal(batch.recent(new Map([[job.id,true]]))[0].problems.length,0)
+    }
+  }
+})
+
+test('a detached box cannot pass visual review with the original dialogue still visible',async t=>{
+  const {batch,store,model,log}=await setup(t)
+  model.edit=async(sheet,image)=>{
+    log.edits++
+    const {rects}=sheet as unknown as {rects:{left:number;top:number}[]}
+    const box=Buffer.from('<svg width="190" height="56"><rect width="190" height="56" fill="white" stroke="black"/><text x="8" y="38" font-size="22">船長，出發吧！</text></svg>')
+    return {...usage,image:await sharp(image).composite(rects.map(r=>({left:r.left+280,top:r.top+40,input:box}))).png().toBuffer()}
+  }
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle()
+  assert.equal(job.status,'completed')
+  assert.equal(log.edits,1)
+  assert.equal(log.reviewed,1)
+  assert.equal(job.generated,0)
+  assert.equal(job.printed,2)
+  assert.equal(batch.pages(101,store.listPages(101)).get(1)?.url,undefined)
+})
+
+test('a short middle slice keeps the next tall neighbor for a split line, and duplicated script is held back',async t=>{
+  const {batch,store,sourcePages,originals,model,log}=await cutCaption(t)
+  const sizes=[500,500,800]
+  store.upsertPages(101,sizes.map((height,i)=>({...source(i+1),width:400,height})))
+  const pages=[await sharp(originals[0]).extract({left:0,top:160,width:400,height:500}).png().toBuffer(),
+    await sharp(originals[0]).extract({left:0,top:300,width:400,height:500}).png().toBuffer(),originals[1]]
+  sourcePages.original=async(_,n)=>pages[n-1]
+  const groups:number[][]=[]
+  const read:typeof translatePanels=async originals=>{
+    groups.push(originals.map(p=>p.position))
+    return {...usage,pages:originals.map((p):Lettering=>p.position===1?
+      {position:1,kind:'art',lines:[],effects:[]}:
+      {position:p.position,kind:'letter',lines:[(p.position===2?'下緣':'上緣')+'・同一句。'],effects:[],
+        nextCut:p.position===2?'owner':'none',previousCut:p.position===3?'continuation':'none'})}
+  }
+  Object.assign(model,{translate:read})
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle()
+  assert.deepEqual(groups,[[1],[2,3]])
+  assert.equal(job.status,'review')
+  assert.equal(log.edits,0)
+  assert.deepEqual([...batch.pages(101,store.listPages(101)).keys()],[1])
+})
+
+test('one residual fragment holds back both outputs until the exact failed strip passes on retry',async t=>{
+  const {store,batch,model,log,dir,sourcePages,config,images}=await cutCaption(t)
+  const read:typeof translatePanels=async pages=>{
+    log.reads++
+    return {...usage,pages:pages.map(p=>p.position===1?
+      {position:1,kind:'letter',lines:['中間・船長，出發吧！','下方・完整句子。'],effects:[],nextCut:'owner'}:
+      {position:2,kind:'art',lines:[],effects:[],previousCut:'continuation'})}
+  }
+  const verified:number[][]=[]
+  const proof:typeof proofread=async(pages,rows)=>{
+    verified.push(pages.map(p=>p.position))
+    return {...usage,pages:rows}
+  }
+  Object.assign(model,{translate:read,proofread:proof})
+  model.edit=async(sheet,image)=>{
+    const {rects}=sheet as unknown as {rects:{left:number;top:number}[]}
+    const {left,top}=rects[0]
+    const upper=++log.edits===1
+    assert.match(sheet.prompt,/remove all clipped/)
+    if(!upper)assert.equal(rects.length,1)
+    const area=(w:number,h:number,s:string)=>Buffer.from(`<svg width="${w}" height="${h}"><rect width="100%" height="100%" fill="white"/><text x="6" y="30" font-size="18">${s}</text></svg>`)
+    const layers=upper?[{left:left+118,top:top+498,input:area(168,45,'船長，出發吧！')},
+      {left:left+100,top:top+730,input:area(200,70,'完整句子。')}]:[{left:left+100,top,input:area(200,32,'')}]
+    return {...usage,image:await sharp(image).composite(layers).png().toBuffer()}
+  }
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle()
+  assert.equal(job.status,'review')
+  assert.deepEqual(verified,[[1,2]])
+  const pages=()=>batch.pages(101,store.listPages(101))
+  assert.equal(pages().size,1)
+  assert.equal(batch.file(101,1,job.id),undefined)
+  const sibling=store.db.prepare('SELECT file FROM gpt_pages WHERE chapter_id=101 AND position=1').get()!.file as string
+  assert.ok(sibling)
+  const before=readFileSync(path.join(dir,sibling))
+  await batch.stop()
+  const resumed=new GptBatch(store,dir,sourcePages,images,config,model)
+  t.after(()=>resumed.stop())
+  resumed.retryPage(job.id,2)
+  await resumed.idle()
+  assert.equal(pages().size,3)
+  assert.ok(readFileSync(path.join(dir,sibling)).equals(before))
+  assert.equal(log.edits,2)
+  assert.equal(log.reads,1)
 })
 
 test('provider-managed keys stay active, record usage and do not duplicate completed work',async t=>{
@@ -396,7 +538,7 @@ test('a declined spread uses checked text once, including when adopted or resume
   for(const n of [1,2]){
     assert.equal(pages.get(n)?.url,undefined)
     assert.deepEqual(pages.get(n)?.notes,[{source:'',position:'右上',translation:'船長，出發吧！'}])
-    assert.equal(pages.get(n)?.inlineUrl,'/transcomic/api/premium/lettering/101/'+n+'?v='+job.id+'&layout=2')
+    assert.equal(pages.get(n)?.inlineUrl,'/transcomic/api/premium/lettering/101/'+n+'?v='+job.id+'&layout=3')
     assert.equal(batch.lettering(101,n,job.id)?.dialogue,1)
     assert.equal(batch.lettering(101,n,'outdated'),undefined)
   }

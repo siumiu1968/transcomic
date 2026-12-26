@@ -63,6 +63,7 @@ export async function reviewSpread(original:DirectPage[],edited:Buffer[],context
     'Retained sound effects never count as missing text. Do not supply glosses. Flag invented explanations of sound effects printed over the page as unwanted lettering.',
     'Reject retained source dialogue with an added caption, new frame or detached translation. Check for text clipped by a page edge, including inside a connected balloon.',
     ...(original.some(p=>p.seams?.length)?[seamInstructions]:[]),
+    ...(original.some(p=>p.seams?.some(edge=>edge.clean))?['A cut marked clean=true requires complete removal of BOTH halves of the source glyphs. Inspect the two candidate edges together. The owner must contain the entire approved line. Its continuation must have no clipped source strokes or duplicated dialogue. Report remaining fragments on the affected strip.']:[]),
   ].join(' ')
   const kinds=['pass','lettering','meaning','missing','art','uncertain']
   const report=pageSchema(original,{problem:{type:'string'},
