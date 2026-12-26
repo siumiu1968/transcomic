@@ -1,10 +1,64 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import sharp from 'sharp'
-import { inlineLettering, layoutLabels } from './inline-lettering.js'
+import { inlineLettering, layoutLabels, matchDialogue } from './inline-lettering.js'
+import { balloons, pagePixels, wrapDialogue } from './balloons.js'
 import { plotEffects, type PlotEffect } from './plot-effects.js'
 
 const notes=['船長，我們現在要去哪裏？','往南走，沿海岸線找個能靠岸的港口。','沙沙','咚！'].map(translation=>({position:'右上',source:'',translation}))
+
+test('fallback replaces the original glyphs only inside the evidence-backed room',async()=>{
+  const svg=Buffer.from(`<svg width="620" height="800"><rect width="620" height="800" fill="#bcd"/>
+    <ellipse cx="455" cy="150" rx="144" ry="127" fill="white" stroke="#222" stroke-width="4"/>
+    <text x="455" y="140" text-anchor="middle" font-size="29" fill="#801010">THE CAPTAIN</text>
+    <text x="455" y="180" text-anchor="middle" font-size="29" fill="#801010">IS HERE</text>
+    </svg>`)
+  const before=await pagePixels(svg)
+  const [target]=balloons(before,620,800)
+  assert.ok(target.color)
+  assert.equal(await inlineLettering(svg,notes.slice(0,2),2,true),undefined)
+  assert.equal(await inlineLettering(svg,[{...notes[0],position:'左下'}],1,true),undefined)
+  const result=await inlineLettering(svg,[notes[0]],1,true)
+  assert.ok(result)
+  const after=await pagePixels(result)
+  const {room}=target
+  assert.equal(after.length,before.length)
+  let added=0,cleared=0
+  for(let k=0;k<after.length;k+=4){
+    if(before.readUInt32LE(k)===after.readUInt32LE(k))continue
+    const x=k/4%620,y=Math.floor(k/2480)
+    assert.ok(x>=room.x&&x<room.x+room.width&&y>=room.y&&y<room.y+room.height)
+    if(before[k+1]<90&&after[k+1]>240)cleared++
+    if(before[k+1]>240&&after[k+1]<90)added++
+  }
+  assert.ok(cleared>200&&added>200)
+  assert.ok((await pagePixels(svg)).equals(before))
+})
+
+test('two linked paragraphs require both translations and a unique spatial mapping',async()=>{
+  const src=Buffer.from(`<svg width="620" height="800"><rect width="620" height="800" fill="#abc"/>
+    <rect x="160" y="24" width="300" height="460" rx="80" fill="white" stroke="#222" stroke-width="4"/>
+    <text x="310" y="142" text-anchor="middle" font-size="27">UPSTAIRS</text>
+    <text x="310" y="348" text-anchor="middle" font-size="27">DOWNSTAIRS</text></svg>`)
+  const targets=balloons(await pagePixels(src),620,800)
+  assert.equal(targets.length,2)
+  const top={...notes[0],position:'上方'},bottom={...notes[1],position:'下方'}
+  assert.deepEqual(matchDialogue([bottom,top],targets,620,800),[targets[1],targets[0]])
+  assert.equal(await inlineLettering(src,[top],1,true),undefined)
+  assert.ok(await inlineLettering(src,[bottom,top],2,true))
+  assert.equal(await inlineLettering(src,[top,{...bottom,translation:'文字'.repeat(160)}],2,true),undefined)
+})
+
+test('line breaks keep punctuation, complete words and every script character',()=>{
+  const sentence='……我被軟禁在這裡，還能去哪兒？'
+  const lines=wrapDialogue(sentence,216,36)
+  assert.equal(lines.join(''),sentence)
+  assert.ok(lines.at(-2)?.endsWith('，'))
+  const long='我也是以不潔之血玷污這個國家神聖血脈的女人。'
+  const split=wrapDialogue(long,288,36)
+  assert.equal(split.join(''),long)
+  assert.ok(split.some(s=>s.includes('神聖')))
+})
 
 test('dialogue keeps the same size and position when old sound notes are hidden',()=>{
   for(const [w,h] of [[720,1350],[340,320],[1200,510],[320,80]]){
@@ -19,6 +73,8 @@ test('dialogue keeps the same size and position when old sound notes are hidden'
   }
   const [label]=layoutLabels(notes.slice(0,1),1,850,1000,b=>b.x>400?1:0)
   assert.ok(label.x<=400&&label.y<500)
+  const [narrow]=layoutLabels(notes.slice(0,1),1,850,1000,b=>b.w<=300&&b.x<100?0:1)
+  assert.ok(narrow.w<=300&&narrow.x<100&&narrow.size>=18)
 })
 
 const clue:PlotEffect={essential:true,translation:'警報',bounds:[300,430,100,100],space:[405,450,70,60]}

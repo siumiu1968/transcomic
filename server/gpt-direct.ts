@@ -1,4 +1,5 @@
 import sharp from 'sharp'
+import { addSeams, seamInstructions, type Seam } from './strip-seam.js'
 import { glossary, writtenChinese, hasDialect } from './gpt-continuity.js'
 import { changedMargins, type PageReport } from './gpt-repair.js'
 import { imageModel, type DialogueModel } from './image-api.js'
@@ -7,7 +8,10 @@ import { PageProblem } from './gpt-errors.js'
 import { solidPage } from './page-plan.js'
 import { inputImage, pageSchema, vision, type Story, type ScenePage } from './gpt-story.js'
 
-export interface DirectPage extends ScenePage {width:number;height:number;blank:boolean}
+export interface DirectPage extends ScenePage {
+  width:number;height:number;blank:boolean
+  adjusted?:boolean;seams?:Seam[]
+}
 export interface StoryContext {model?:DialogueModel;story:Story; number:number; terms:[string,string][];position?:number;recent?:string[];edges?:{side:'previous'|'next';image:Buffer}[]}
 export async function inspectPage(position:number,image:Buffer):Promise<DirectPage>{
   const {width,height}=(await sharp(image,{limitInputPixels:40_000_000}).metadata()).autoOrient
@@ -57,6 +61,8 @@ export async function reviewSpread(original:DirectPage[],edited:Buffer[],context
     'Flag any vernacular Cantonese in the edited dialogue even if it appears in the script. Do not flag sound effects or grunts. Do not duplicate text belonging to adjacent slices of a continuous vertical strip.',
     'The supplied Traditional Chinese lines are the intended lettering; compare actual letters with the original image too. Flag any incorrect name, missing condition, material shift of meaning, new visible text invented from context or change of speaker. Return one entry per page. If any whole balloon was lost or duplicated, English dialogue remains, a name contradicts the glossary, a role or meaning is reversed, an important statement or negation is mistranslated, a figure or panel is missing, or labels are illegible, put a concise Traditional Chinese description of the specific issue and correction in problem. Otherwise problem must be empty. Be precise; ignore minor style, linework, typesetting and punctuation differences, page numbers, marks, credits and deliberately retained effects. Do not flag a name absent from the source.',
     'Retained sound effects never count as missing text. Do not supply glosses. Flag invented explanations of sound effects printed over the page as unwanted lettering.',
+    'Reject retained source dialogue with an added caption, new frame or detached translation. Check for text clipped by a page edge, including inside a connected balloon.',
+    ...(original.some(p=>p.seams?.length)?[seamInstructions]:[]),
   ].join(' ')
   const kinds=['pass','lettering','meaning','missing','art','uncertain']
   const report=pageSchema(original,{problem:{type:'string'},
@@ -71,6 +77,7 @@ export async function reviewSpread(original:DirectPage[],edited:Buffer[],context
     content.push({type:'input_text',text:JSON.stringify({position:page.position,script:script?.[i],inspectMargins})},
       await preview(page.image),await preview(edited[i]))
   }
+  addSeams(content,original)
   if(previous)content.push({type:'input_text',text:JSON.stringify({previousConcern:previous.problem})},await preview(previous.image))
   const {result,inputTokens,outputTokens}=await vision(report,'review_spread',instructions,content,key,request,context.model)
   const rows=result.pages as PageReport[]

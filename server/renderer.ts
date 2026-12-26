@@ -127,7 +127,8 @@ function toPixelRegion(region: TranslationRegion, imageWidth: number, imageHeigh
   return { id: region.id, ...bubble, safe, lines, source: region.source, text, kind: region.kind === 'narration' ? 'narration' : 'speech' }
 }
 
-async function createTextLayer(region: PixelRegion, imageWidth: number): Promise<{ input: Buffer; top: number; left: number } | null> {
+export async function createTextLayer(region: Omit<PixelRegion, 'id'|'safe'|'lines'>, imageWidth: number,
+  wrap = balanceTranslationLines): Promise<{ input: Buffer; top: number; left: number } | null> {
   const padding = Math.max(6, Math.round(Math.min(region.width, region.height) * (region.kind === 'speech' ? 0.11 : 0.08)))
   const width = Math.max(16, region.width - padding * 2)
   const height = Math.max(16, region.height - padding * 2)
@@ -138,7 +139,7 @@ async function createTextLayer(region: PixelRegion, imageWidth: number): Promise
   )))
 
   async function renderAt(fontSize: number) {
-    const lines = balanceTranslationLines(region.text, width, fontSize)
+    const lines = wrap(region.text, width, fontSize)
     return sharp({
       text: {
         text: `<span foreground="${region.ink ?? (region.captionPlate ? '#ffffff' : '#111111')}" weight="${/[!！]{2,}/u.test(region.source) ? 900 : region.kind==='narration' ? 500 : 700}">${escapeMarkup(lines.join('\n'))}</span>`,

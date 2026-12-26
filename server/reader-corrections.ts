@@ -50,7 +50,10 @@ export class ReaderCorrections {
   }
 
   versions(chapter:number,rows:PageRow[],manual=this.images.pageUrls(chapter,rows),automatic=this.batch.pages(chapter,rows)){
-    return new Map(rows.map(p=>[p.position,digest(JSON.stringify([chapter,p.position,identity(p),manual.get(p.position),automatic.get(p.position)?.version]))]))
+    return new Map(rows.map(p=>{
+      const auto=automatic.get(p.position)
+      return [p.position,digest(JSON.stringify([chapter,p.position,identity(p),manual.get(p.position),auto?.inlineUrl??auto?.version]))]
+    }))
   }
 
   enqueue(chapter:number,selection:unknown,feedback:unknown){

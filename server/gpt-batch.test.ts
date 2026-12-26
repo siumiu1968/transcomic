@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -14,6 +14,8 @@ import { changedMargins, repairBox, mergeRepair, type PageReport } from './gpt-r
 import { editImage, InvalidEdit, ImageContentDeclined, imageModel, imageSettings } from './image-api.js'
 import { ImageJobs } from './image-jobs.js'
 import { PremiumStore } from './premium.js'
+import { addSeams, alignSeam, clippedDialogue, inspectSeam } from './strip-seam.js'
+import { pagePixels } from './balloons.js'
 
 const source=(n:number)=>({url:'https://example.org/'+n+'.webp',width:680,height:920})
 const settings=imageSettings({
@@ -33,7 +35,11 @@ async function setup(t:TestContext,options:{provider?:boolean;blank?:boolean;edi
   store.upsertChapters('captain',[1,2,3].map(n=>({id:100+n,number:n,mangaId:10,volume:1,name:'',language:'en',url:'/test/'+n})))
   for(const n of [101,102,103])store.upsertPages(n,[source(1),source(2),source(3)])
   const blank=await sharp({create:{width:680,height:920,channels:3,background:'white'}}).png().toBuffer()
-  const page=await sharp(blank).composite([{input:Buffer.from('<svg width="220" height="220"><circle cx="110" cy="110" r="70"/></svg>'),top:0,left:0}]).png().toBuffer()
+  const page=await sharp(blank).composite([{input:Buffer.from(`<svg width="680" height="320">
+    <circle cx="110" cy="110" r="70"/>
+    <ellipse cx="510" cy="150" rx="135" ry="125" fill="white" stroke="black" stroke-width="4"/>
+    <text x="510" y="161" font-size="30" text-anchor="middle">Let's go!</text>
+    </svg>`),top:0,left:0}]).png().toBuffer()
   const log={guides:0,edits:0,proof:0,reads:0,reviewed:0,contexts:[] as StoryContext[],peak:0}
   let inflight=0
   const sourcePages={prepare:async(id:number)=>{if(options.openingMissing&&id<103)throw Error('offline')},original:async(_id:number,position:number)=>options.blank||position===3?blank:page}
@@ -71,6 +77,153 @@ async function setup(t:TestContext,options:{provider?:boolean;blank?:boolean;edi
   t.after(async()=>{await batch.stop();store.db.close();rmSync(dir,{recursive:true,force:true})})
   return {store,batch,images,log,config,sourcePages,model,dir,page,blank}
 }
+
+// Outlined ABCD, cut through every glyph. Paths keep the fixture independent
+// of fonts installed on the build host.
+async function cutWord(position=6){
+  const spread=Buffer.from(`<svg width="400" height="1600"><rect width="400" height="1600" fill="#8ca"/>
+    <ellipse cx="200" cy="840" rx="140" ry="190" fill="white" stroke="black" stroke-width="4"/>
+    <path d="M145 813L155 787L165 813M149 804H161 M175 813V787H185Q199 793 185 800Q199 813 185 813Z
+      M220 792Q198 776 198 800T220 808 M230 813V787H240Q261 800 240 813Z" stroke="#803030" stroke-width="4" fill="none"/></svg>`)
+  return Promise.all([0,1].map(async(i):Promise<DirectPage>=>({
+    image:await sharp(spread).extract({left:0,top:i*800,width:400,height:800}).png().toBuffer(),
+    position:position+i,width:400,height:800,blank:false,
+  })))
+}
+
+test('a cut word is moved intact to one side, without changing page geometry or drawing outside its balloon',async()=>{
+  const [a,b]=await cutWord(),original=[a.image,b.image]
+  assert.equal(await inspectSeam(a,{...b,position:8}),undefined)
+  assert.equal(await inspectSeam(a,{...b,width:399}),undefined)
+  const seam=await inspectSeam(a,b)
+  assert.ok(seam?.target)
+  a.seams=b.seams=[seam.ref]
+  const reference:Record<string,unknown>[]=[]
+  addSeams(reference,[a,b])
+  assert.equal(reference.filter(v=>v.type==='input_image').length,1)
+  assert.equal(await alignSeam(a,b,seam),true)
+  assert.equal(seam.ref.owner,7)
+  const moved:Record<string,unknown>[]=[]
+  addSeams(moved,[a,b])
+  assert.equal(moved.length,1)
+  for(const [i,p] of [a,b].entries()){
+    assert.ok(await clippedDialogue(p,original[i]))
+    assert.equal(await clippedDialogue(p,p.image),false)
+    const before=await pagePixels(original[i]),after=await pagePixels(p.image)
+    assert.equal(after.length,before.length)
+    let glyphs=0
+    for(let j=0;j<after.length;j+=4){
+      const x=j/4%400,y=Math.floor(j/1600)+i*800
+      if(after[j]===before[j]&&after[j+1]===before[j+1]&&after[j+2]===before[j+2]&&after[j+3]===before[j+3])continue
+      assert.ok(x>=141&&x<255&&y>=780&&y<886)
+      if(after[j]<170)glyphs++
+    }
+    assert.ok(i?glyphs>500:glyphs===0)
+  }
+})
+
+test('unrelated short strokes on opposite sides do not request extra vision context',async()=>{
+  const [a,b]=await cutWord()
+  for(const p of [a,b]){
+    const marks=Array.from({length:9},(_,n)=>`<rect x="${10*n+(p===a?40:270)}" y="${p===a?782:0}" width="3" height="18"/>`)
+    p.image=await sharp(Buffer.from(`<svg width="400" height="800"><rect width="400" height="800" fill="white"/>${marks.join('')}</svg>`)).png().toBuffer()
+  }
+  assert.equal(await inspectSeam(a,b),undefined)
+})
+
+test('a seam spanning a reader chunk and render batch resumes one failed side from identical source pixels',async t=>{
+  const {store,dir,batch,sourcePages,model,page,blank,log,images,config}=await setup(t)
+  const [a,b]=await cutWord()
+  store.upsertPages(101,Array.from({length:7},(_,i)=>({...source(i+1),width:400,height:800})))
+  store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+  for(const p of [a,b]){
+    const name=p.position+'.png'
+    writeFileSync(path.join(dir,name),p.image)
+    store.db.prepare('UPDATE pages SET original_path=? WHERE chapter_id=101 AND position=?').run(name,p.position)
+  }
+  const previous=await sharp(page).resize(400,800,{fit:'fill'}).png().toBuffer()
+  sourcePages.original=async(_id,n)=>n===5?previous:n===6?a.image:n===7?b.image:blank
+  const groups:number[][]=[]
+  let retry=false
+  const read:typeof translatePanels=async pages=>{
+    groups.push(pages.map(p=>p.position))
+    return {...usage,pages:pages.map(p=>{
+      if(p.position>=6)assert.ok(p.adjusted&&p.seams?.[0].owner===7)
+      return {position:p.position,kind:p.position===7?(retry?'letter':'unclear'):'art',lines:retry?['上方・船長，出發吧！']:[],effects:[]}
+    })}
+  }
+  Object.assign(model,{translate:read})
+  model.edit=async(sheet)=>{
+    log.edits++
+    assert.match(sheet.prompt,/Never split any character/)
+    throw new ImageContentDeclined()
+  }
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle()
+  assert.equal(job.status,'review')
+  assert.deepEqual(groups,[[5],[6,7],[7]])
+  const list=()=>batch.pages(101,store.listPages(101))
+  assert.equal(list().size,5)
+  assert.equal(batch.progress('captain').get(101),6)
+  const sibling=batch.file(101,6,job.id)!
+  assert.ok(sibling)
+  const before=readFileSync(path.join(dir,sibling))
+  retry=true
+  await batch.stop()
+  const resumed=new GptBatch(store,dir,sourcePages,images,config,model)
+  t.after(()=>resumed.stop())
+  // An evicted neighbor cannot be silently treated as a standalone fragment.
+  const cachePath=store.db.prepare('UPDATE pages SET original_path=? WHERE chapter_id=101 AND position=6')
+  cachePath.run('')
+  resumed.retryPage(job.id,7)
+  await resumed.idle()
+  assert.equal(groups.length,3)
+  assert.equal(list().size,5)
+  cachePath.run('6.png')
+  resumed.retryPage(job.id,7)
+  await resumed.idle()
+  assert.equal(groups.length,4)
+  assert.deepEqual(groups.at(-1),[7])
+  assert.equal(list().size,7)
+  assert.equal(log.edits,1)
+  assert.equal(batch.file(101,6,job.id),sibling)
+  assert.ok(readFileSync(path.join(dir,sibling)).equals(before))
+  for(const p of [a,b]){
+    assert.ok(readFileSync(path.join(dir,p.position+'.png')).equals(p.image))
+    const result=batch.file(101,p.position,job.id)!
+    assert.ok(result)
+    const px=await pagePixels(path.join(dir,result))
+    assert.equal(px.length,400*800*4)
+    const row=p===a?799:0
+    assert.ok(px.subarray((row*400+110)*4,(row*400+290)*4).every(x=>x===255))
+  }
+})
+
+test('a manual neighbor is reference only, never a candidate for rearranging the seam',async t=>{
+  const {store,batch,images,sourcePages,model,blank}=await setup(t)
+  const [a,b]=await cutWord(1)
+  const original=[a.image,b.image]
+  store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+  sourcePages.original=async(_id,n)=>original[n-1]??blank
+  images.pageUrls=()=>new Map([[1,'/trusted/manual']])
+  const groups:number[][]=[]
+  const read:typeof translatePanels=async pages=>{
+    groups.push(pages.map(p=>p.position))
+    for(const p of pages){
+      assert.equal(p.adjusted,undefined)
+      assert.ok(p.image.equals(original[p.position-1]))
+      assert.ok(p.seams?.[0].image.length)
+      assert.equal(p.seams?.[0].fixed,true)
+    }
+    return {...usage,pages:pages.map(p=>({position:p.position,kind:'art',lines:[],effects:[]}))}
+  }
+  Object.assign(model,{translate:read})
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle()
+  assert.equal(job.status,'completed')
+  assert.deepEqual(groups,[[1,2]])
+  assert.equal(images.pageUrls(101,store.listPages(101)).get(1),'/trusted/manual')
+})
 
 test('provider-managed keys stay active, record usage and do not duplicate completed work',async t=>{
   const {batch,images,store,log,config}=await setup(t,{provider:true})
@@ -243,7 +396,7 @@ test('a declined spread uses checked text once, including when adopted or resume
   for(const n of [1,2]){
     assert.equal(pages.get(n)?.url,undefined)
     assert.deepEqual(pages.get(n)?.notes,[{source:'',position:'右上',translation:'船長，出發吧！'}])
-    assert.equal(pages.get(n)?.inlineUrl,'/transcomic/api/premium/lettering/101/'+n+'?v='+job.id)
+    assert.equal(pages.get(n)?.inlineUrl,'/transcomic/api/premium/lettering/101/'+n+'?v='+job.id+'&layout=2')
     assert.equal(batch.lettering(101,n,job.id)?.dialogue,1)
     assert.equal(batch.lettering(101,n,'outdated'),undefined)
   }
@@ -253,6 +406,21 @@ test('a declined spread uses checked text once, including when adopted or resume
   const [resumed]=batch.enqueue([101]).jobs
   await batch.idle()
   assert.equal(resumed.printed,2);assert.equal(resumed.reused_pages,2);assert.equal(log.edits,1)
+})
+
+test('a new fallback without reliable paper is reviewable, never floated over art or marked as translated',async t=>{
+  const {batch,store,sourcePages,log,page}=await setup(t,{decline:1})
+  const art=await sharp(page).flop().png().toBuffer()
+  const original=sourcePages.original
+  sourcePages.original=async(id,n)=>n===1?art:original(id,n)
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle()
+  assert.equal(job.status,'review')
+  assert.equal(log.edits,1)
+  const pages=batch.pages(101,store.listPages(101))
+  assert.equal(pages.has(1),false)
+  assert.ok(pages.get(2)?.inlineUrl)
+  assert.deepEqual((await batch.correctionContext(101,1)).lines,['右上・船長，出發吧！'])
 })
 
 test('a declined correction keeps only the checked text on the affected page',async t=>{
