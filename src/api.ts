@@ -16,9 +16,11 @@ const returnScope='transcomic:return-scope'
 // An empty scope is still loading. A detached page must never accept a late response.
 let activeScope:string|null=''
 let marks:Mark[]=[]
+const unsynced=new Map<string,Mark>()
 export function clearAccount(){
   activeScope=null
   marks=[]
+  unsynced.clear()
   document.documentElement.style.visibility='hidden'
 }
 export function accountReturnPath(){
@@ -58,41 +60,76 @@ export class AccessCheckError extends Error {
   constructor() { super('暫時未能核實漫畫權限，請重試。') }
 }
 
-export async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const request = () => {
-    if(activeScope===null)throw new Error(changedAccount)
-    return fetch(base + path, {
-      ...init, credentials: 'same-origin',
+export class ConnectionError extends Error {
+  constructor(message='暫時連不上漫畫服務，請檢查網絡後再試。') { super(message) }
+}
+
+async function request(path:string, init?: RequestInit) {
+  if(activeScope===null)throw new Error(changedAccount)
+  const local=path==='/library'||path==='/translation-status'||path==='/reading'||path.includes('?local=1')
+  const timeout=local?12_000:(path==='/jobs'||path.startsWith('/jobs?'))?15_000:0
+  const signal=timeout&&typeof AbortSignal.any==='function'
+    ?AbortSignal.any([...(init?.signal?[init.signal]:[]),AbortSignal.timeout(timeout)])
+    :init?.signal
+  let response:Response
+  try{
+    response=await fetch(base + path, {
+      ...init, signal, credentials: 'same-origin',
       headers: { Accept: 'application/json', ...(activeScope?{'X-Transcomic-Scope':activeScope}:{}), ...(init?.body ? { 'Content-Type': 'application/json' } : {}), ...init?.headers },
     })
-  }
-  let response = await request()
-  // A gateway can briefly lose the upstream. Never replay mutations, an
-  // authentication response or an error returned by the app itself.
-  if ((init?.method ?? 'GET') === 'GET') {
-    for (const delay of [450, 1250]) {
-      if (response.redirected || ![500,502,503,504].includes(response.status) ||
-          response.headers.get('content-type')?.includes('application/json')) break
-      await response.body?.cancel()
-      await waitForRetry(delay, init?.signal)
-      response = await request()
-    }
+  }catch(e){
+    init?.signal?.throwIfAborted()
+    if(e instanceof TypeError||signal?.aborted)throw new ConnectionError()
+    throw e
   }
   if (response.status === 401 || response.status === 403 || response.redirected) {
     window.dispatchEvent(new Event('aulama:check-session'))
     // Only Aulama ID can confirm that the shared session has expired.
     throw new AccessCheckError()
   }
-  if (!response.headers.get('content-type')?.includes('application/json')) throw new Error('未能連接漫畫服務，請稍後再試。')
-  const body = await response.json() as { error?: string }
+  if (!response.headers.get('content-type')?.includes('application/json')) {
+    void response.body?.cancel().catch(()=>{})
+    const message='未能連接漫畫服務，請稍後再試。'
+    if([500,502,503,504].includes(response.status))throw new ConnectionError(message)
+    throw new Error(message)
+  }
+  let body:{error?:string}
+  try{body=await response.json()}
+  catch{
+    init?.signal?.throwIfAborted()
+    if(response.ok)throw new ConnectionError()
+    throw new Error('未能完成操作，請再試。')
+  }
+  init?.signal?.throwIfAborted()
   // The gateway returns a scope mismatch before adding its normal scope header.
   setAccount(response.headers.get('X-Transcomic-Scope')??'',response.status===409&&body.error===changedAccount)
   if (!response.ok) throw new Error(body.error ?? '未能完成操作，請再試。')
   if(path==='/library') {
     const list=(body as {marks?:Mark[]}).marks
-    if(Array.isArray(list))marks=list.map(m=>marks.find(old=>old.hid===m.hid&&old.time>m.time)??m)
+    if(Array.isArray(list)){
+      const latest=new Map(list.map(m=>[m.hid,m]))
+      for(const m of marks){
+        const remote=latest.get(m.hid)
+        if(remote?m.time>remote.time:unsynced.has(m.hid))latest.set(m.hid,m)
+      }
+      marks=[...latest.values()].sort((a,b)=>b.time-a.time).slice(0,80)
+    }
   }
-  return body as T
+  return body
+}
+
+export async function api<T>(path:string, init?:RequestInit):Promise<T>{
+  // A link can drop before the headers or halfway through the body.
+  // Only retry reads. A lost reply does not mean a paid job was rejected.
+  const delays=[450,1250]
+  for(let i=0;;i++){
+    init?.signal?.throwIfAborted()
+    try{return await request(path,init) as T}
+    catch(e){
+      if(!(e instanceof ConnectionError)||(init?.method??'GET')!=='GET'||i>=delays.length)throw e
+      await waitForRetry(delays[i],init?.signal)
+    }
+  }
 }
 
 export const sourceImage = (url?: string) => url && (/^https:\/\/comix\.(?:li|st|ws)\/images\/covers\//.test(url) || url.startsWith('https://static.comix.to/')) ? base + '/source-image?url=' + encodeURIComponent(url) : ''
@@ -165,9 +202,31 @@ export function saveMark(mark: Mark) {
   const first=marks[0]
   if(first?.id===mark.id&&first.page===mark.page)return
   marks = [mark,...marks.filter(m=>m.hid!==mark.hid)].slice(0,80)
+  unsynced.delete(mark.hid)
+  syncMark(mark)
+}
+
+// Only the current position is a replaceable write. A previous page or a
+// detached account may never overwrite a newer reading position.
+function syncMark(mark:Mark){
   const scope=activeScope
+  const current=()=>scope&&scope===activeScope&&marks.find(m=>m.hid===mark.hid)===mark
   saving=saving.then(async()=>{
-    if(!scope||scope!==activeScope||marks.find(m=>m.hid===mark.hid)!==mark)return
-    await api('/reading',{method:'PUT',keepalive:true,body:JSON.stringify({id:mark.id,page:mark.page})})
-  }).catch(()=>{ window.dispatchEvent(new Event('transcomic:progress-failed')) })
+    if(!current())return
+    const send=()=>api('/reading',{method:'PUT',keepalive:true,body:JSON.stringify({id:mark.id,page:mark.page})})
+    try{await send()}
+    catch(e){
+      if(!(e instanceof ConnectionError)||navigator.onLine===false||!current())throw e
+      await waitForRetry(900)
+      if(current())await send()
+    }
+  }).catch(e=>{
+    if(!current())return
+    if(e instanceof ConnectionError)unsynced.set(mark.hid,mark)
+    window.dispatchEvent(new Event('transcomic:progress-failed'))
+  })
+}
+export function resumeReadingSync(){
+  for(const mark of unsynced.values())syncMark(mark)
+  unsynced.clear()
 }

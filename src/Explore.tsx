@@ -4,7 +4,8 @@ import { GlassSelect } from './GlassSelect'
 import { useEffect, useState } from 'react'
 import { Fold } from './Fold'
 import { BookOpen, ChevronRight, ListFilter, Search } from 'lucide-react'
-import { api, errorText, resumeMarks, searchParams } from './api'
+import { api, ConnectionError, errorText, resumeMarks, searchParams } from './api'
+import { useReconnect } from './useReconnect'
 import { Back, Card, Cover, Loading, Message, Pager, SearchBox, Shelf } from './Shared'
 import type { Feed, Go, Results, Route, Series } from './types'
 import art from './reading.webp'
@@ -36,10 +37,11 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
   const [draft,setDraft]=useState<Filters>(filters)
   const [invalid,setInvalid]=useState('')
   const [results,setResults] = useState<Results | undefined>(()=>lastSearch?.key===searchKey ? lastSearch.data : undefined)
-  const [error,setError] = useState('')
+  const [error,setError] = useState<unknown>()
   const [retry,setRetry] = useState(0)
   const [loading,setLoading] = useState(false)
   const key = sections.find(k=>k===shelf)
+  useReconnect(error instanceof ConnectionError,()=>setRetry(n=>n+1))
   const open=(hid:string)=>go({...route,book:hid})
   const submit=(text:string,options:Filters=draft)=>{
     const match = text.match(/^(?:https?:\/\/)?(?:www\.)?comix\.(?:ws|to|li|st)\/title\/([a-z0-9]{2,24})(?:-|\/|\?|#|$)/i)
@@ -92,7 +94,7 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
         } catch { display({...first,cached:true}) }
       }
     }
-    void load().catch(e=>{if(!c.signal.aborted)setError(errorText(e))}).finally(()=>{if(!c.signal.aborted)setLoading(false)})
+    void load().catch(e=>{if(!c.signal.aborted)setError(e)}).finally(()=>{if(!c.signal.aborted)setLoading(false)})
     return ()=>c.abort()
   },[searching,searchKey,retry])
   const reload = ()=>setRetry(n=>n+1)
@@ -112,7 +114,7 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
     </Fold>
     {!searching && !key && <Continue library={library} origin={route} go={go}/>}
     {offline?.cached && !error && <div className="saved-note" role="status"><span>只顯示已儲存的{searching?'搜尋結果':'書目'}{cacheDate(offline.updated)?' · '+cacheDate(offline.updated):''}</span><button disabled={loading} onClick={reload}>{loading?'更新中…':'重新連接'}</button></div>}
-    {error && <Message retry={reload}>{error}</Message>}
+    {!!error && <Message retry={reload}>{errorText(error)}</Message>}
     {searching && <h1 className="results-title">{q?'「'+q+'」的搜尋結果':'篩選結果'}
       {results?.meta.total!==undefined&&<small>{results.meta.total.toLocaleString('zh-HK')} 套</small>}</h1>}
     {loading && !offline && <><Loading>{searching?'正在搜尋 Comix…':'正在載入漫畫…'}</Loading><div aria-hidden="true" className="book-grid placeholders">{Array.from({length:6},(_,i)=><span key={i}/>)}</div></>}

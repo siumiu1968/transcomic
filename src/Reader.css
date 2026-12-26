@@ -41,7 +41,7 @@
 .double .rtl .page:first-child>img{object-position:left}.double .rtl .page:last-child>img{object-position:right}
 .page-state{position:absolute;inset:0;justify-content:center;flex-direction:column;gap:12px;color:var(--muted);font-size:14px;pointer-events:none}
 .page-state button{pointer-events:auto}
-.page.error img{display:none}
+.page:not(.ready)>img{visibility:hidden}
 .page .original-only{position:absolute;bottom:8px;right:8px;padding:3px 8px;border-radius:6px;background:#171719db;color:white;font-size:13px;pointer-events:none}
 .reader .end{display:flex;align-items:center;gap:18px;justify-content:center;padding:32px 14px;color:var(--muted)}
 .reader-footer{flex:none;gap:14px;justify-content:center;padding:8px 18px;min-height:57px;background:#17181b;border-top:1px solid var(--line)}

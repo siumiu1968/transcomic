@@ -26,6 +26,33 @@ test('untrusted photo sources and unauthenticated identity responses are discard
   assert.equal(AulamaID.profile({user:{uid:'verified'}})?.uid,'verified')
 })
 
+test('identity can recover on reconnect without changing tabs or retaining a detached listener',async t=>{
+  const tab=Object.assign(new EventTarget(),{setInterval,clearInterval,clearTimeout})
+  const globals={window:tab,document:new EventTarget(),location:{origin}}
+  for(const [key,value] of Object.entries(globals)){
+    const original=Object.getOwnPropertyDescriptor(globalThis,key)
+    Object.defineProperty(globalThis,key,{value,configurable:true})
+    t.after(()=>{if(original)Object.defineProperty(globalThis,key,original);else Reflect.deleteProperty(globalThis,key)})
+  }
+  let requests=0
+  const users:string[]=[]
+  t.mock.method(globalThis,'fetch',async()=>{
+    if(++requests===1)throw new TypeError('Failed to fetch')
+    return Response.json({authenticated:true,user:{uid:'reader',photo_url:'/avatar.png'}})
+  })
+  const stop=AulamaID.watch(me=>users.push(String(me.uid)))
+  try{
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.deepEqual(users,[])
+    tab.dispatchEvent(new Event('online'))
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.deepEqual(users,['reader'])
+  }finally{stop()}
+  t.mock.method(Date,'now',()=>Date.parse('2100-01-01'))
+  tab.dispatchEvent(new Event('online'))
+  assert.equal(requests,2)
+})
+
 test('only the same verified provider account can supply a missing photo', () => {
   const me={uid:'matched', email:'member@example.invalid'}
   const photoURL='https://profile.example/avatar.png'

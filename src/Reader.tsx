@@ -2,13 +2,14 @@ import { editionRows, readingSequence } from './workbench'
 import { existingTranslations } from './translationSources'
 import { ChromeImport } from './ChromeImport'
 import { PageDirectory } from './PageDirectory'
-import { androidTapStep, bindPinch, captureAnchor, observeStrip, readingWindow, restoreAnchor, translatedPage, type Anchor } from './reading'
+import { androidTapStep, bindPinch, captureAnchor, loadPageImage, observeStrip, readingWindow, restoreAnchor, translatedPage, type Anchor } from './reading'
+import { useReconnect } from './useReconnect'
 import { GlassSelect } from './GlassSelect'
 import { Fold } from './Fold'
 import { useChinese } from './useChinese'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { ArrowLeft, BookOpen, Check, PencilLine, ChevronLeft, ChevronRight, Columns2, Expand, GalleryVerticalEnd, ImageIcon, ImageOff, Languages, LayoutGrid, LoaderCircle, Minimize2, Settings2, ZoomIn, ZoomOut } from 'lucide-react'
-import { api, errorText, readingMarks, readLocal, saveMark, writeLocal } from './api'
+import { api, ConnectionError, errorText, readingMarks, readLocal, saveMark, writeLocal } from './api'
 import { Segments, Back, Dialog, IconButton, Loading, Message, Toast } from './Shared'
 import { ExistingTranslations, TranslationDialog } from './TranslationDialog'
 import { Studio } from './Studio'
@@ -29,19 +30,40 @@ function preferences(hid?:string) {
   }
 }
 
-function PageImage({page,translated,enabled,advance,onRead,onMissing,selected,select}:{selected?:boolean;select?:(p:ReaderPage)=>void;onMissing:()=>void;page:ReaderPage;translated:boolean;enabled:boolean;advance?:()=>void;onRead?:()=>void}) {
+function PageImage({page,translated,enabled,advance,onRead,onMissing,selected,select}:{selected?:boolean;select?:(p:ReaderPage)=>void;onMissing:(position:number,failed:boolean)=>void;page:ReaderPage;translated:boolean;enabled:boolean;advance?:()=>void;onRead?:()=>void}) {
+  const image=useRef<HTMLImageElement>(null)
   const [retry,setRetry]=useState(0)
   const [state,setState]=useState('loading')
   const show=translated && !!page.translatedUrl
   const url=show?page.translatedUrl!:page.originalUrl
+  const loaded=useEffectEvent(()=>onRead?.())
+  const missing=useEffectEvent(onMissing)
+  const again=()=>{setState('loading');setRetry(n=>n+1)}
+  useReconnect(enabled&&state==='error',again)
+  useEffect(()=>{
+    const img=image.current
+    if(!enabled||!img)return
+    const controller=new AbortController()
+    const source=!show&&url.includes('/source-image?')
+    void loadPageImage(img,url,controller.signal,retry>0).then(()=>{
+      if(!controller.signal.aborted){setState('ready');loaded()}
+    }).catch(()=>{
+      if(controller.signal.aborted)return
+      setState('error')
+      if(source)missing(page.position,true)
+    })
+    return()=>{
+      controller.abort()
+      if(source)missing(page.position,false)
+    }
+  },[enabled,url,retry,show,page.position])
   // Keep the observed figure in place when its image leaves the loading window.
   if(!enabled&&state!=='loading')setState('loading')
   const ratio=(page.width||2)+' / '+(page.height||3)
   return <figure className={enabled&&state!=='loading'?'page '+state:'page'} data-index={page.position-1} style={{'--ratio':ratio} as CSSProperties}>
-    {enabled && <img src={url+(retry?(url.includes('?')?'&':'?')+'retry='+retry:'')} alt={'第 '+page.position+' 頁'+(show?'譯文':'原文')} width={page.width||undefined} height={page.height||undefined} decoding="async" draggable="false"
-      onLoad={()=>{setState('ready');onRead?.()}} onError={()=>{setState('error');if(!show&&url.includes('/source-image?'))onMissing()}} onClick={advance}/>}
+    {enabled && <img ref={image} alt={'第 '+page.position+' 頁'+(show?'譯文':'原文')} width={page.width||undefined} height={page.height||undefined} decoding="async" draggable="false" onClick={advance}/>}
     {state==='loading' && enabled && <div className="page-state"><LoaderCircle className="spin"/>第 {page.position} 頁</div>}
-    {enabled&&state==='error' && <div className="page-state" role="status"><ImageOff/><span>第 {page.position} 頁未能載入</span><button className="secondary" onClick={()=>{setState('loading');setRetry(Date.now())}}>重試</button></div>}
+    {enabled&&state==='error' && <div className="page-state" role="status"><ImageOff/><span>第 {page.position} 頁未能載入</span><button className="secondary" onClick={again}>重試</button></div>}
     {enabled&&state==='ready'&&select&&page.editVersion&&<button className="edit-page" aria-label={'選取第 '+page.position+' 頁修圖'}
       aria-pressed={selected} onClick={()=>select(page)}><span>{selected&&<Check aria-hidden="true"/>}第 {page.position} 頁</span></button>}
     {translated&&!show&&<figcaption className="original-only">這頁只有原文</figcaption>}
@@ -53,9 +75,22 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
   const [data,setData]=useState<ChapterData>()
   const name=useChinese(data?.series)?.title
   const [book,setBook]=useState<Book>()
-  const [error,setError]=useState('')
+  const [failure,setError]=useState<unknown>()
+  const error=failure?errorText(failure):''
   const [reload,setReload]=useState(0)
-  const [imageFailure,setImageFailure]=useState(false)
+  useReconnect(failure instanceof ConnectionError,()=>{setError('');setReload(n=>n+1)})
+  const [missing,setMissing]=useState(new Set<number>())
+  const imageFailure=!android&&missing.size>0
+  const onMissing=(position:number,failed:boolean)=>{
+    if(android)return
+    setMissing(old=>{
+      if(old.has(position)===failed)return old
+      const next=new Set(old)
+      if(failed)next.add(position)
+      else next.delete(position)
+      return next
+    })
+  }
   const [retryImage,setRetryImage]=useState(0)
   const [options,setOptions]=useState(()=>preferences(android?route.book:undefined))
   const {layout,rtl}=options
@@ -131,7 +166,7 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
       setCurrent(n=>Math.min(n,d.pages.length-1))
       setData(d)
       if(d.series.hid!==route.book)void catalogue(d.series.hid).catch(()=>{})
-    }).catch(e=>{if(!c.signal.aborted)setError(errorText(e))})
+    }).catch(e=>{if(!c.signal.aborted)setError(e)})
     return()=>c.abort()
   },[chapterId,reload,route.book,android])
   useEffect(()=>{
@@ -307,7 +342,7 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
     try{if(document.fullscreenElement)await document.exitFullscreen();else await root.current!.requestFullscreen()}
     catch{setNotice('此瀏覽器暫時不支援全螢幕。')}
   }
-  const retrySource=()=>{setError('');setImageFailure(false);setReload(n=>n+1);setRetryImage(n=>n+1)}
+  const retrySource=()=>{setError('');setMissing(new Set());setReload(n=>n+1);setRetryImage(n=>n+1)}
   const readEdition=(c:Chapter)=>{
     writeLocal('translated',true)
     if(c.group)writeLocal('group:'+c.series_hid,c.group)
@@ -394,7 +429,7 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
         key={retryImage+'-'+p.position+'-'+(showTranslation?p.translatedUrl:'original')}
         page={p} enabled={layout!=='long'||Math.abs(p.position-current-1)<=1||stripPages.has(p.position-1)}
         selected={edits.selected?.has(p.position)} select={selecting?edits.toggle:undefined} translated={showTranslation}
-        onMissing={()=>setImageFailure(true)} onRead={()=>setReady(v=>v.has(p.position)?v:new Set([...v,p.position]))}/>)}</div>
+        onMissing={onMissing} onRead={()=>setReady(v=>v.has(p.position)?v:new Set([...v,p.position]))}/>)}</div>
       {layout==='long'&&!selecting&&<div className="end"><span>第 {data.chapter.number} 話完</span>{next?<button className="primary" onClick={()=>openChapter(next.id)}>第 {next.number} 話</button>:<button className="secondary" onClick={exit}>返回目錄</button>}</div>}
     </div>
     <Fold open={!clean} className="reader-tools">
