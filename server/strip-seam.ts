@@ -3,15 +3,32 @@ import { balloons, sideRoom } from './balloons.js'
 import { inputImage } from './gpt-story.js'
 import type { DirectPage } from './gpt-direct.js'
 
-export type Seam={upper:number;lower:number;image:Buffer;owner?:number;aligned?:boolean;fixed?:boolean;room?:{x:number;width:number}}
+export type Seam={upper:number;lower:number;image:Buffer;owner?:number;aligned?:boolean;fixed?:boolean;room?:{x:number;width:number};cut?:number[];clean?:boolean}
 export const seamInstructions='joinedEdge identifies a possible cut between strips. Any accompanying close-up is context only, never another page. When aligned=true, all original lettering is already on owner within its original balloon. Leave its opposite empty half blank. When fixed=true, a neighboring translation is protected. Never transfer dialogue to or from that strip. Use the close-up to read clipped words and mark unclear if placement cannot be resolved. Otherwise translate a split balloon once on owner, or the strip with more lettering (upper on ties). Do not combine separate balloons. Ignore decorative sounds.'
 export function addSeams(content:Record<string,unknown>[],pages:DirectPage[]){
-  for(const {image,upper,lower,owner,aligned,fixed} of new Set(pages.flatMap(p=>p.seams??[]))){
-    content.push({type:'input_text',text:JSON.stringify({joinedEdge:{upper,lower,owner,aligned,fixed}})})
+  for(const {image,upper,lower,owner,aligned,fixed,cut,clean} of new Set(pages.flatMap(p=>p.seams??[]))){
+    content.push({type:'input_text',text:JSON.stringify({joinedEdge:{upper,lower,owner,aligned,fixed,cut:!!cut&&!aligned||undefined,clean}})})
     // No extra vision tokens when all the source letters are already on the
     // owner strip. Send a single reference only for an unresolved cut.
     if(!aligned)content.push(inputImage(image))
   }
+}
+
+// Look for several thin strokes continuing through the actual cut, separated
+// by light paper. Isolated outlines or a nearby line alone are insufficient.
+export function cutStrokes(data:Buffer,w:number,y:number){
+  const marks:number[]=[]
+  const tone=(x:number)=>{
+    const i=(y*w+x)*4
+    return (data[i]+data[i+1]+data[i+2])/3
+  }
+  for(let x=1;x<w-1;x++){
+    if(tone(x)>=164||tone(x-1)<164)continue
+    const a=x
+    while(x<w&&tone(x)<164)x++
+    if(x<w&&x-a<=w*.021)marks.push(Math.floor((x+a-1)/2))
+  }
+  return marks.filter((x,i)=>i>=3&&x-marks[i-3]<w*.27||i+3<marks.length&&marks[i+3]-x<w*.27)
 }
 const raw=(width:number,height:number)=>({raw:{width,height,channels:4 as const}})
 const strip=async(page:DirectPage,height:number,tail:boolean)=>sharp(page.image,{limitInputPixels:40_000_000})
@@ -72,6 +89,9 @@ export async function inspectSeam(a:DirectPage,b:DirectPage){
   const image=await sharp(data,raw(w,depth*2)).extract({left,top:depth-band,width:right-left,height:band*2})
     .resize({width:800,withoutEnlargement:true}).jpeg({quality:94}).toBuffer()
   const ref:Seam={upper:a.position,lower:b.position,image}
+  const top=cutStrokes(data,w,depth-1),bottom=cutStrokes(data,w,depth)
+  const cut=top.filter(x=>bottom.some(z=>Math.abs(x-z)<=2))
+  if(cut.length>=4)ref.cut=cut
   if(target)ref.owner=sideRoom(target,depth).y<depth?a.position:b.position
   return {ref,target,data,depth}
 }
@@ -125,6 +145,12 @@ export async function alignSeam(a:DirectPage,b:DirectPage,seam:NonNullable<Await
 // edges. Test only that verified margin, never full-bleed art or borders.
 export async function clippedDialogue(page:DirectPage,edited:Buffer){
   for(const edge of page.seams??[]){
+    if(edge.clean&&edge.cut){
+      const top=page.position===edge.upper?page.height-1:0
+      const row=await sharp(edited).extract({left:0,top,width:page.width,height:1})
+        .removeAlpha().greyscale().raw().toBuffer()
+      if(edge.cut.filter(x=>row[x]<172).length>=edge.cut.length*.5)return true
+    }
     if(!edge.aligned||!edge.room)continue
     const {x,width}=edge.room
     const top=page.position===edge.upper?page.height-2:0

@@ -2,6 +2,8 @@ import sharp,{type OverlayOptions} from 'sharp'
 import { balloons, pagePixels, replaceDialogue, type Balloon } from './balloons.js'
 import { balanceTranslationLines, normalizeDisplayText } from './renderer.js'
 import { plotEffects, type InlineNote, type PlotEffect } from './plot-effects.js'
+import type { DirectPage } from './gpt-direct.js'
+import { cutStrokes } from './strip-seam.js'
 
 interface Box {x:number;y:number;w:number;h:number}
 interface Label extends Box {lines:string[];size:number;effect:boolean;origin?:Box}
@@ -154,6 +156,16 @@ export async function inlineLettering(file:string|Buffer,notes:InlineNote[],dial
     for(const {room:{x,y,width,height}} of targets)reserved.push({x,y,w:width,h:height})
     const speech=notes.slice(0,dialogue),rest:InlineNote[]=[]
     const mapping=matchDialogue(speech,targets,w,h)
+    // A detached fragment at a strip boundary can be closer to the location
+    // cue than the only complete balloon. Never erase that other balloon.
+    const above=cutStrokes(data,w,0),below=cutStrokes(data,w,h-1)
+    for(const [i,note] of speech.entries())if('position' in note){
+      if(above.length&&/上|頂/u.test(note.position)||below.length&&/下|底/u.test(note.position)){
+        const link=mapping[i]?.linked
+        if(link!==undefined)mapping.forEach((t,k)=>{if(t?.linked===link)mapping[k]=undefined})
+        mapping[i]=undefined
+      }
+    }
     const layers:OverlayOptions[]=[]
     for(const [i,note] of speech.entries()){
       const target=mapping[i]
@@ -204,4 +216,31 @@ export async function inlineLettering(file:string|Buffer,notes:InlineNote[],dial
   }).join('')
   const input=Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="'+w+'" height="'+h+'" font-family="Noto Sans CJK HK, sans-serif">'+overlay+'</svg>')
   return base.composite([{input}]).png({compressionLevel:2}).toBuffer()
+}
+
+// Catch the original wording still visible behind a new caption even when
+// visual review misses it. A strict match requires the same dark strokes
+// and paper between them inside a measured balloon, not just a similar box.
+export async function retainedDialogue(page:DirectPage,edited:Buffer,speech:InlineNote[]){
+  const {width:w,height:h}=page
+  if(w*h>4_000_000)return false
+  const before=await pagePixels(page.image)
+  const targets=balloons(before,w,h)
+  if(!targets.length)targets.push(...balloons(before,w,h,true))
+  const mapped=matchDialogue(speech,targets,w,h)
+  if(!mapped.some(Boolean))return false
+  const after=await pagePixels(edited)
+  for(const target of mapped){
+    if(!target)continue
+    const {ink}=target
+    let strokes=0,same=0,extra=0
+    for(let y=ink.y;y<ink.y+ink.height;y++)for(let x=ink.x;x<ink.x+ink.width;x++){
+      const i=(y*w+x)*4
+      const a=before[i]+before[i+1]+before[i+2],b=after[i]+after[i+1]+after[i+2]
+      if(a<420){strokes++;if(b<492)same++}
+      else if(a>680&&b<492)extra++
+    }
+    if(strokes>=55&&same>=strokes*.95&&extra<strokes*.08)return true
+  }
+  return false
 }

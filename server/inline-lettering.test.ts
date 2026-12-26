@@ -49,6 +49,23 @@ test('two linked paragraphs require both translations and a unique spatial mappi
   assert.equal(await inlineLettering(src,[top,{...bottom,translation:'文字'.repeat(160)}],2,true),undefined)
 })
 
+test('a clipped lower line cannot erase an unrelated complete balloon, including in a legacy edition',async()=>{
+  const svg=Buffer.from(`<svg width="400" height="800"><rect width="400" height="800" fill="white"/>
+    <ellipse cx="200" cy="520" rx="110" ry="100" fill="white" stroke="black" stroke-width="3"/>
+    <text x="200" y="530" text-anchor="middle" font-size="25">OTHER LINE</text>
+    <text x="200" y="810" font-size="31" text-anchor="middle">ABCDEF</text></svg>`)
+  const note=[{source:'',position:'下方',translation:'這一句在接縫處。'}]
+  const pixels=await pagePixels(svg)
+  assert.equal(balloons(pixels,400,800).length,1)
+  assert.equal(await inlineLettering(svg,note,1,true),undefined)
+  const legacy=await pagePixels(await inlineLettering(svg,note,1))
+  assert.ok(!pixels.equals(legacy))
+  for(let y=492;y<542;y++){
+    const a=(y*400+118)*4,b=a+164*4
+    assert.ok(pixels.subarray(a,b).equals(legacy.subarray(a,b)))
+  }
+})
+
 test('line breaks keep punctuation, complete words and every script character',()=>{
   const sentence='……我被軟禁在這裡，還能去哪兒？'
   const lines=wrapDialogue(sentence,216,36)
