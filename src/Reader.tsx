@@ -30,6 +30,14 @@ function preferences(hid?:string) {
   }
 }
 
+// The server owns the chapter and page. Keep just one relative offset per
+// book on this device, in the same account scope as the reading settings.
+function rememberStrip(id:number,point?:Anchor){
+  if(!point||point.v<0||point.v>1)return
+  const mark=readingMarks().find(m=>m.id===id)
+  if(mark?.page===point.index+1)writeLocal('reader:strip:'+mark.hid,{id,page:mark.page,v:point.v})
+}
+
 function useReaderRecovery(error:unknown,active:boolean,retry:()=>void){
   const attempts=useRef(0)
   const transient=error instanceof ConnectionError||error instanceof SourceWait&&error.until>0
@@ -157,7 +165,10 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   const [awake,setAwake]=useState(()=>readLocal('reader:awake',false))
   const [translated,setTranslated]=useState(()=>readLocal('translated',true))
   const [zoom,setZoom]=useState(1)
-  const [current,setCurrent]=useState(()=>Math.max(0,(route.imagePage??readingMarks().find(m=>m.id===chapterId)?.page??1)-1))
+  const [resume]=useState(()=>route.imagePage||route.startAtEnd?undefined:readingMarks().find(m=>m.id===chapterId))
+  // Clamp this one-time entry position to the manifest, not a possibly stale catalogue count.
+  const [current,setCurrent]=useState(()=>route.startAtEnd?Infinity:
+    Math.max(0,(route.imagePage??resume?.page??1)-1))
   const [requestedModal,setModal]=useState<Modal>(route.imagePage?'studio':'')
   const modal=!data||(requestedModal==='studio'&&!status?.premium.allowed)?'':requestedModal
   const [fullscreen,setFullscreen]=useState(false)
@@ -200,6 +211,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   const pointer=useRef<{x:number;y:number;left:number;top:number;drag:boolean;second:boolean;time:number;moved?:boolean}|null>(null)
   const tap=useRef<{x:number;y:number;timer:number}|null>(null)
   const anchor=useRef<Anchor|undefined>(undefined)
+  const positioned=useRef(false)
   const forgetTap=useCallback(()=>{if(tap.current)window.clearTimeout(tap.current.timer);tap.current=null},[])
   useEffect(()=>{forgetTap();return forgetTap},[forgetTap,modal,layout,chapterId,selecting])
   const lock=useRef(false)
@@ -224,11 +236,13 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   }
   const next=selecting?undefined:adjacent(-1)
   const previous=selecting?undefined:adjacent(1)
-  const exit=useCallback(()=>{
+  const leave=useCallback((target:'back'|'book')=>{
     if(document.fullscreenElement)void document.exitFullscreen().catch(()=>{})
-    if(history.state?.transcomic)history.back()
-    else go({...route,read:undefined,book:route.book??data?.series.hid},true)
+    if(target==='back'&&history.state?.transcomic)history.back()
+    else go({...route,book:data?.series.hid??route.book,read:undefined,imagePage:undefined,startAtEnd:undefined},true)
   },[go,route,data])
+  const exit=useCallback(()=>leave('back'),[leave])
+  const openBook=()=>leave('book')
   const watch=!!data?.chapter.premiumBusy
   useEffect(()=>{
     if(!watch)return
@@ -301,9 +315,14 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
     jumpFrame.current=requestAnimationFrame(()=>{
       align(pos)
       lock.current=false
-      if(view.current)anchor.current=captureAnchor(view.current,pos)
+      if(view.current){
+        anchor.current=captureAnchor(view.current,pos)
+        // An explicit jump to the same page may not emit a scroll event
+        // after the directory closes. Do not restore the pre-jump offset.
+        if(layout==='long')rememberStrip(chapterId,anchor.current)
+      }
     })
-  },[align,pageCount,forgetTap,layout,setModal])
+  },[align,pageCount,forgetTap,layout,setModal,chapterId])
   const position=useRef(current)
   useLayoutEffect(()=>{position.current=current},[current])
   useLayoutEffect(()=>{
@@ -319,8 +338,15 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   useLayoutEffect(()=>{
     if(!pageCount||!view.current)return
     align(position.current)
+    if(!positioned.current&&layout==='long'&&resume&&resume.page===position.current+1){
+      const saved=readLocal<{id:number;page:number;v:number}|null>('reader:strip:'+resume.hid,null)
+      if(saved?.id===chapterId&&saved.page===resume.page&&Number.isFinite(saved.v)&&saved.v>=0&&saved.v<=1){
+        restoreAnchor(view.current,{index:position.current,x:.5,u:.5,v:saved.v})
+      }
+    }
+    positioned.current=true
     anchor.current=captureAnchor(view.current,position.current)
-  },[pageCount,chapterId,layout,align])
+  },[pageCount,chapterId,layout,align,resume])
   useLayoutEffect(()=>{
     if(!view.current||!data||layout!=='long')return
     const el=view.current
@@ -354,7 +380,14 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
     const viewport=view.current
     // Scroll and focus restoration behind a dialog must not overwrite a saved place.
     if(!viewport||!pageCount||modal)return
-    let frame=0
+    let frame=0,timer=0
+    const persist=()=>{
+      if(!timer)return
+      clearTimeout(timer)
+      timer=0
+      rememberStrip(chapterId,anchor.current)
+    }
+    const onVisibility=()=>{if(document.hidden)persist()}
     const find=()=>{
       frame=0
       if(lock.current||document.hidden||!viewport.clientHeight)return
@@ -373,20 +406,34 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
         setCurrent(n)
       }
       anchor.current=captureAnchor(viewport,n)
+      if(layout==='long'){
+        clearTimeout(timer)
+        timer=window.setTimeout(persist,250)
+      }
     }
     const schedule=()=>{if(!frame)frame=requestAnimationFrame(find)}
     viewport.addEventListener('scroll',schedule,{passive:true})
-    return()=>{cancelAnimationFrame(frame);viewport.removeEventListener('scroll',schedule)}
-  },[layout,pageCount,modal])
+    document.addEventListener('visibilitychange',onVisibility)
+    window.addEventListener('pagehide',persist)
+    return()=>{
+      cancelAnimationFrame(frame)
+      persist()
+      viewport.removeEventListener('scroll',schedule)
+      document.removeEventListener('visibilitychange',onVisibility)
+      window.removeEventListener('pagehide',persist)
+    }
+  },[layout,pageCount,modal,chapterId])
   const translateToggle=useCallback(()=>{
     if(!any&&watch){setNotice('翻譯中，完成後會自動顯示。');setTranslated(true);return}
     if(!any){if(status?.premium.allowed)setModal('translation');return}
     setTranslated(v=>{writeLocal('translated',!v);return !v})
   },[any,status?.premium.allowed,watch,setNotice,setTranslated,setModal])
-  const openChapter=useCallback((id:number)=>go({...route,book:data?.series.hid??route.book,read:id,imagePage:undefined},true),[go,route,data])
+  const openChapter=useCallback((id:number,startAtEnd=false)=>{
+    go({...route,book:data?.series.hid??route.book,read:id,imagePage:undefined,startAtEnd},true)
+  },[go,route,data])
   const move=useCallback((delta:number)=>{
     if(delta>0&&atEnd){if(next)openChapter(next.id);return}
-    if(delta<0&&atStart){if(previous)openChapter(previous.id);return}
+    if(delta<0&&atStart){if(previous)openChapter(previous.id,true);return}
     jump(delta>0?spread.after:spread.previous)
   },[atStart,atEnd,spread.after,spread.previous,jump,next,previous,openChapter])
   const advance=useCallback((step:number)=>{
@@ -492,7 +539,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
       <button className="primary" disabled={!edits.selected.size||watch} onClick={()=>setModal('correction')}>下一步</button>
     </header>}
     {!selecting&&<header className="reader-header">
-      <div className="reader-title"><IconButton label="返回" onClick={exit}><ArrowLeft/></IconButton><button onClick={()=>go({...route,read:undefined,book:data.series.hid})}><b>{name}</b><span>第 {data.chapter.number} 話{group&&' · '+group}</span></button></div>
+      <div className="reader-title"><IconButton label="返回" onClick={exit}><ArrowLeft/></IconButton><button onClick={openBook}><b>{name}</b><span>第 {data.chapter.number} 話{group&&' · '+group}</span></button></div>
       <div className="wide-tools">{switcher}{zoomer}</div>
       <div className="read-actions">{status?.premium.allowed&&<button className="language" aria-pressed={showTranslation} onClick={translateToggle} title={showTranslation?'關閉譯文':any?'顯示譯文':'翻譯這一話'}><Languages/>{translationLabel}</button>}
         {canEdit&&<IconButton label={edits.pending?'修圖中':'AI 修圖'} disabled={watch||edits.pending} onClick={()=>{
@@ -549,7 +596,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
         page={p} enabled={mounted.has(p.position-1)} visible={visible.has(p.position-1)} paged={layout!=='long'}
         selected={edits.selected?.has(p.position)} select={selecting?edits.toggle:undefined} translated={showTranslation}
         onResult={onResult}/>)}</div>
-      {layout==='long'&&!selecting&&<div className="end"><span>第 {data.chapter.number} 話完</span>{next?<button className="primary" onClick={()=>openChapter(next.id)}>第 {next.number} 話</button>:<button className="secondary" onClick={exit}>返回目錄</button>}</div>}
+      {layout==='long'&&!selecting&&<div className="end"><span>第 {data.chapter.number} 話完</span>{next?<button className="primary" onClick={()=>openChapter(next.id)}>第 {next.number} 話</button>:<button className="secondary" onClick={openBook}>返回目錄</button>}</div>}
     </div>
     <Fold open={!clean} className="reader-tools">
     <nav aria-label="閱讀進度" className="reader-footer">
@@ -580,7 +627,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
     {modal==='studio'&&status?.premium.allowed&&<Studio data={data} current={current} refresh={refresh} viewImage={viewImage} close={()=>setModal('')}/>}
     {modal==='translation'&&status?.premium.allowed&&<TranslationDialog title="翻譯這一話" name={name||data.series.title}
       chapters={[{...data.chapter,group}]} book={book} update={setBook} status={status} close={()=>setModal('')} read={readEdition}
-      openImages={id=>id===chapterId?setModal('studio'):go({...route,book:data.series.hid,read:id,imagePage:1},true)}
+      openImages={id=>id===chapterId?setModal('studio'):go({...route,book:data.series.hid,read:id,imagePage:1,startAtEnd:undefined},true)}
       done={(message,chosen)=>{
         refresh()
         if(chosen&&chosen.id!==chapterId){readEdition(chosen);return}
