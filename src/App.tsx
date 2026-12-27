@@ -44,6 +44,8 @@ export default function App({android}: {android:boolean}) {
   const onShelf=route.area==='library'&&!route.book
   const onJobs=route.area==='jobs'&&!route.book
   const shelf=useResource<{items:Series[]}>('/library',version,onShelf||!!route.read)
+  // Keep the shelf's controls across book/reader unmounts, only in this document.
+  const [libraryView,setLibraryView]=useState({filter:'',sort:'saved'})
   const permissions=useResource<Status>('/translation-status',version,onJobs||!!route.book||!!route.read)
   const library=shelf.value?.items??[]
   const status=permissions.value
@@ -65,11 +67,17 @@ export default function App({android}: {android:boolean}) {
   const dark=theme==='auto'?systemDark:theme==='dark'
   const refresh=useCallback(()=>setVersion(i=>i+1),[])
   const go:Go=useCallback((next,replace=false)=>{
-    beforeRoute(next)
     const href=hrefFor(next)
+    // Return to the actual list or book when it is already one step behind us.
+    // Deep links and readers opened from Continue still need the replacement.
+    if(replace&&!next.read&&history.state?.transcomicParent===href&&history.length>1){
+      history.back()
+      return
+    }
+    beforeRoute(next)
     if(href!==location.pathname+location.search) {
       if(replace)history.replaceState(history.state,'',href)
-      else history.pushState({transcomic:true},'',href)
+      else history.pushState({transcomic:true,transcomicParent:next.book?hrefFor(parseRoute()):undefined},'',href)
     }
     setRoute(next)
     if(!next.read)window.scrollTo({top:0,behavior:'instant'})
@@ -177,7 +185,7 @@ export default function App({android}: {android:boolean}) {
         <div ref={main} className="main" role="main" aria-label="漫畫內容" tabIndex={-1}>
           {!!error && <Message retry={refresh}>{errorText(error)}</Message>}
           {blocked ? null : route.book ? <BookView key={route.book} hid={route.book} preview={preview} route={route} go={go} status={status} jobs={jobs} refresh={refresh} notify={notify}/>:
-            route.area==='library'?<Library loading={loading} library={library} go={go}/>:
+            route.area==='library'?<Library loading={loading} library={library} go={go} view={libraryView} change={setLibraryView}/>:
             route.area==='jobs'?<Jobs items={jobs} stale={!!jobsError} active={active} go={go} status={status} refresh={refresh}/>:
             <Explore library={library} key={hrefFor(route)} route={route} go={go}/>}
         </div>
