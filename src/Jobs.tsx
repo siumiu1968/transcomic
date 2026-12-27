@@ -1,6 +1,6 @@
 import { Fragment, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Check, ChevronDown, ListChecks, LoaderCircle, RotateCw, X } from 'lucide-react'
-import { api, errorText, writeLocal } from './api'
+import { api, errorText, UnconfirmedSubmission, writeLocal } from './api'
 import { Cover, Segments, IconButton, Message, Dialog } from './Shared'
 import { GlassSelect } from './GlassSelect'
 import { Disclosure, Fold } from './Fold'
@@ -118,7 +118,7 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
   const [sources,setSources]=useState(new Map<string,string>())
   const [cancelError,setCancelError]=useState<{id:string;message:string}>()
   const [pending,setPending]=useState('')
-  const [retry,setRetry]=useState<{job:Job;page?:number;error?:string}>()
+  const [retry,setRetry]=useState<{job:Job;page?:number;error?:string;unconfirmed?:boolean}>()
   const groups=groupJobs(items,filter,sources)
   const filters=[['all','全部'],['active','處理中'],['completed','已完成']]
   if(filter==='review'||items.some(j=>j.status==='review'))filters.push(['review','待核對'])
@@ -136,7 +136,7 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
       setRetry(undefined)
       refresh()
     }catch(e){
-      if(retry)setRetry({job,page,error:errorText(e)})
+      if(retry)setRetry({job,page,error:errorText(e),unconfirmed:e instanceof UnconfirmedSubmission})
       else setCancelError({id:job.id,message:errorText(e)})
     }finally{setPending('')}
   }
@@ -239,8 +239,8 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
       <h3>{retry.job.series_title} · 第 {retry.job.chapter_number} 話{retry.job.group&&' · '+sourceLabel(retry.job.group)}</h3>
       <p>{retry.page?'只翻譯第 '+retry.page+' 頁。':retry.job.retranslate?'重新翻譯整話，通過校對後才會取代現有譯文。':'只翻譯未完成的頁面。'}會使用 GPT API 額度。</p>
       {retry.error&&<Message>{retry.error}</Message>}
-      <div className="dialog-actions"><button className="secondary" disabled={!!pending} data-dismiss>取消</button>
-        <button className="primary" disabled={!!pending} onClick={()=>void update(retry.job,retry.page)}>{pending?'提交中…':retry.page?'重試此頁':'重新翻譯'}</button></div>
+      <div className="dialog-actions"><button className="secondary" disabled={!!pending} data-dismiss>{retry.unconfirmed?'返回':'取消'}</button>
+        {!retry.unconfirmed&&<button className="primary" disabled={!!pending} onClick={()=>void update(retry.job,retry.page)}>{pending?'提交中…':retry.page?'重試此頁':'重新翻譯'}</button>}</div>
     </Dialog>}
   </>
 }

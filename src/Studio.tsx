@@ -2,7 +2,8 @@ import { GlassSelect } from './GlassSelect'
 import { Disclosure } from './Fold'
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { Download, Files, Upload } from 'lucide-react'
-import { api, errorText } from './api'
+import { api, errorText, UnconfirmedSubmission } from './api'
+import { watchRead } from './useReconnect'
 import { Dialog, Loading, Message } from './Shared'
 import type { ChapterData, Status } from './types'
 
@@ -31,6 +32,8 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
   const [activeId,setActiveId]=useState('')
   const [busy,setBusy]=useState(false)
   const [error,setError]=useState('')
+  const [readError,setReadError]=useState('')
+  const [unconfirmed,setUnconfirmed]=useState(false)
   const [notice,setNotice]=useState('')
   const [copied,setCopied]=useState(false)
   const [uncertain,setUncertain]=useState<number[]>([])
@@ -48,36 +51,28 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
   const done=history?.jobs.find(j=>j.status==='failed' && j.id===failedId)
   const initial=useRef(true)
 
-  useEffect(()=>{
-    const c=new AbortController()
-    let timer=0
-    const load=async()=>{
-      try {
-        const result=await api<History>('/premium/chapters/'+id,{signal:c.signal})
-        if(c.signal.aborted)return
-        setHistory(result)
-        const running=result.jobs.find(j=>j.status==='running'||j.status==='queued')
-        if(initial.current) {
-          initial.current=false
-          const match=result.jobs.find(j=>j.positions.includes(current+1))
-          if(match?.status==='failed')latest.current=match.id
-          const cached=result.sheets.find(s=>s.state==='review'&&s.pages.some(p=>p.position===current+1))
-          if(cached)setActiveId(cached.id)
-        }
-        setFailedId(latest.current)
-        if(running) {
-          latest.current=running.id
-          timer=window.setTimeout(()=>void load(),3000)
-        } else if(latest.current && result.jobs.some(j=>j.id===latest.current && (j.status==='completed'||j.status==='review'))) {
-          setActiveId(latest.current)
-          latest.current=''
-          refresh()
-        }
-      } catch(e){if(!c.signal.aborted)setError(errorText(e))}
+  useEffect(()=>watchRead(async signal=>{
+    const result=await api<History>('/premium/chapters/'+id,{signal})
+    if(signal.aborted)return false
+    setReadError('')
+    setHistory(result)
+    const running=result.jobs.find(j=>j.status==='running'||j.status==='queued')
+    if(initial.current) {
+      initial.current=false
+      const match=result.jobs.find(j=>j.positions.includes(current+1))
+      if(match?.status==='failed')latest.current=match.id
+      const cached=result.sheets.find(s=>s.state==='review'&&s.pages.some(p=>p.position===current+1))
+      if(cached)setActiveId(cached.id)
     }
-    void load()
-    return()=>{c.abort();clearTimeout(timer)}
-  },[current,id,reload,refresh])
+    setFailedId(latest.current)
+    if(running)latest.current=running.id
+    else if(latest.current && result.jobs.some(j=>j.id===latest.current && (j.status==='completed'||j.status==='review'))) {
+      setActiveId(latest.current)
+      latest.current=''
+      refresh()
+    }
+    return !!running
+  },3000,e=>setReadError(errorText(e))),[current,id,reload,refresh])
 
   const run=async(kind:'manual'|'auto'|'upload',file?:File)=>{
     if(lock.current||!history)return
@@ -105,7 +100,10 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
         setHistory(h=>h&&({...h,sheets:[sheet,...h.sheets.filter(s=>s.id!==sheet.id)]}))
         setActiveId(sheet.id);setUncertain([]);setAlternative(undefined)
       }
-    }catch(e){setError(errorText(e))}
+    }catch(e){
+      if(e instanceof UnconfirmedSubmission){setUnconfirmed(true);setReload(n=>n+1)}
+      else setError(errorText(e))
+    }
     finally{setBusy(false);lock.current=false}
   }
   const move=(e:KeyboardEvent<HTMLDivElement>)=>{
@@ -133,7 +131,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
           setChosen(v=>v.includes(p.position)?v.filter(n=>n!==p.position):[...v,p.position])
         }}>{p.position}</button>)}
     </div>
-    {!history&&!error&&<Loading>正在讀取紀錄…</Loading>}
+    {!history&&!readError&&<Loading>正在讀取紀錄…</Loading>}
     {history&&<>
       {automatic&&<p className="sheet-budget">GPT Image 2.6 · {remaining==null?'使用 API 額度':'本期最多可提交 '+remaining+' 次'}</p>}
       {!!uncertain.length&&<Message>第 {numbers(uncertain)} 頁未辨認到對白，尚未扣額。確認有文字才繼續。</Message>}
@@ -145,7 +143,7 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
         {alternative&&<button className="primary" disabled={busy||!!pending} onClick={()=>{
           setChosen([Math.min(...chosen)]);setAlternative(undefined);setUncertain([]);setNotice('')
         }}>只選第 {Math.min(...chosen)} 頁</button>}
-        {automatic&&<button className={alternative?'secondary':'primary'} disabled={!chosen.length||busy||!!pending||remaining===0} onClick={()=>void run('auto')}>
+        {automatic&&!unconfirmed&&<button className={alternative?'secondary':'primary'} disabled={!chosen.length||busy||!!pending||remaining===0} onClick={()=>void run('auto')}>
           {busy?'處理中…':pending?'翻譯中…':alternative?'仍要合圖翻譯':uncertain.length?'仍要翻譯':'翻譯所選圖片'}
         </button>}
         <button className={automatic?'secondary':'primary'} disabled={!chosen.length||busy||!!pending} onClick={()=>void run('manual')}><Files/>手動合圖</button>
@@ -155,7 +153,8 @@ export function Studio({ data, current, close, refresh, viewImage }: Props) {
       </div>
       {automatic&&!alternative&&<p className="edit-note">每次只向 OpenAI 提交一張圖。已譯過的頁面會重用，空白或未偵測到文字的頁面會略過。</p>}
     </>}
-    {error&&<Message retry={checkAgain}>{error}</Message>}
+    {unconfirmed&&<Message>未能確認提交結果，請先查看翻譯進度。</Message>}
+    {(readError||error)&&<Message retry={checkAgain}>{readError||error}</Message>}
     {active&&<section className="sheet-result" key={active.id}>
       <div className="sheet-caption"><b>{description(active)}</b>{active.state==='review'&&usage?.status!=='review'&&<button className="primary" onClick={()=>open(active)}>閱讀譯圖</button>}</div>
       {usage?.status==='review'&&<Message>{usage.error}。請核對原圖，尚未套用至閱讀器。</Message>}

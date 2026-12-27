@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { BookOpen, Check } from 'lucide-react'
 import { GlassSelect } from './GlassSelect'
 import { existingTranslations, translationPlan, translationScope, translationSelection } from './translationSources'
-import { api, errorText } from './api'
+import { api, errorText, UnconfirmedSubmission } from './api'
 import { Dialog, Loading, Message } from './Shared'
 import { gptReady } from './workbench'
 import { dialogueModels, type Book, type Chapter, type Status } from './types'
@@ -42,6 +42,7 @@ export function TranslationDialog({title,name,chapters:requested,book,whole=fals
   const [dialogueModel,setModel]=useState('gpt-6-luna')
   const [redo,setRedo]=useState(false)
   const [busy,setBusy]=useState(false)
+  const [unconfirmed,setUnconfirmed]=useState(false)
   const [loading,setLoading]=useState(false)
   const [error,setError]=useState('')
   const ref=useRef<AbortController|null>(null)
@@ -59,7 +60,7 @@ export function TranslationDialog({title,name,chapters:requested,book,whole=fals
   const unavailable=needsCredit&&(!premium?.automatic||premium.editsRemaining===0||premium.remaining===0)
   const allow=!!premium?.allowed&&!unavailable&&(!!missing||!!chapters.length)
   const submit=async()=>{
-    if(!allow||ref.current)return
+    if(!allow||unconfirmed||ref.current)return
     const ctrl=ref.current=new AbortController()
     setError('')
     try{
@@ -100,11 +101,18 @@ export function TranslationDialog({title,name,chapters:requested,book,whole=fals
       const count=jobs.length-joined.length
       done([count&&((retranslate?'已加入重譯 ':'已加入翻譯 ')+count+' 話'),joined.length&&('正在處理 '+joined.length+' 話'),
         reused.length&&('已沿用 '+reused.length+' 話譯文')].filter(Boolean).join('，')+'。',single,source===undefined?undefined:single?single.group||'':plan.value)
-    }catch(e){if(!ctrl.signal.aborted)setError(errorText(e))}
+    }catch(e){
+      if(!ctrl.signal.aborted){
+        setUnconfirmed(e instanceof UnconfirmedSubmission)
+        setError(errorText(e))
+      }
+    }
     finally{ref.current=null;setBusy(false);setLoading(false)}
   }
   return <Dialog title={title} close={close} busy={busy} className="translation">
     <h3>{name}</h3>
+    {unconfirmed?<><Message>{error}</Message>
+      <div className="dialog-actions"><button className="primary" data-dismiss>返回</button></div></>:<>
     <p>{missing?'載入完整目錄後，可確認話數及譯文。':single?'第 '+single.number+' 話'+(single.group&&!showOptions?' · '+single.group:'')+(single.page_count?' · '+single.page_count+' 頁':''):'已選 '+chapters.length+' 話'}</p>
     {showOptions&&<div className="form-row"><strong>翻譯來源</strong>
       <GlassSelect label="翻譯來源" value={plan.value} maxHeight={408} disabled={busy||loading}
@@ -143,6 +151,6 @@ export function TranslationDialog({title,name,chapters:requested,book,whole=fals
       <button className="primary" disabled={busy||loading||!allow||(!!active&&retranslate)} onClick={()=>void submit()}>
         {busy?'提交中…':missing?'載入完整目錄':retranslate?'重新翻譯':reuseOnly?(single?'閱讀譯本':'使用現有譯文'):alternatives&&!skip?'仍要翻譯':'開始翻譯'}
       </button>
-    </div>
+    </div></>}
   </Dialog>
 }

@@ -228,6 +228,103 @@ test('Android reader chapter navigation',async t=>{
   })
 })
 
+test('a cold open can be dismissed before permissions arrive, without loading art or sending progress',async t=>{
+  const {page,home}=await androidReader(t)
+  const activity=[]
+  page.on('request',r=>{if(/\/media\/|\/reading$/.test(r.url()))activity.push(r.url())})
+  await page.route(/\/api\/translation-status$/,()=>{})
+  for(const key of [true,false,'outage']){
+    if(key==='outage')await page.route(/\/api\/translation-status$/,r=>r.fulfill({status:503,json:{error:'正在等候權限'}}))
+    await page.goto(home+'?book=demo&read=42')
+    if(key==='outage')await page.getByText('正在等候權限').waitFor()
+    const back=page.getByRole('button',{name:'返回',exact:true})
+    await back.waitFor()
+    if(key)await page.keyboard.press('Escape')
+    else await back.tap()
+    await page.waitForURL(home+'?book=demo')
+    await page.locator('.chapter-heading').waitFor()
+  }
+  assert.deepEqual(activity,[])
+})
+
+test('cold reader keeps one manifest across a shelf outage, then repairs incomplete metadata',async t=>{
+  const {page,home,series,chapters}=await androidReader(t)
+  const errors=[],activity=[]
+  let libraries=0,requests=0
+  const route=/\/chapters\/42\/pages$/
+  page.on('pageerror',e=>errors.push(e.message))
+  page.on('request',r=>{if(/\/media\/|\/reading$/.test(r.url()))activity.push(r.url())})
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')})
+  await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'))
+  await page.route(/\/api\/library$/,r=>++libraries===1?
+    r.fulfill({status:523,json:{error:'等候書庫恢復'}}):r.fallback())
+  await page.route(route,r=>{
+    requests++
+    if(requests===2)return r.fulfill({json:{series,chapter:chapters[1],pages:[null]}})
+    if(requests===3)return r.fulfill({json:{series,chapter:chapters[0],pages:[{position:2}]}})
+    return r.fallback()
+  })
+  const open=()=>page.goto(home+'?book=demo&read=42')
+  await open()
+  await page.getByText('等候書庫恢復').waitFor()
+  await page.getByRole('button',{name:'返回',exact:true}).waitFor()
+  assert.deepEqual(activity,[])
+  await page.clock.fastForward(5000)
+  await page.locator('figure.ready').first().waitFor()
+  assert.deepEqual([libraries,requests],[2,1])
+  await open()
+  await page.getByText('漫畫頁面資料未完整，正在重新載入。').waitFor()
+  const failed=page.waitForResponse(route)
+  await page.clock.fastForward(8000)
+  await (await failed).finished()
+  await page.evaluate(()=>null)
+  await page.clock.fastForward(25000)
+  await page.locator('figure.ready').first().waitFor()
+  assert.equal(requests,4)
+  assert.deepEqual(errors,[])
+})
+
+test('a slow running chapter refresh completes without overlapping polls, and a temporary outage heals',async t=>{
+  const {page,home,series,chapters}=await androidReader(t)
+  const manifest=/\/chapters\/42\/pages$/
+  let calls=0,delayed
+  const pages=[{position:1,width:80,height:120,originalUrl:'/transcomic/api/media/original/42/1'}]
+  const payload=premiumBusy=>({series,chapter:{...chapters[0],premiumBusy},pages})
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')})
+  await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'))
+  const tick=ms=>page.clock.fastForward(ms)
+  await page.route(manifest,route=>{
+    if(++calls===2){delayed=route;return}
+    if(calls===3)return route.fulfill({status:503,json:{error:'稍後再試'},headers:{'Retry-After':'25'}})
+    return route.fulfill({json:payload(calls===1)})
+  })
+  await page.goto(home+'?book=demo&read=42&layout=single')
+  const first=page.locator('.page.ready[data-index="0"]')
+  await first.waitFor()
+  const request=page.waitForRequest(manifest)
+  await tick(5000)
+  await request
+  await tick(11_000)
+  assert.equal(calls,2)
+  const served=page.waitForResponse(manifest)
+  await delayed.fulfill({json:payload(true)})
+  await (await served).finished()
+  await page.evaluate(()=>null)
+  const failed=page.waitForResponse(manifest)
+  await tick(6000)
+  await (await failed).finished()
+  await page.evaluate(()=>null)
+  await tick(24_999)
+  assert.equal(calls,3)
+  await first.waitFor()
+  const recovered=page.waitForResponse(manifest)
+  await tick(1000)
+  await (await recovered).finished()
+  await tick(120_000)
+  assert.equal(calls,4)
+  await first.waitFor()
+})
+
 test('Android recovers a chapter and its visible image without any reader input',async t=>{
   const {page,home,series,chapters,picture}=await androidReader(t)
   const manifest=/\/chapters\/42\/pages$/,source=/\/source-image\?chapterId=42&position=1/
@@ -366,4 +463,106 @@ test('Android times out hung reads, then backs off cached page probes until the 
     assert.equal(images,before)
     assert.equal(await page.locator('.page.ready[data-index="0"]').count(),Number(repair))
   }
+})
+
+test('directory previews recover without reopening or retrying absent and forbidden images',async t=>{
+  const {page,home,picture}=await androidReader(t)
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')})
+  await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'))
+  const previews=/\/42\/previews\?/
+  const calls=[]
+  let status=503
+  await page.route(previews,route=>{
+    calls.push(new URL(route.request().url()).searchParams.get('pages'))
+    if(status===0)return route.abort('failed')
+    if(status!==200)return route.fulfill({status,headers:{'Retry-After':'20'},json:{error:'暫時未能載入'}})
+    return route.fulfill({json:{images:{1:picture.toString('base64')}}})
+  })
+  const open=async()=>{
+    await page.goto(home+'?book=demo&read=42&layout=single')
+    await page.locator('.page.ready[data-index="0"]').waitFor()
+    const reply=page.waitForResponse(previews)
+    await page.getByRole('button',{name:'頁面目錄',exact:true}).tap()
+    await (await reply).finished()
+  }
+  const wake=()=>page.evaluate(()=>window.dispatchEvent(new Event('online')))
+  await open()
+  status=0
+  await wake()
+  await page.clock.fastForward(19_999)
+  assert.deepEqual(calls,['1,2,3'])
+  // Lose the next response and both short transport retries.
+  for(const delay of [1,1000,2000]){
+    const dropped=page.waitForEvent('requestfailed',r=>previews.test(r.url()))
+    await page.clock.fastForward(delay)
+    await dropped
+  }
+  status=200
+  await page.clock.runFor(50)
+  await page.clock.fastForward(20_000)
+  await page.locator('.page-list img.loaded[data-page="1"]').waitFor()
+  await wake()
+  await page.clock.fastForward(120_000)
+  assert.deepEqual(calls,Array(5).fill('1,2,3'))
+  for(status of [401,403,404]){
+    const before=calls.length
+    await open()
+    await page.clock.fastForward(120_000)
+    await wake()
+    await page.clock.fastForward(120_000)
+    assert.equal(calls.length,before+1)
+  }
+})
+
+test('directory previews follow the visible batch, pause in the background and cancel on close',async t=>{
+  const {page,home,picture,series,chapters}=await androidReader(t)
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')})
+  await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'))
+  await page.setViewportSize({width:544,height:1024})
+  const previews=/\/42\/previews\?/,calls=[]
+  const pages=Array.from({length:120},(_,n)=>({position:n+1,width:80,height:120,
+    originalUrl:'/transcomic/api/media/original/42/'+(n+1)}))
+  await page.route(/\/42\/pages$/,r=>r.fulfill({json:{series,chapter:chapters[0],pages}}))
+  await page.route(previews,route=>{
+    const ids=new URL(route.request().url()).searchParams.get('pages').split(',').map(Number)
+    calls.push(ids)
+    if(calls.length===1)return route.fulfill({status:503,json:{error:'忙碌中'}})
+    if(ids.includes(1))return
+    return route.fulfill({json:{images:{120:picture.toString('base64')}}})
+  })
+  const hidden=value=>page.evaluate(value=>{
+    Object.defineProperty(document,'hidden',{configurable:true,value})
+    document.dispatchEvent(new Event('visibilitychange'))
+  },value)
+  await page.goto(home+'?book=demo&read=42&layout=single')
+  await page.locator('.page.ready[data-index="0"]').waitFor()
+  const reply=page.waitForResponse(previews)
+  await page.getByRole('button',{name:'頁面目錄',exact:true}).tap()
+  await (await reply).finished()
+  const list=page.locator('.page-list')
+  await list.evaluate(el=>new Promise(resolve=>{
+    const observer=new IntersectionObserver(([entry])=>{
+      if(entry.isIntersecting){observer.disconnect();resolve()}
+    },{root:el})
+    observer.observe(el.querySelector('img[data-page="120"]'))
+    el.scrollTop=el.scrollHeight
+  }))
+  await hidden(true)
+  await page.clock.fastForward(120_000)
+  assert.equal(calls.length,1)
+  await hidden(false)
+  await page.locator('.page-list img.loaded[data-page="120"]').waitFor()
+  assert.ok(calls.slice(1).flat().every(n=>n>90))
+  assert.ok(calls.every(group=>group.length<=20))
+  const started=page.waitForRequest(previews)
+  await list.evaluate(el=>{el.scrollTop=0})
+  await started
+  const cancelled=page.waitForEvent('requestfailed',r=>previews.test(r.url()))
+  await page.getByRole('button',{name:'關閉',exact:true}).tap()
+  await page.clock.runFor(600)
+  await cancelled
+  await list.waitFor({state:'detached'})
+  const before=calls.length
+  await page.clock.fastForward(120_000)
+  assert.equal(calls.length,before)
 })

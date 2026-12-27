@@ -58,6 +58,75 @@ test('loss of a reply never resubmits a mutation or continues a cancelled read',
   assert.equal(fetch.mock.callCount(),4)
 })
 
+test('a lost or stalled paid request is reconciled by account and UUID, without a second submission',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const client:typeof import('./api')=await import('./api.ts?receipt=one')
+  const headers={'X-Transcomic-Scope':'one'}
+  const result={jobs:[{id:'accepted'}],reused:[],joined:[]}
+  let posts=0,reads=0,id=''
+  const ids=new Set<string>()
+  t.mock.method(globalThis,'fetch',async (url:string,init:RequestInit)=>{
+    if(url.endsWith('/library'))return Response.json({items:[]},{headers})
+    const h=new Headers(init.headers)
+    assert.equal(h.get('X-Transcomic-Scope'),'one')
+    if(init.method==='POST'){
+      assert.equal(url,'/transcomic/api/premium/batch')
+      id=h.get('X-Transcomic-Request')!
+      assert.match(id,/^[\da-f-]{36}$/)
+      assert.ok(!ids.has(id))
+      ids.add(id)
+      if(++posts===1)throw new TypeError('network')
+      if(posts===2)return new Promise((_,reject)=>init.signal!.addEventListener('abort',()=>reject(init.signal!.reason),{once:true}))
+      if(posts===3)return Response.json({error:'暫時無法處理'},{status:502,headers})
+      return Response.json({},{headers})
+    }
+    assert.equal(url,'/transcomic/api/premium/submissions/'+id)
+    assert.equal(init.body,undefined)
+    assert.equal(init.cache,'no-store')
+    assert.equal(h.has('X-Transcomic-Request'),false)
+    return ++reads===1?Response.json({error:'pending'},{status:404,headers}):Response.json(result,{headers})
+  })
+  await client.api('/library')
+  for(const delay of [900,20_000,0,0]){
+    const response=client.api('/premium/batch',{method:'POST',body:'{}'})
+    await flush()
+    if(delay)t.mock.timers.tick(delay)
+    assert.deepEqual(await response,result)
+  }
+  assert.deepEqual([posts,reads],[4,5])
+})
+
+test('unknown submissions remain unconfirmed and paid, denied or invalid actions do not replay',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const client:typeof import('./api')=await import('./api.ts?receipt=unknown')
+  const headers={'X-Transcomic-Scope':'one'}
+  browser(t,{window:new EventTarget(),navigator:{onLine:true}})
+  let posts=0,reads=0
+  t.mock.method(globalThis,'fetch',async (url:string,init:RequestInit)=>{
+    if(url.endsWith('/library'))return Response.json({items:[]},{headers})
+    if(init.method==='POST'){
+      ++posts
+      if(posts===1||posts===2)throw new TypeError('dropped')
+      if(posts===3)return Response.json({error:'未啟用自動圖片翻譯或額度已到期。'},{headers,status:503})
+      if(posts===4)return Response.json({error:'已到達上限'},{headers,status:422})
+      return Response.json({error:'invalid session'},{headers,status:403})
+    }
+    return Response.json({error:'unavailable'},{headers,status:++reads<=2?404:403})
+  })
+  await client.api('/library')
+  const submit=()=>client.api('/premium/chapters/42/corrections',{method:'POST'})
+  const lost=assert.rejects(submit(),client.UnconfirmedSubmission)
+  await flush()
+  t.mock.timers.tick(900)
+  await lost
+  await assert.rejects(submit(),client.AccessCheckError)
+  await assert.rejects(submit(),/未啟用/)
+  await assert.rejects(submit(),/已到達/)
+  await assert.rejects(submit(),client.AccessCheckError)
+  t.mock.timers.tick(600_000)
+  assert.deepEqual([posts,reads],[5,3])
+})
+
 test('an interrupted image retains its version and a departed page cancels further loads',async t=>{
   t.mock.timers.enable({apis:['setTimeout']})
   const urls:string[]=[]
