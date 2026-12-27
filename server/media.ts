@@ -58,13 +58,13 @@ export class LibraryMedia {
     return legacyCover(url) && !!this.store.db.prepare('SELECT 1 FROM series WHERE poster_url=? LIMIT 1').get(url)
   }
 
-  async cover(url: string) {
+  async cover(url: string, verify=false) {
     if (!this.acceptsCover(url)) throw new Error('圖片來源網域不受信任')
     const hash = createHash('sha256').update(url).digest('hex')
     return this.cached(hash, path.join('covers', hash + '.webp'), async () => {
       const source = await this.source.downloadSource(url)
       return sharp(source.body, { limitInputPixels: 20_000_000 }).rotate().resize({ width: 560, withoutEnlargement: true }).webp({ quality: 88 }).toBuffer()
-    })
+    }, data=>usableOriginal(data,verify))
   }
 
   // A directory must never trigger a download of the whole chapter.

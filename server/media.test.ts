@@ -23,6 +23,25 @@ function fixture(t:TestContext,downloadSource:ComicSource['downloadSource']){
   return {root,store,media,saved,file:()=>path.join(root,saved())}
 }
 
+test('cover recovery repairs a nonempty invalid WebP atomically and keeps a valid replacement',async t=>{
+  const url='https://comix.ws/images/covers/21/3a/213a54c1362076bc19cfde4c6c6f95f52f630550@280.jpg'
+  let calls=0
+  const {root,media}=fixture(t,async()=>{
+    calls++
+    return {body:await picture(),contentType:'image/webp'}
+  })
+  const original=await media.cover(url)
+  const dir=path.join(root,'covers')
+  const saved=path.join(dir,fs.readdirSync(dir)[0])
+  fs.writeFileSync(saved,'not an image')
+  const both=await Promise.all([media.cover(url,true),media.cover(url,true)])
+  assert.deepEqual(both,[original,original])
+  assert.deepEqual(fs.readFileSync(saved),original)
+  assert.deepEqual(await media.cover(url,true),original)
+  assert.equal(fs.readdirSync(dir).length,1)
+  assert.equal(calls,2)
+})
+
 test('an empty or truncated canonical cache file does not poison the next read',async t=>{
   const image=await picture()
   let calls=0

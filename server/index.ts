@@ -463,7 +463,7 @@ function retryImage(request: Request) {
 app.get('/transcomic/api/source-image', asyncRoute(async (request, response) => {
   const url = String(request.query.url ?? '')
   if (url && !media.acceptsCover(url)) { response.status(400).json({error:'無效封面。'}); return }
-  const data = url ? await media.cover(url) : await media.original(parseId(request.query.chapterId), parseId(request.query.position),retryImage(request))
+  const data = url ? await media.cover(url,retryImage(request)) : await media.original(parseId(request.query.chapterId), parseId(request.query.position),retryImage(request))
   response.setHeader('Cache-Control', 'private, max-age=86400')
   response.type('image/webp').send(data)
 }))
