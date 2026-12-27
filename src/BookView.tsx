@@ -24,6 +24,10 @@ function relativeLabel(route:Route) {
   if(route.area==='jobs')return '翻譯進度'
   return route.q||Object.keys(route.filters??{}).length?'搜尋結果':'探索'
 }
+function revealSaveError(message:HTMLDivElement|null){
+  const actions=message?.previousElementSibling?.getBoundingClientRect()
+  if(actions&&actions.top<innerHeight&&actions.bottom>0)message?.scrollIntoView({block:'nearest',behavior:'instant'})
+}
 export function BookView({ hid, preview, go, route, status, jobs, refresh, notify }:Props) {
   const [book,setBook]=useState<Book>()
   const [card,setCard]=useState<SearchSeries>()
@@ -42,6 +46,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   const [selecting,setSelecting]=useState(false)
   const [batch,setBatch]=useState<Batch>()
   const [saving,setSaving]=useState(false)
+  const [saveError,setSaveError]=useState<{saved:boolean;message:string}>()
   const [showCount,setShowCount]=useState(chapterBatch)
   const active=useRef<AbortController | null>(null)
   const [retry,setRetry]=useState<FetchOptions>()
@@ -88,7 +93,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
     } catch(e){if(!controller.signal.aborted){setRetry(pending);setError(e)}}
     finally{if(!controller.signal.aborted)setLoading(false)}
   },[hid,origin])
-  // A failed save also has a Retry button. Only resume a catalogue read.
+  // Only resume catalogue reads automatically.
   useReconnect(!!retry&&failure instanceof ConnectionError,()=>void fetchBook(retry))
   useEffect(()=>{
     let mounted=true
@@ -138,22 +143,22 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
     setAscending(!ascending)
     show(!ascending,filter,showCount,query)
   }
-  const toggleSaved=async()=>{
+  const changeSaved=async(saved:boolean)=>{
     if(!book||saving)return
     try{
-      setSaving(true);setRetry(undefined);setError('')
-      await api('/library/'+hid,{method:book.saved?'DELETE':'POST'})
-      setBook(prev=>prev?{...prev,saved:!book.saved}:prev)
-      notify(book.saved?'已移出書庫，閱讀進度及譯圖會保留。':'已加入書庫')
+      setSaving(true);setSaveError(undefined)
+      await api('/library/'+hid,{method:saved?'POST':'DELETE'})
+      setBook(prev=>prev?{...prev,saved}:prev)
+      notify(saved?'已加入書庫':'已移出書庫，閱讀進度及譯圖會保留。')
       refresh()
-    }catch(e){setError(e)}finally{setSaving(false)}
+    }catch(e){setSaveError({saved,message:errorText(e)})}finally{setSaving(false)}
   }
   const s=book?.series
   const d=book?.details??card
   const info=useChinese(s??card,undefined,true)
   const title=info?.title??preview?.title.split('\n')[0]
   const original=info?.originalTitle??preview?.title.split('\n')[1]
-  const back=()=>go({...route,book:undefined,read:undefined})
+  const back=()=>go({...route,book:undefined,read:undefined},true)
   const read=(id:number)=>{
     const chapter=chapters.find(c=>c.id===id)
     if(chapter?.premiumPages||chapter?.premiumBusy)writeLocal('translated',true)
@@ -163,7 +168,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   const isLong=(info?.synopsis?.length??0)>180
   const queryNumber=/^\d{1,6}(?:\.\d{1,4})?$/.test(query.trim()) ? query.trim() : ''
   const fetchNumber=queryNumber && !chapters.some(c=>c.number===Number(queryNumber)) && !book?.complete
-  const again=()=>!book?void fetchBook({refresh:true}):retry?void fetchBook(retry):void toggleSaved()
+  const again=()=>void fetchBook(book&&retry?retry:{refresh:true})
   const canImport=status?.premium.allowed&&(!error||/Comix|未能載入目錄/.test(error)&&!error.includes('次數已達上限'))
   const importer=canImport?<ChromeImport message={error} hid={hid} query={origin}
     page={book?.imported&&!book.complete?book.nextPage??1:1} retry={again}
@@ -192,8 +197,11 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
         </>}
         {book&&<div className="detail-actions">
             <button className="primary" disabled={!fallback&&!mark} onClick={()=>read(mark?.id??fallback!.id)}><BookOpen/>{mark?'繼續第 '+mark.number+' 話':'開始閱讀'}</button>
-            <button className="secondary" aria-pressed={book.saved} disabled={saving} onClick={()=>void toggleSaved()}>{saving?<LoaderCircle className="spin"/>:book.saved?<BookmarkCheck/>:<Bookmark/>}{book.saved?'已加入書庫':'加入書庫'}</button>
+            <button className="secondary" aria-pressed={book.saved} disabled={saving} onClick={()=>void changeSaved(!book.saved)}>{saving?<LoaderCircle className="spin"/>:book.saved?<BookmarkCheck/>:<Bookmark/>}{book.saved?'已加入書庫':'加入書庫'}</button>
             {status?.premium.allowed&&<button className="ink" disabled={!chapters.length} onClick={()=>setBatch({whole:true,ids:[]})}><Languages/>{group?'翻譯此來源':'翻譯全套'}</button>}
+        </div>}
+        {saveError&&<div className="save-feedback" ref={revealSaveError}>
+          <Message retry={()=>void changeSaved(saveError.saved)}>{saveError.saved?'未能加入書庫。':'未能移出書庫。'}{saveError.message}</Message>
         </div>}
       </div>
     </div>}
