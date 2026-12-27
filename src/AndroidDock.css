@@ -1,51 +1,42 @@
-/* The slotted dock is in the document alongside Glisse's SVG optics. */
-transcomic-workspace > .tc-dock.lg-tab-bar[data-icons]{
-  --lg-tab-inset:4px;
-  --lg-tab-width:calc((100cqi - 2 * var(--lg-tab-inset)) / var(--lg-tabs));
-  --lg-tab-height:calc(var(--dock-height) - 2 * var(--lg-tab-inset));
-  --lg-lens-grow-x:16px;--lg-lens-grow-y:18px;
-  --lg-tab-bend:.25;--lg-tab-dispersion:4.2;
-  --lg-foreground:var(--ink);--lg-tab-selected:var(--active);--lg-field-outline:transparent;
-  --lg-field-glass:rgb(250 252 255 / 68%);
-  --lg-blur:12px;
-  box-sizing:border-box;width:100%;font:inherit;line-height:1;
-  translate:var(--rail-shift,0px);
+/* The desktop rail and the animated lens come from Anime. Its page normally
+   supplies the container, backdrop cutout and space for the optical canvas. */
+.tc-dock.anime-app{
+  --display-font:"Aulama Rounded HK","PingFang HK","Noto Sans TC",system-ui,sans-serif;
+  --desktop-nav-font-size:var(--dock-size);
+  --desktop-nav-icon-size:var(--dock-icon);
+  --tab-height:calc(var(--dock-height) - 8px);
   -webkit-text-size-adjust:100%
 }
-transcomic-workspace > .tc-dock[data-theme=dark].lg-tab-bar[data-icons]{
-  --lg-field-glass:rgb(29 37 52 / 60%);--lg-tab-well:rgb(173 200 235 / 13%);
-  --lg-lens:rgb(166 196 240 / 7.5%);--lg-lens-drop:rgb(0 8 23 / 35%);--lg-lens-shine:1.65
+.tc-dock .desktop-nav{
+  position:relative;border-radius:99px;line-height:0
 }
-.tc-dock.lg-tab-bar[data-icons] :is(.lg-tab,.lg-tab-copy){
-  box-sizing:border-box;min-width:0;margin:0;padding:0;gap:4px;
-  border:0;box-shadow:none;background:none;outline:none;
-  font:inherit;font-weight:750;font-size:12px;line-height:1.2;letter-spacing:normal;
-  white-space:nowrap;-webkit-tap-highlight-color:transparent
+.tc-dock .desktop-nav.nav-glass-reference::before{
+  content:"";position:absolute;pointer-events:none;border-radius:inherit;
+  inset:calc(-1 * var(--nav-reference-outset-y,0px)) calc(-1 * var(--nav-reference-outset-x,0px));
+  clip-path:var(--nav-reference-cutout,none);
+  /* Anime's cinema-glass backdrop keeps labels legible over bright covers. */
+  background:radial-gradient(ellipse 32% 110% at var(--nav-light-x,50%) 50%,rgb(255 255 255 / var(--nav-light-opacity,0)),transparent 100%),
+    linear-gradient(145deg,rgb(255 255 255 / 9%),rgb(255 255 255 / 2%)),rgb(21 27 36 / 66%);
+  backdrop-filter:blur(9px) saturate(140%)
 }
-.tc-dock[data-keyboard=true].lg-tab-bar[data-icons] .lg-tab:focus-visible{
-  outline:3px solid var(--focus);outline-offset:-3px
+.tc-dock .liquid-navigation > .reference-nav-canvas{position:absolute;left:-32px;top:-32px;z-index:0;pointer-events:none}
+.tc-dock .desktop-nav .glisse-preview-bar.lg-tab-bar[data-icons]{
+  --lg-tab-width:calc((100cqi - 8px) / var(--lg-tabs));
+  --lg-tab-height:var(--tab-height);
+  box-sizing:border-box;width:100%
 }
-.tc-dock .lg-tab-icon{align-items:center;gap:2px}
-.tc-dock .lg-tab-icon svg{display:block;width:20px;height:20px;stroke-width:1.9;flex:none;color:inherit}
-.tc-dock .lg-tab-icon b{
-  display:grid;place-items:center;min-width:17px;min-height:17px;translate:0 -2px;
-  box-sizing:border-box;padding:1px 4px;border-radius:20px;text-align:center;
-  background:#ffd338;color:#191817;font-size:11px;line-height:1.35;font-weight:750
+.tc-dock .lg-tab,.tc-dock .lg-tab-copy{box-sizing:border-box;font-family:inherit;white-space:nowrap;line-height:1.2}
+.tc-dock .lg-tab-icon svg{stroke-width:2.5}
+.tc-dock .lg-tab{-webkit-tap-highlight-color:transparent;outline:none}
+.tc-dock[data-keyboard=true] .lg-tab:focus-visible{outline:3px solid var(--focus);outline-offset:-3px}
+.tc-dock[data-theme=light] .desktop-nav.nav-glass-reference::before{background:rgb(250 252 255 / 80%)}
+.tc-dock[data-theme=light] .glisse-preview-bar.lg-tab-bar[data-icons]{
+  --lg-tab-selected:var(--active);--lg-foreground:var(--ink);
+  --lg-field-glass:rgb(250 252 255 / 80%);--lg-tab-well:rgb(66 114 161 / 12%)
 }
-.tc-dock:not([data-away]) .lg-tab[data-selected] .lg-tab-icon b{visibility:hidden}
-.tc-dock .dock-summary{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
-@media(min-width:600px){
-  @container (width >= 44ch){
-    .tc-dock.lg-tab-bar[data-icons] :is(.lg-tab,.lg-tab-copy){flex-direction:row;gap:8px;font-size:15px}
-  }
-}
-@container (width < 24ch){
-  .tc-dock.lg-tab-bar[data-icons] :is(.lg-tab,.lg-tab-copy){font-size:11px}
-  .tc-dock .lg-tab-icon b{font-size:10px}
-}
-@media(prefers-reduced-motion:no-preference){
-  .tc-dock{transition:translate .24s cubic-bezier(.2,.75,.25,1)}
-  .tc-dock[data-lifted]{transition-duration:.1s}
+@container (width < 18ic) or (width < 18em){
+  .tc-dock.anime-app{--desktop-nav-font-size:min(.78em,6.25cqi)}
+  .tc-dock .lg-tab-icon{display:none}
 }
 @media(prefers-reduced-motion:reduce){
   .tc-dock,.tc-dock *,.tc-dock ::after,.tc-dock ::before{transition:none!important}
