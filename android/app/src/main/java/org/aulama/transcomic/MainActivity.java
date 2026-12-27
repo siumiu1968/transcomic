@@ -4,6 +4,9 @@ import android.annotation.SuppressLint;
 import android.content.ActivityNotFoundException;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -36,6 +39,7 @@ import static org.aulama.transcomic.AccountFlow.*;
 
 /** Native entry, protected reader and session boundaries. The server is the authority on access. */
 public final class MainActivity extends ComponentActivity {
+    private static final String WORKSPACE = "!!document.querySelector('transcomic-workspace')?.shadowRoot?.querySelector('.tc.android')";
     private FrameLayout container;
     private SharedPreferences prefs;
     private UpdateManager updates;
@@ -49,9 +53,16 @@ public final class MainActivity extends ComponentActivity {
     private boolean volumeTurns;
     private int pressedVolume;
     private int navigation;
+    private int mounted = -1;
+    private int attempts;
+    private ConnectivityManager.NetworkCallback reconnect;
     private String retry = HOME;
     private final Runnable timeout = () -> {
-        if (web != null && progress.isShown()) showError(false);
+        if (web != null && progress.getVisibility() == View.VISIBLE) unavailable(true);
+    };
+
+    private final Runnable resumeEntry = () -> {
+        if (error && retryEntry(retry) && !isFinishing() && !isDestroyed()) open(retry);
     };
 
     @Override protected void onCreate(Bundle state) {
@@ -117,10 +128,45 @@ public final class MainActivity extends ComponentActivity {
         closeWeb();
         if (denied) prefs.edit().remove("entered").apply();
         error = true;
-        View screen = Welcome.error(this, denied, () -> open(retry),
+        View screen = Welcome.error(this, denied, () -> { attempts = 0; open(retry); },
                 () -> open(entry(false, true, null).toString()));
         container.addView(screen, MATCH_PARENT, MATCH_PARENT);
         Welcome.enter(screen);
+    }
+
+    private void unavailable(boolean retryable) {
+        showError(false);
+        // Never replay a form, account switch or one-time handoff.
+        if (!retryable || !retryEntry(retry)) return;
+        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
+        if (manager != null && !online(manager.getNetworkCapabilities(manager.getActiveNetwork()))) {
+            reconnect = new ConnectivityManager.NetworkCallback() {
+                @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                    if (online(caps)) container.post(() -> {
+                        if (this == reconnect) resumeEntry.run();
+                    });
+                }
+            };
+            try {
+                manager.registerDefaultNetworkCallback(reconnect);
+                return;
+            } catch (RuntimeException unavailable) {
+                reconnect = null;
+            }
+        }
+        if (attempts < 2) {
+            attempts++;
+            container.postDelayed(resumeEntry, attempts == 1 ? 1500 : 5000);
+        }
+    }
+
+    private static boolean online(NetworkCapabilities caps) {
+        return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+    }
+
+    static boolean retryEntry(String url) {
+        return HOME.equals(url) || entry(false, false, null).toString().equals(url)
+                || entry(true, false, null).toString().equals(url);
     }
 
     private void fromBrowser(String code) {
@@ -133,6 +179,11 @@ public final class MainActivity extends ComponentActivity {
 
     private void closeWeb() {
         container.removeCallbacks(timeout);
+        container.removeCallbacks(resumeEntry);
+        if (reconnect != null) {
+            getSystemService(ConnectivityManager.class).unregisterNetworkCallback(reconnect);
+            reconnect = null;
+        }
         navigation++;
         volumeTurns = false;
         pressedVolume = 0;
@@ -148,8 +199,12 @@ public final class MainActivity extends ComponentActivity {
         workspace = false;
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
     private void open(String url) {
+        prepareWeb(url).loadUrl(url);
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    WebView prepareWeb(String url) {
         closeWeb();
         error = false;
         retry = url.contains("/mobile-handoff/") ? entry(false, true, null).toString() : url;
@@ -191,7 +246,7 @@ public final class MainActivity extends ComponentActivity {
         int dp = Math.round(36 * getResources().getDisplayMetrics().density);
         container.addView(progress, new FrameLayout.LayoutParams(dp, dp, Gravity.CENTER));
         busy();
-        web.loadUrl(url);
+        return web;
     }
 
     @Override public boolean onKeyDown(int key, KeyEvent event) {
@@ -239,10 +294,13 @@ public final class MainActivity extends ComponentActivity {
 
     private void ready(WebView view, int request, int tries) {
         if (view != web || request != navigation) return;
-        view.evaluateJavascript("!!document.querySelector('transcomic-workspace')?.shadowRoot?.querySelector('.tc.android')",
+        view.evaluateJavascript(WORKSPACE,
                 result -> {
                     if (view != web || request != navigation) return;
                     if ("true".equals(result)) {
+                        if (mounted == request) return;
+                        attempts = 0;
+                        mounted = request;
                         prefs.edit().putBoolean("entered", true).apply();
                         workspace = true;
                         retry = HOME;
@@ -251,9 +309,7 @@ public final class MainActivity extends ComponentActivity {
                     } else if (tries > 0) {
                         container.postDelayed(() -> ready(view, request, tries - 1), 200);
                     } else {
-                        prefs.edit().remove("entered").apply();
-                        showError(false);
-                        Toast.makeText(this, "請檢查網絡或更新 Android System WebView。", Toast.LENGTH_LONG).show();
+                        unavailable(true);
                     }
                 });
     }
@@ -262,6 +318,41 @@ public final class MainActivity extends ComponentActivity {
         container.removeCallbacks(timeout);
         progress.setVisibility(View.GONE);
         view.animate().alpha(1).setDuration(220).start();
+    }
+
+    static boolean workspacePage(Uri uri) {
+        return internal(uri) && "/transcomic/".equals(uri.getEncodedPath());
+    }
+
+    static boolean transientHttp(int status) {
+        return status == 500 || status == 502 || status == 503 || status == 504;
+    }
+
+    static boolean transientNetwork(int code) {
+        return code == WebViewClient.ERROR_HOST_LOOKUP || code == WebViewClient.ERROR_CONNECT
+                || code == WebViewClient.ERROR_TIMEOUT || code == WebViewClient.ERROR_IO;
+    }
+
+    private void pageFailure(WebView view, WebResourceRequest request, boolean denied,
+                             boolean temporary, boolean retryable) {
+        if (view != web || !request.isForMainFrame()) return;
+        int generation = navigation;
+        Uri dest = request.getUrl();
+        boolean get = "GET".equals(request.getMethod());
+        boolean safeEntry = get && (workspacePage(dest) || retryEntry(dest.toString()));
+        Runnable fail = () -> {
+            if (view != web || generation != navigation) return;
+            if (denied) showError(true);
+            else unavailable(safeEntry && retryable);
+        };
+        // WebView can report a main-frame 503 after pushState, while the original
+        // document and all three tabs are healthy. A new document always gets a
+        // new generation in onPageStarted. Never suppress an access decision.
+        if (get && temporary && mounted == generation && workspacePage(dest)
+                && workspacePage(Uri.parse(String.valueOf(view.getUrl())))) {
+            view.evaluateJavascript("document.readyState==='complete' && " + WORKSPACE,
+                    alive -> { if (!"true".equals(alive)) fail.run(); });
+        } else container.post(fail);
     }
 
     private final class Pages extends WebViewClient {
@@ -285,7 +376,8 @@ public final class MainActivity extends ComponentActivity {
                 if (login(path) || path.startsWith("/transcomic/") || "/transcomic".equals(path)
                         || path.startsWith("/account/") || path.startsWith("/__/auth/")) return false;
                 if ("/translate/".equals(path) && !request.hasGesture()) {
-                    container.post(() -> { if (view == web) showError(true); });
+                    int generation = navigation;
+                    container.post(() -> { if (view == web && generation == navigation) showError(true); });
                     return true;
                 }
             }
@@ -329,6 +421,7 @@ public final class MainActivity extends ComponentActivity {
             if (view != web || !url.equals(view.getUrl())) return;
             Uri uri = Uri.parse(url);
             if (!internal(uri)) return;
+            if (mounted == navigation && workspacePage(uri)) return;
             String path = uri.getPath();
             if ("/hermes-auth/mobile-handoff/consume".equals(path)) return;
             boolean entered = path.startsWith("/transcomic/");
@@ -400,16 +493,14 @@ public final class MainActivity extends ComponentActivity {
             if (view != web || !request.isForMainFrame()) return;
             int status = response.getStatusCode();
             boolean reader = internal(request.getUrl()) && request.getUrl().getPath().startsWith("/transcomic/");
-            if (reader) retry = HOME;
-            boolean denied = status == 403 && reader;
-            container.post(() -> { if (view == web) showError(denied); });
+            boolean wait = response.getResponseHeaders() != null && response.getResponseHeaders().keySet()
+                    .stream().anyMatch("Retry-After"::equalsIgnoreCase);
+            pageFailure(view, request, status == 403 && reader, transientHttp(status), transientHttp(status) && !wait);
         }
 
         @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError failure) {
-            if (view == web && request.isForMainFrame()) {
-                if (internal(request.getUrl()) && request.getUrl().getPath().startsWith("/transcomic/")) retry = HOME;
-                container.post(() -> { if (view == web) showError(false); });
-            }
+            boolean temporary = transientNetwork(failure.getErrorCode());
+            pageFailure(view, request, false, temporary, temporary);
         }
 
         @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
