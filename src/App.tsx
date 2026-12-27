@@ -43,6 +43,7 @@ export default function App({android}: {android:boolean}) {
   const [version,setVersion]=useState(0)
   const onShelf=route.area==='library'&&!route.book
   const onJobs=route.area==='jobs'&&!route.book
+  const reading=!!route.read
   const shelf=useResource<{items:Series[]}>('/library',version,onShelf||!!route.read)
   // Keep the shelf's controls across book/reader unmounts, only in this document.
   const [libraryView,setLibraryView]=useState({filter:'',sort:'saved'})
@@ -110,6 +111,19 @@ export default function App({android}: {android:boolean}) {
     return()=>clearTimeout(t)
   },[toast])
   useEffect(()=>{
+    // The reader refreshes its own chapter. Keep retrying pending bookmarks
+    // without downloading the whole jobs list while the dock is off screen.
+    if(reading){
+      const flush=()=>{if(!document.hidden&&navigator.onLine!==false)resumeReadingSync()}
+      const timer=window.setInterval(flush,25_000)
+      window.addEventListener('online',flush)
+      document.addEventListener('visibilitychange',flush)
+      return()=>{
+        clearInterval(timer)
+        window.removeEventListener('online',flush)
+        document.removeEventListener('visibilitychange',flush)
+      }
+    }
     const c=new AbortController()
     const full=route.area==='jobs'&&!route.book
     let timer=0,loading=false,dirty=false
@@ -148,15 +162,16 @@ export default function App({android}: {android:boolean}) {
     }
     document.addEventListener('visibilitychange',sync)
     window.addEventListener('online',sync)
-    window.addEventListener('pageshow',sync)
+    const restore=(event:PageTransitionEvent)=>{if(event.persisted)sync()}
+    window.addEventListener('pageshow',restore)
     sync()
     return()=>{
       c.abort();clearTimeout(timer);stream?.close()
       document.removeEventListener('visibilitychange',sync)
       window.removeEventListener('online',sync)
-      window.removeEventListener('pageshow',sync)
+      window.removeEventListener('pageshow',restore)
     }
-  },[route.area,route.book,version])
+  },[reading,route.area,route.book,version])
 
   return <div ref={root} onClickCapture={remember} className={'tc '+(dark?'dark ':'light ')+'standalone'+(android?' android':'')} data-keyboard={keyboard?'true':'false'}>
     {/* The loading animation must not transform the next screen's fixed navigation. */}
