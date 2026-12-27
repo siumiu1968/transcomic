@@ -5,7 +5,22 @@ import os from 'node:os'
 import path from 'node:path'
 import { once } from 'node:events'
 import { allowedOperation, connectorServer, LinkedSource } from './bridge.js'
-import type { ComicSource } from './comix.js'
+import { SourcePause, type ComicSource } from './comix.js'
+
+test('the reader receives the actual upstream cooldown across the private connector',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'tc-wait-'))
+  const sock=path.join(dir,'test.sock')
+  const until=Date.now()+700_000
+  const server=connectorServer({
+    downloadSource:async()=>{throw new SourcePause('Comix 請求次數已達上限，請稍後再試。',until)}
+  } as unknown as ComicSource)
+  t.after(()=>{server.close();fs.rmSync(dir,{recursive:true,force:true})})
+  server.listen(sock)
+  await once(server,'listening')
+  const c=new LinkedSource(sock)
+  await assert.rejects(c.downloadSource('',{chapterUrl:'/title/ab12/42-chapter-1',pagePosition:1}),
+    e=>e instanceof SourcePause&&e.until===until&&e.message.includes('次數已達上限'))
+})
 
 test('private connector rejects arbitrary destinations, mismatched identifiers and unbounded requests',()=>{
   assert.equal(allowedOperation({op:'verification',focus:false}),true)

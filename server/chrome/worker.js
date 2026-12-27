@@ -1,5 +1,9 @@
 import { checkTarget, extractPages, sameTarget } from './archive.js'
 
+// Match only rendered /hi/ resources in the selected tab's archive.
+// This is not a list of destinations the server may request.
+const pageImage=/^https:\/\/(?:(?:lov|wyr)\.[a-z0-9-]+\.site|(?:rxn|1xx)\.(?:[a-z0-9-]+\.site|kkplayer\.wtf))\/hi\/[A-Za-z0-9_%-]+(?:\?[^\s#]*)?$/
+
 // No external messages, cookies, proxy, persistent storage or network requests.
 // Bind an import to a user-created request, a single new tab and a single chapter.
 function bridge(port,request) {
@@ -61,7 +65,7 @@ function bridge(port,request) {
     }
     if(msg.kind!=='images'||msg.start!==position+1||!Array.isArray(msg.images)||!msg.images.length||
       msg.images.length>12||position+msg.images.length>count||
-      msg.images.some(src=>typeof src!=='string'||src.length>4096||!/^https:\/\/lov\.[a-z0-9-]+\.site\/hi\/[A-Za-z0-9_%-]+(?:\?[^\s#]*)?$/.test(src)))
+      msg.images.some(src=>typeof src!=='string'||src.length>4096||!pageImage.test(src)))
       throw Error('找不到相符的漫畫圖片。')
     const active=await chrome.tabs.get(tabId)
     if(closed||!sameTarget(active.url,request))throw Error('Comix 已切換章節。')

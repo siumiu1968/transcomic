@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import express, { type NextFunction, type Request, type Response } from 'express'
 import { config } from './config.js'
-import { ComixClient, getComixStatus } from './comix.js'
+import { ComixClient, getComixStatus, SourcePause } from './comix.js'
 import { LinkedSource, publicVerification } from './bridge.js'
 import { accountId, Accounts, type Shelf } from './accounts.js'
 import { Books } from './books.js'
@@ -416,7 +416,7 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
   const pages = rows.map(page => {
     const manual=translated?.get(page.position)
     const auto=automatic?.get(page.position)
-    const originalUrl=page.original_path && fs.existsSync(cachedOriginalPath(config.dataDir,page.original_path) ?? '')
+    const originalUrl=media.hasOriginal(page.original_path)
       ? `/transcomic/api/media/original/${chapterId}/${page.position}`
       : `/transcomic/api/source-image?chapterId=${chapterId}&position=${page.position}`
     return {
@@ -452,10 +452,14 @@ app.get('/transcomic/api/chapters/:id/preview/:position', asyncRoute(async (requ
   response.type('image/webp').send(preview)
 }))
 
+function retryImage(request: Request) {
+  return typeof request.query.retry === 'string' && /^\d{1,16}$/.test(request.query.retry)
+}
+
 app.get('/transcomic/api/source-image', asyncRoute(async (request, response) => {
   const url = String(request.query.url ?? '')
   if (url && !media.acceptsCover(url)) { response.status(400).json({error:'無效封面。'}); return }
-  const data = url ? await media.cover(url) : await media.original(parseId(request.query.chapterId), parseId(request.query.position))
+  const data = url ? await media.cover(url) : await media.original(parseId(request.query.chapterId), parseId(request.query.position),retryImage(request))
   response.setHeader('Cache-Control', 'private, max-age=86400')
   response.type('image/webp').send(data)
 }))
@@ -463,7 +467,7 @@ app.get('/transcomic/api/source-image', asyncRoute(async (request, response) => 
 app.get('/transcomic/api/media/:kind/:chapterId/:position', asyncRoute(async (request, response) => {
   const chapterId = parseId(request.params.chapterId)
   const position = parseId(request.params.position)
-  const page = store.listPages(chapterId).find((item) => item.position === position)
+  const page = store.getPage(chapterId,position)
   const stored = request.params.kind === 'translated'
     ? page && hasTranslationOutput(page) ? page.translated_path : ''
     : request.params.kind === 'original' ? page?.original_path : ''
@@ -482,6 +486,11 @@ app.get('/transcomic/api/media/:kind/:chapterId/:position', asyncRoute(async (re
   }
   const target = path.resolve(config.dataDir, stored)
   const root = `${path.resolve(config.dataDir)}${path.sep}`
+  if (request.params.kind === 'original' && retryImage(request) && target.startsWith(root)
+    && !stored.split(path.sep).some(part=>part.startsWith('.'))) {
+    response.type('image/webp').send(await media.original(chapterId, position, true))
+    return
+  }
   if (!target.startsWith(root) || !fs.existsSync(target)) {
     response.status(404).end()
     return
@@ -571,6 +580,7 @@ app.use((error: unknown, _request: Request, response: Response, _next: NextFunct
   if(error instanceof ImportError){response.status(error.status).json({error:error.message});return}
   if((error as {type?:string})?.type==='entity.too.large'){response.status(413).json({error:'圖片或資料過大。'});return}
   const message = error instanceof Error ? error.message : '伺服器發生錯誤'
+  if(error instanceof SourcePause&&error.until>0)response.set('Retry-After',String(Math.max(1,Math.ceil((error.until-Date.now())/1000))))
   const safe = /^(?:Comix|找不到|已暫停|章節|作品|圖片|識別碼|漫畫)/.test(message) || error instanceof PremiumInputError
   const status = error instanceof PremiumInputError ? 422 : message.includes('找不到') ? 404 : message.startsWith('Comix') ? 503 : 500
   response.status(status).json({ error: safe ? presentJobError(message) : '漫畫服務暫時未能處理，請稍後再試。' })

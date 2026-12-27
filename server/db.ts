@@ -377,6 +377,10 @@ export class Store {
     return this.db.prepare('SELECT * FROM pages WHERE chapter_id=? ORDER BY position').all(chapterId) as unknown as PageRow[]
   }
 
+  getPage(chapterId:number,position:number):PageRow|undefined {
+    return this.db.prepare('SELECT * FROM pages WHERE chapter_id=? AND position=?').get(chapterId,position) as unknown as PageRow|undefined
+  }
+
   updatePage(chapterId: number, position: number, values: Partial<Pick<PageRow, 'original_path' | 'translated_path' | 'status' | 'error' | 'width' | 'height' | 'translation_json'>>): void {
     const entries = Object.entries(values)
     if (entries.length === 0) return

@@ -2,14 +2,14 @@ import { editionRows, readingSequence } from './workbench'
 import { existingTranslations } from './translationSources'
 import { ChromeImport } from './ChromeImport'
 import { PageDirectory } from './PageDirectory'
-import { androidTapStep, bindPinch, captureAnchor, loadPageImage, observeStrip, readingWindow, restoreAnchor, translatedPage, type Anchor } from './reading'
+import { androidTapStep, bindPinch, captureAnchor, downloadWindow, loadPageImage, observeStrip, pageUrl, readerBudget, readingWindow, restoreAnchor, translatedPage, type Anchor, type ReaderNetwork } from './reading'
 import { useReconnect } from './useReconnect'
 import { GlassSelect } from './GlassSelect'
 import { Fold } from './Fold'
 import { useChinese } from './useChinese'
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { ArrowLeft, BookOpen, Check, PencilLine, ChevronLeft, ChevronRight, Columns2, Expand, GalleryVerticalEnd, ImageIcon, ImageOff, Languages, LayoutGrid, LoaderCircle, Minimize2, Settings2, ZoomIn, ZoomOut } from 'lucide-react'
-import { api, ConnectionError, errorText, readingMarks, readLocal, saveMark, writeLocal } from './api'
+import { api, ConnectionError, errorText, readingMarks, readLocal, saveMark, SourceWait, writeLocal } from './api'
 import { Segments, Back, Dialog, IconButton, Loading, Message, Toast } from './Shared'
 import { ExistingTranslations, TranslationDialog } from './TranslationDialog'
 import { Studio } from './Studio'
@@ -30,67 +30,124 @@ function preferences(hid?:string) {
   }
 }
 
-function PageImage({page,translated,enabled,advance,onRead,onMissing,selected,select}:{selected?:boolean;select?:(p:ReaderPage)=>void;onMissing:(position:number,failed:boolean)=>void;page:ReaderPage;translated:boolean;enabled:boolean;advance?:()=>void;onRead?:()=>void}) {
+function useReaderRecovery(error:unknown,active:boolean,retry:()=>void){
+  const attempts=useRef(0)
+  const transient=error instanceof ConnectionError||error instanceof SourceWait&&error.until>0
+  const until=error instanceof SourceWait?error.until:0
+  // A real reconnect, or bringing a failed prefetch on screen, gets a fresh try.
+  useReconnect(active&&transient,()=>{
+    attempts.current=0
+    if(Date.now()>=until)retry()
+  },active)
+  useEffect(()=>{
+    if(!active||!transient||attempts.current>=2)return
+    const due=until||Date.now()+(attempts.current?25_000:8_000)
+    const recover=()=>{
+      if(document.hidden||navigator.onLine===false)return
+      if(Date.now()<due){timer=schedule();return}
+      attempts.current++
+      retry()
+    }
+    const schedule=()=>setTimeout(recover,Math.max(0,Math.min(due-Date.now(),2_147_483_647)))
+    let timer=schedule()
+    return()=>clearTimeout(timer)
+  },[active,transient,until,error,retry])
+  return ()=>{attempts.current=0;retry()}
+}
+
+const PageImage=memo(function PageImage({page,translated,enabled,visible,paged,onResult,selected,select}:{selected?:boolean;select?:(p:ReaderPage)=>void;onResult:(url:string,result?:boolean)=>void;page:ReaderPage;translated:boolean;enabled:boolean;visible:boolean;paged:boolean}) {
   const image=useRef<HTMLImageElement>(null)
   const [retry,setRetry]=useState(0)
-  const [state,setState]=useState('loading')
+  const [state,setState]=useState<'loading'|'ready'|Error>('loading')
   const show=translated && !!page.translatedUrl
-  const url=show?page.translatedUrl!:page.originalUrl
-  const loaded=useEffectEvent(()=>onRead?.())
-  const missing=useEffectEvent(onMissing)
-  const again=()=>{setState('loading');setRetry(n=>n+1)}
-  useReconnect(enabled&&state==='error',again)
+  const url=pageUrl(page,translated)
+  const foreground=useRef(visible)
+  useLayoutEffect(()=>{foreground.current=visible},[visible])
+  const again=useCallback(()=>{setState('loading');setRetry(n=>n+1)},[])
+  const failure=state instanceof Error?state:undefined
+  const manualRetry=useReaderRecovery(failure,enabled&&visible,again)
   useEffect(()=>{
     const img=image.current
     if(!enabled||!img)return
     const controller=new AbortController()
-    const source=!show&&url.includes('/source-image?')
-    void loadPageImage(img,url,controller.signal,retry>0).then(()=>{
-      if(!controller.signal.aborted){setState('ready');loaded()}
-    }).catch(()=>{
+    void loadPageImage(img,url,controller.signal,retry>0,()=>foreground.current).then(()=>{
+      if(!controller.signal.aborted){setState('ready');onResult(url,true)}
+    }).catch(error=>{
       if(controller.signal.aborted)return
-      setState('error')
-      if(source)missing(page.position,true)
+      setState(error instanceof Error?error:new ConnectionError())
+      onResult(url,false)
     })
     return()=>{
       controller.abort()
-      if(source)missing(page.position,false)
+      onResult(url)
     }
-  },[enabled,url,retry,show,page.position])
+  },[enabled,url,retry,onResult])
   // Keep the observed figure in place when its image leaves the loading window.
   if(!enabled&&state!=='loading')setState('loading')
   const ratio=(page.width||2)+' / '+(page.height||3)
-  return <figure className={enabled&&state!=='loading'?'page '+state:'page'} data-index={page.position-1} style={{'--ratio':ratio} as CSSProperties}>
-    {enabled && <img ref={image} alt={'第 '+page.position+' 頁'+(show?'譯文':'原文')} width={page.width||undefined} height={page.height||undefined} decoding="async" draggable="false" onClick={advance}/>}
-    {state==='loading' && enabled && <div className="page-state"><LoaderCircle className="spin"/>第 {page.position} 頁</div>}
-    {enabled&&state==='error' && <div className="page-state" role="status"><ImageOff/><span>第 {page.position} 頁未能載入</span><button className="secondary" onClick={again}>重試</button></div>}
-    {enabled&&state==='ready'&&select&&page.editVersion&&<button className="edit-page" aria-label={'選取第 '+page.position+' 頁修圖'}
+  return <figure hidden={paged&&!visible} className={enabled&&state!=='loading'?'page '+(failure?'error':'ready'):'page'} data-index={page.position-1} style={{'--ratio':ratio} as CSSProperties}>
+    {enabled && <img ref={image} alt={'第 '+page.position+' 頁'+(show?'譯文':'原文')} width={page.width||undefined} height={page.height||undefined} fetchPriority={visible?'high':'low'} decoding="async" draggable="false"/>}
+    {state==='loading' && enabled && visible && <div className="page-state"><LoaderCircle className="spin"/>第 {page.position} 頁</div>}
+    {enabled&&visible&&failure&&<div className="page-state" role="status"><ImageOff/><span>第 {page.position} 頁未能載入</span>
+      {failure instanceof SourceWait&&<span>{failure.message}</span>}
+      <button className="secondary" onClick={manualRetry}>重試</button></div>}
+    {enabled&&visible&&state==='ready'&&select&&page.editVersion&&<button className="edit-page" aria-label={'選取第 '+page.position+' 頁修圖'}
       aria-pressed={selected} onClick={()=>select(page)}><span>{selected&&<Check aria-hidden="true"/>}第 {page.position} 頁</span></button>}
     {translated&&!show&&<figcaption className="original-only">這頁只有原文</figcaption>}
   </figure>
+})
+
+// Keep drag previews local: rendering or saving every crossed page can saturate
+// the connection before the reader has even lifted their finger.
+function PageScrubber({page,label,total,jump,open}:{page:number;label:string|number;total:number;jump:(index:number)=>void;open:()=>void}){
+  const drag=useRef<number|null>(null)
+  const [preview,setPreview]=useState<number>()
+  const reset=()=>{drag.current=null;setPreview(undefined)}
+  return <>
+    <input aria-label="跳到指定頁" type="range" min={1} max={total} value={preview??page}
+      onPointerDown={e=>{
+        if(!e.isPrimary||e.button!==0)return
+        drag.current=e.pointerId
+        e.currentTarget.setPointerCapture(e.pointerId)
+      }}
+      onChange={e=>{const n=e.currentTarget.valueAsNumber;if(drag.current===null)jump(n-1);else setPreview(n)}}
+      onPointerUp={e=>{
+        if(drag.current!==e.pointerId)return
+        const n=e.currentTarget.valueAsNumber
+        reset()
+        if(n!==page)jump(n-1)
+      }}
+      onPointerCancel={reset} onLostPointerCapture={reset} onBlur={reset}/>
+    <button className="page-counter" onClick={open}>{preview??label} / {total}</button>
+  </>
 }
 
 interface Props { chapterId:number; go:Go;route:Route;status?:Status;refresh:()=>void;android:boolean }
-export function Reader({chapterId,go,route,status,refresh,android}:Props) {
+type Initial={data:ChapterData}|{error:unknown}
+// Start metadata alongside the shelf, but wait for the account, saved page
+// and edition permissions before mounting any image or writing progress.
+export function Reader(props:Props&{ready:boolean}){
+  const [initial,setInitial]=useState<Initial>()
+  useEffect(()=>{
+    const c=new AbortController()
+    void api<ChapterData>('/chapters/'+props.chapterId+'/pages',{signal:c.signal}).then(
+      data=>{if(!c.signal.aborted)setInitial({data})},
+      error=>{if(!c.signal.aborted)setInitial({error})}
+    )
+    return()=>c.abort()
+  },[props.chapterId])
+  return props.ready?<Reading {...props} initial={initial}/>:<Loading>正在載入漫畫頁面…</Loading>
+}
+
+function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{initial?:Initial}) {
   const [data,setData]=useState<ChapterData>()
   const name=useChinese(data?.series)?.title
   const [book,setBook]=useState<Book>()
   const [failure,setError]=useState<unknown>()
   const error=failure?errorText(failure):''
   const [reload,setReload]=useState(0)
-  useReconnect(failure instanceof ConnectionError,()=>{setError('');setReload(n=>n+1)})
-  const [missing,setMissing]=useState(new Set<number>())
-  const imageFailure=!android&&missing.size>0
-  const onMissing=(position:number,failed:boolean)=>{
-    if(android)return
-    setMissing(old=>{
-      if(old.has(position)===failed)return old
-      const next=new Set(old)
-      if(failed)next.add(position)
-      else next.delete(position)
-      return next
-    })
-  }
+  const refetch=useCallback(()=>{setError('');setReload(n=>n+1)},[setReload])
+  const retryChapter=useReaderRecovery(failure,!data,refetch)
   const [retryImage,setRetryImage]=useState(0)
   const [options,setOptions]=useState(()=>preferences(android?route.book:undefined))
   const {layout,rtl}=options
@@ -104,8 +161,36 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
   const modal=!data||(requestedModal==='studio'&&!status?.premium.allowed)?'':requestedModal
   const [fullscreen,setFullscreen]=useState(false)
   const [clean,setClean]=useState(false)
-  const [ready,setReady]=useState(new Set<number>())
+  const [results,setResults]=useState(new Map<string,boolean>())
+  const onResult=useCallback((url:string,value?:boolean)=>setResults(old=>{
+    if(old.get(url)===value)return old
+    const changed=new Map(old)
+    if(value===undefined)changed.delete(url)
+    else changed.set(url,value)
+    return changed
+  }),[])
   const [stripPages,setStripPages]=useState(()=>new Set<number>())
+  const [travel,setTravel]=useState({direction:1,fast:false})
+  const network=(navigator as Navigator&{connection?:ReaderNetwork&EventTarget}).connection
+  const limits=useCallback(()=>({
+    online:!document.hidden&&navigator.onLine!==false,saveData:network?.saveData,
+    effectiveType:network?.effectiveType,downlink:network?.downlink
+  }),[network])
+  const [connection,setConnection]=useState(limits)
+  const budget=readerBudget(connection,travel.fast)
+  useEffect(()=>{
+    const update=()=>setConnection(limits())
+    network?.addEventListener?.('change',update)
+    document.addEventListener('visibilitychange',update)
+    window.addEventListener('online',update)
+    window.addEventListener('offline',update)
+    return()=>{
+      network?.removeEventListener?.('change',update)
+      document.removeEventListener('visibilitychange',update)
+      window.removeEventListener('online',update)
+      window.removeEventListener('offline',update)
+    }
+  },[network,limits])
   const [notice,setNotice]=useState('')
   const edits=useCorrections(chapterId,setNotice,()=>{setReload(v=>v+1);refresh()})
   const canEdit=!!status?.premium.allowed&&status.premium.automatic&&!!data?.pages.some(p=>p.editVersion)
@@ -152,6 +237,7 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
     return()=>window.clearInterval(timer)
   },[chapterId,watch])
   useEffect(()=>{
+    if(!reload&&!initial)return
     const c=new AbortController()
     const catalogue=async(hid:string)=>{
       const res=await api<{book:Book}>('/books/'+hid+'?local=1',{signal:c.signal})
@@ -159,16 +245,21 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
     }
     // Show local translations even when another source has not loaded.
     if(route.book)void catalogue(route.book).catch(()=>{})
-    void api<ChapterData>('/chapters/'+chapterId+'/pages',{signal:c.signal}).then(d=>{
+    const load=async()=>{
+      if(reload||!initial)return api<ChapterData>('/chapters/'+chapterId+'/pages',{signal:c.signal})
+      if('error' in initial)throw initial.error
+      return initial.data
+    }
+    void load().then(d=>{
       if(c.signal.aborted)return
       if(android&&d.series.hid!==route.book)setOptions(preferences(d.series.hid))
       setError('')
-      setCurrent(n=>Math.min(n,d.pages.length-1))
+      setCurrent(n=>Math.max(0,Math.min(n,d.pages.length-1)))
       setData(d)
       if(d.series.hid!==route.book)void catalogue(d.series.hid).catch(()=>{})
     }).catch(e=>{if(!c.signal.aborted)setError(e)})
     return()=>c.abort()
-  },[chapterId,reload,route.book,android])
+  },[chapterId,reload,route.book,android,initial])
   useEffect(()=>{
     const prev=document.body.style.overflow
     document.body.style.overflow='hidden'
@@ -176,8 +267,9 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
     document.addEventListener('fullscreenchange',update)
     return()=>{document.body.style.overflow=prev;document.removeEventListener('fullscreenchange',update)}
   },[])
+  const ready=data?.pages[current]&&results.get(pageUrl(data.pages[current],showTranslation))
   useEffect(()=>{
-    if(!data||!ready.has(current+1))return
+    if(!data||!ready)return
     saveMark({hid:data.series.hid,id:chapterId,number:data.chapter.number,page:current+1,total:pageCount,time:Date.now(),title:name||data.series.title,cover:book?.details.poster?.medium??data.series.poster_url})
   },[current,chapterId,data,pageCount,ready,book,name])
   useEffect(()=>{
@@ -193,17 +285,24 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
     const top=layout==='long'&&el?el.getBoundingClientRect().top-scroller.getBoundingClientRect().top+scroller.scrollTop-inset:0
     scroller.scrollTo({top,left:Math.max(0,(scroller.scrollWidth-scroller.clientWidth)/2),behavior:'instant'})
   },[layout,android])
+  const jumpFrame=useRef(0)
+  useEffect(()=>()=>cancelAnimationFrame(jumpFrame.current),[])
   const jump=useCallback((index:number)=>{
     const pos=Math.min(Math.max(0,index),Math.max(0,pageCount-1))
     forgetTap()
+    if(layout==='long'){
+      setStripPages(new Set([pos]))
+      setTravel({direction:1,fast:false})
+    }
     setCurrent(pos);setModal('')
     lock.current=true
-    requestAnimationFrame(()=>{
+    cancelAnimationFrame(jumpFrame.current)
+    jumpFrame.current=requestAnimationFrame(()=>{
       align(pos)
       lock.current=false
       if(view.current)anchor.current=captureAnchor(view.current,pos)
     })
-  },[align,pageCount,forgetTap])
+  },[align,pageCount,forgetTap,layout,setModal])
   const position=useRef(current)
   useLayoutEffect(()=>{position.current=current},[current])
   useLayoutEffect(()=>{
@@ -223,7 +322,18 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
   },[pageCount,chapterId,layout,align])
   useLayoutEffect(()=>{
     if(!view.current||!data||layout!=='long')return
-    return observeStrip(view.current,setStripPages)
+    const el=view.current
+    let previous=el.scrollTop,last=performance.now()
+    return observeStrip(el,pages=>{
+      const now=performance.now(),delta=el.scrollTop-previous
+      if(delta){
+        const fast=Math.abs(delta)*1000>el.clientHeight*Math.max(50,now-last)
+        setTravel({direction:Math.sign(delta),fast})
+        previous=el.scrollTop
+        last=now
+      }
+      setStripPages(pages)
+    })
   },[data,layout,showTranslation,retryImage])
   useLayoutEffect(()=>{
     const viewport=view.current
@@ -251,8 +361,13 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
       if(layout==='long'){
         const line=viewport.getBoundingClientRect().top+Math.min(180,viewport.clientHeight*.27)
         const elements=viewport.querySelectorAll<HTMLElement>('[data-index]')
-        n=0
-        for(const page of elements){if(page.getBoundingClientRect().top>line)break;n=Number(page.dataset.index)}
+        let low=0,high=elements.length
+        while(low<high){
+          const mid=(low+high)>>>1
+          if(elements[mid].getBoundingClientRect().top<=line)low=mid+1
+          else high=mid
+        }
+        n=Math.max(0,low-1)
         if(viewport.scrollHeight-viewport.scrollTop-viewport.clientHeight<=1)n=pageCount-1
         setCurrent(n)
       }
@@ -266,7 +381,7 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
     if(!any&&watch){setNotice('翻譯中，完成後會自動顯示。');setTranslated(true);return}
     if(!any){if(status?.premium.allowed)setModal('translation');return}
     setTranslated(v=>{writeLocal('translated',!v);return !v})
-  },[any,status?.premium.allowed,watch])
+  },[any,status?.premium.allowed,watch,setNotice,setTranslated,setModal])
   const openChapter=useCallback((id:number)=>go({...route,book:data?.series.hid??route.book,read:id,imagePage:undefined},true),[go,route,data])
   const move=useCallback((delta:number)=>{
     if(delta>0&&atEnd){if(next)openChapter(next.id);return}
@@ -342,25 +457,28 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
     try{if(document.fullscreenElement)await document.exitFullscreen();else await root.current!.requestFullscreen()}
     catch{setNotice('此瀏覽器暫時不支援全螢幕。')}
   }
-  const retrySource=()=>{setError('');setMissing(new Set());setReload(n=>n+1);setRetryImage(n=>n+1)}
+  const retrySource=()=>{retryChapter();setRetryImage(n=>n+1)}
   const readEdition=(c:Chapter)=>{
     writeLocal('translated',true)
     if(c.group)writeLocal('group:'+c.series_hid,c.group)
     if(c.id===chapterId){setTranslated(true);setModal('');return}
     openChapter(c.id)
   }
+  const pages=useMemo(()=>data?.pages.map(translatedPage)??[],[data?.pages])
   const alternatives=!data&&book&&status?.premium.allowed?existingTranslations(book,editionRows(book).filter(c=>c.id===chapterId)):[]
   if(!data)return <div className="reader waiting"><Back go={exit} label="返回"/>
     <div className="reader-waiting-content">
     <ExistingTranslations items={alternatives} read={readEdition}/>
-    {error?status?.premium.allowed&&/Comix|章節未有可用圖片/.test(error)&&!error.includes('次數已達上限')
+    {error?!android&&status?.premium.allowed&&/Comix|章節未有可用圖片/.test(error)&&!error.includes('次數已達上限')
       ?<ChromeImport message={error} chapter={chapterId} retry={retrySource}/>
       :<Message retry={retrySource}>{error}</Message>
       :<Loading>正在載入漫畫頁面…</Loading>}
     </div>
   </div>
-  const visible=(layout==='long'?data.pages:data.pages.slice(spread.first,spread.after))
-    .map(translatedPage)
+  const {visible,mounted}=downloadWindow(data.pages,layout,current,stripPages,results,showTranslation,
+    travel.direction,connection.online?budget:{ahead:0,parallel:0})
+  const sheets=layout==='long'?pages:[...mounted].map(i=>pages[i])
+  const imageFailure=[...visible].some(i=>results.get(data.pages[i]?.originalUrl)===false)
   const translationLabel=!any?'翻譯':!showTranslation?'原文':'譯圖'
   const imageDialog=()=>setModal('translation')
   const switcher=<Segments label="閱讀模式" className="mode-choices">{modes.map(([id,label,Icon])=><button key={id} title={label} aria-label={label} aria-pressed={layout===id} onClick={()=>changeMode(id)}><Icon/><span>{label}</span></button>)}</Segments>
@@ -425,23 +543,22 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
           else setClean(v=>!v)
         },245)}
       }}>
-      <div className={'paper '+(layout==='double'&&rtl?'rtl':'')}>{visible.map(p=><PageImage
-        key={retryImage+'-'+p.position+'-'+(showTranslation?p.translatedUrl:'original')}
-        page={p} enabled={layout!=='long'||Math.abs(p.position-current-1)<=1||stripPages.has(p.position-1)}
+      <div className={'paper '+(layout==='double'&&rtl?'rtl ':'')+(visible.size===1?'solo':'')}>{sheets.map(p=><PageImage
+        key={retryImage+'-'+p.position+'-'+pageUrl(p,showTranslation)}
+        page={p} enabled={mounted.has(p.position-1)} visible={visible.has(p.position-1)} paged={layout!=='long'}
         selected={edits.selected?.has(p.position)} select={selecting?edits.toggle:undefined} translated={showTranslation}
-        onMissing={onMissing} onRead={()=>setReady(v=>v.has(p.position)?v:new Set([...v,p.position]))}/>)}</div>
+        onResult={onResult}/>)}</div>
       {layout==='long'&&!selecting&&<div className="end"><span>第 {data.chapter.number} 話完</span>{next?<button className="primary" onClick={()=>openChapter(next.id)}>第 {next.number} 話</button>:<button className="secondary" onClick={exit}>返回目錄</button>}</div>}
     </div>
     <Fold open={!clean} className="reader-tools">
     <nav aria-label="閱讀進度" className="reader-footer">
       <IconButton label="頁面目錄" onClick={()=>setModal('index')}><LayoutGrid/></IconButton>
       <IconButton label={atStart&&previous?'上一話':'上一頁'} disabled={atStart&&!previous} onClick={()=>move(-1)}><ChevronLeft/></IconButton>
-      <input aria-label="跳到指定頁" type="range" value={current+1} min={1} max={pageCount} onChange={e=>jump(Number(e.target.value)-1)}/>
-      <button className="page-counter" onClick={()=>setModal('index')}>{spread.after-spread.first>1?(spread.first+1)+'–'+spread.after:current+1} / {pageCount}</button>
+      <PageScrubber page={current+1} total={pageCount} jump={jump} open={()=>setModal('index')}
+        label={spread.after-spread.first>1?(spread.first+1)+'–'+spread.after:current+1}/>
       <IconButton label={atEnd&&next?'下一話':'下一頁'} disabled={atEnd&&!next} onClick={()=>move(1)}><ChevronRight/></IconButton>
     </nav>
     </Fold>
-    {imageFailure&&status?.premium.allowed&&<div className="reader-import"><ChromeImport chapter={chapterId} retry={retrySource} message="Comix 圖片未能載入。"/></div>}
     <Toast message={notice}/>
     {modal==='correction'&&selecting&&<CorrectionDialog chapter={chapterId} corrections={edits} close={()=>setModal('')}/>}
     {modal==='index'&&<PageDirectory id={chapterId} pages={data.pages} current={current} jump={jump} close={()=>setModal('')}/>}
@@ -453,7 +570,7 @@ export function Reader({chapterId,go,route,status,refresh,android}:Props) {
         <button type="button" className="form-row reader-switch" role="switch" aria-checked={volume} onClick={()=>{setVolume(!volume);writeLocal('reader:volume',!volume)}}>音量鍵翻頁<span/></button>
         <button type="button" className="form-row reader-switch" role="switch" aria-checked={awake} onClick={()=>{setAwake(!awake);writeLocal('reader:awake',!awake)}}>閱讀時保持亮屏<span/></button>
       </>}
-      {status?.premium.allowed&&!imageFailure&&<ChromeImport chapter={chapterId} retry={()=>{setModal('');retrySource()}} message=""/>}
+      {!android&&status?.premium.allowed&&<ChromeImport chapter={chapterId} retry={()=>{setModal('');retrySource()}} message={imageFailure?'如能在原站閱讀，可從 Chrome 匯入這一話。':''}/>}
       <div className="sheet-actions"><button className="secondary" data-dismiss onClick={()=>setReload(v=>v+1)}>更新譯文</button>
         {status?.premium.allowed&&<button className="secondary" onClick={imageDialog}>圖片翻譯</button>}
         <button className="secondary" data-dismiss onClick={()=>setClean(true)}>隱藏工具列</button></div>
