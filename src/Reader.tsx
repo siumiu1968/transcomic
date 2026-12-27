@@ -156,7 +156,9 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   const [awake,setAwake]=useState(()=>readLocal('reader:awake',false))
   const [translated,setTranslated]=useState(()=>readLocal('translated',true))
   const [zoom,setZoom]=useState(1)
-  const [current,setCurrent]=useState(()=>Math.max(0,(route.imagePage??readingMarks().find(m=>m.id===chapterId)?.page??1)-1))
+  // Clamp this one-time entry position to the manifest, not a possibly stale catalogue count.
+  const [current,setCurrent]=useState(()=>route.startAtEnd?Infinity:
+    Math.max(0,(route.imagePage??readingMarks().find(m=>m.id===chapterId)?.page??1)-1))
   const [requestedModal,setModal]=useState<Modal>(route.imagePage?'studio':'')
   const modal=!data||(requestedModal==='studio'&&!status?.premium.allowed)?'':requestedModal
   const [fullscreen,setFullscreen]=useState(false)
@@ -223,11 +225,13 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   }
   const next=selecting?undefined:adjacent(-1)
   const previous=selecting?undefined:adjacent(1)
-  const exit=useCallback(()=>{
+  const leave=useCallback((target:'back'|'book')=>{
     if(document.fullscreenElement)void document.exitFullscreen().catch(()=>{})
-    if(history.state?.transcomic)history.back()
-    else go({...route,read:undefined,book:route.book??data?.series.hid},true)
+    if(target==='back'&&history.state?.transcomic)history.back()
+    else go({...route,book:data?.series.hid??route.book,read:undefined,imagePage:undefined,startAtEnd:undefined},true)
   },[go,route,data])
+  const exit=useCallback(()=>leave('back'),[leave])
+  const openBook=()=>leave('book')
   const watch=!!data?.chapter.premiumBusy
   useEffect(()=>{
     if(!watch)return
@@ -382,10 +386,12 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
     if(!any){if(status?.premium.allowed)setModal('translation');return}
     setTranslated(v=>{writeLocal('translated',!v);return !v})
   },[any,status?.premium.allowed,watch,setNotice,setTranslated,setModal])
-  const openChapter=useCallback((id:number)=>go({...route,book:data?.series.hid??route.book,read:id,imagePage:undefined},true),[go,route,data])
+  const openChapter=useCallback((id:number,startAtEnd=false)=>{
+    go({...route,book:data?.series.hid??route.book,read:id,imagePage:undefined,startAtEnd},true)
+  },[go,route,data])
   const move=useCallback((delta:number)=>{
     if(delta>0&&atEnd){if(next)openChapter(next.id);return}
-    if(delta<0&&atStart){if(previous)openChapter(previous.id);return}
+    if(delta<0&&atStart){if(previous)openChapter(previous.id,true);return}
     jump(delta>0?spread.after:spread.previous)
   },[atStart,atEnd,spread.after,spread.previous,jump,next,previous,openChapter])
   const advance=useCallback((step:number)=>{
@@ -491,7 +497,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
       <button className="primary" disabled={!edits.selected.size||watch} onClick={()=>setModal('correction')}>下一步</button>
     </header>}
     {!selecting&&<header className="reader-header">
-      <div className="reader-title"><IconButton label="返回" onClick={exit}><ArrowLeft/></IconButton><button onClick={()=>go({...route,read:undefined,book:data.series.hid})}><b>{name}</b><span>第 {data.chapter.number} 話{group&&' · '+group}</span></button></div>
+      <div className="reader-title"><IconButton label="返回" onClick={exit}><ArrowLeft/></IconButton><button onClick={openBook}><b>{name}</b><span>第 {data.chapter.number} 話{group&&' · '+group}</span></button></div>
       <div className="wide-tools">{switcher}{zoomer}</div>
       <div className="read-actions">{status?.premium.allowed&&<button className="language" aria-pressed={showTranslation} onClick={translateToggle} title={showTranslation?'關閉譯文':any?'顯示譯文':'翻譯這一話'}><Languages/>{translationLabel}</button>}
         {canEdit&&<IconButton label={edits.pending?'修圖中':'AI 修圖'} disabled={watch||edits.pending} onClick={()=>{
@@ -548,7 +554,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
         page={p} enabled={mounted.has(p.position-1)} visible={visible.has(p.position-1)} paged={layout!=='long'}
         selected={edits.selected?.has(p.position)} select={selecting?edits.toggle:undefined} translated={showTranslation}
         onResult={onResult}/>)}</div>
-      {layout==='long'&&!selecting&&<div className="end"><span>第 {data.chapter.number} 話完</span>{next?<button className="primary" onClick={()=>openChapter(next.id)}>第 {next.number} 話</button>:<button className="secondary" onClick={exit}>返回目錄</button>}</div>}
+      {layout==='long'&&!selecting&&<div className="end"><span>第 {data.chapter.number} 話完</span>{next?<button className="primary" onClick={()=>openChapter(next.id)}>第 {next.number} 話</button>:<button className="secondary" onClick={openBook}>返回目錄</button>}</div>}
     </div>
     <Fold open={!clean} className="reader-tools">
     <nav aria-label="閱讀進度" className="reader-footer">
@@ -579,7 +585,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
     {modal==='studio'&&status?.premium.allowed&&<Studio data={data} current={current} refresh={refresh} viewImage={viewImage} close={()=>setModal('')}/>}
     {modal==='translation'&&status?.premium.allowed&&<TranslationDialog title="翻譯這一話" name={name||data.series.title}
       chapters={[{...data.chapter,group}]} book={book} update={setBook} status={status} close={()=>setModal('')} read={readEdition}
-      openImages={id=>id===chapterId?setModal('studio'):go({...route,book:data.series.hid,read:id,imagePage:1},true)}
+      openImages={id=>id===chapterId?setModal('studio'):go({...route,book:data.series.hid,read:id,imagePage:1,startAtEnd:undefined},true)}
       done={(message,chosen)=>{
         refresh()
         if(chosen&&chosen.id!==chapterId){readEdition(chosen);return}
