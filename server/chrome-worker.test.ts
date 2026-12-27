@@ -16,10 +16,9 @@ function signal(){
   }
 }
 
-function harness(chapter=0){
+function harness(chapter=0,src='https://lov.example.site/hi/example'){
   const onMessage=signal(),onConnect=signal(),onRemoved=signal(),onUpdated=signal()
   const messages:Record<string,unknown>[]=[],closed:number[]=[]
-  const src='https://lov.example.site/hi/example'
   const path=chapter?href:'/title/ab12'
   const url='https://comix.li'+path
   let archives=0
@@ -103,4 +102,24 @@ test('leaving a source tab or sending a foreign image stops the transfer',async(
   await k.send({kind:'images',images:['https://unrelated.example/image.webp'],start:1})
   assert.equal(k.archives(),0)
   assert.equal(k.messages[1]?.kind,'error')
+})
+
+test('Chrome imports the current reader hosts only from the selected chapter archive',async()=>{
+  for(const host of ['rxn.example.site','1xx.example.site','rxn.kkplayer.wtf','1xx.kkplayer.wtf']){
+    const h=harness(123,'https://'+host+'/hi/abc_12-3?version=1')
+    await new Promise(r=>setImmediate(r))
+    await h.send({kind:'sizes',sizes:[[32,40]]})
+    await h.send({kind:'images',images:[h.src],start:1})
+    assert.deepEqual(h.messages.map(m=>m.kind),['sizes','page','end'],host)
+    assert.equal(h.messages[1]?.image,'YQ==')
+  }
+  for(const src of ['https://rxn.example.site.fake/hi/x','https://rxn.example.wtf/hi/x','https://rxn.example.site/not-page/x',
+    'http://1xx.example.site/hi/x','https://rxn.example.site@fake.site/hi/x','https://other.example.site/hi/x']){
+    const h=harness(123,src)
+    await new Promise(r=>setImmediate(r))
+    await h.send({kind:'sizes',sizes:[[32,40]]})
+    await h.send({kind:'images',images:[src],start:1})
+    assert.equal(h.archives(),0,src)
+    assert.equal(h.messages[1]?.kind,'error')
+  }
 })
