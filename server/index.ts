@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import express, { type NextFunction, type Request, type Response } from 'express'
 import { config } from './config.js'
-import { ComixClient, getComixStatus } from './comix.js'
+import { ComixClient, getComixStatus, SourcePause } from './comix.js'
 import { LinkedSource, publicVerification } from './bridge.js'
 import { accountId, Accounts, type Shelf } from './accounts.js'
 import { Books } from './books.js'
@@ -463,7 +463,7 @@ app.get('/transcomic/api/source-image', asyncRoute(async (request, response) => 
 app.get('/transcomic/api/media/:kind/:chapterId/:position', asyncRoute(async (request, response) => {
   const chapterId = parseId(request.params.chapterId)
   const position = parseId(request.params.position)
-  const page = store.listPages(chapterId).find((item) => item.position === position)
+  const page = store.getPage(chapterId,position)
   const stored = request.params.kind === 'translated'
     ? page && hasTranslationOutput(page) ? page.translated_path : ''
     : request.params.kind === 'original' ? page?.original_path : ''
@@ -571,6 +571,7 @@ app.use((error: unknown, _request: Request, response: Response, _next: NextFunct
   if(error instanceof ImportError){response.status(error.status).json({error:error.message});return}
   if((error as {type?:string})?.type==='entity.too.large'){response.status(413).json({error:'圖片或資料過大。'});return}
   const message = error instanceof Error ? error.message : '伺服器發生錯誤'
+  if(error instanceof SourcePause&&error.until>0)response.set('Retry-After',String(Math.max(1,Math.ceil((error.until-Date.now())/1000))))
   const safe = /^(?:Comix|找不到|已暫停|章節|作品|圖片|識別碼|漫畫)/.test(message) || error instanceof PremiumInputError
   const status = error instanceof PremiumInputError ? 422 : message.includes('找不到') ? 404 : message.startsWith('Comix') ? 503 : 500
   response.status(status).json({ error: safe ? presentJobError(message) : '漫畫服務暫時未能處理，請稍後再試。' })

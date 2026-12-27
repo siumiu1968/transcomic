@@ -67,7 +67,7 @@ export class LibraryMedia {
   }
 
   async original(chapterId: number, position: number) {
-    const page = this.store.listPages(chapterId).find(p => p.position === position)
+    const page = this.store.getPage(chapterId,position)
     const chapter = this.store.getChapter(chapterId)
     if (!page || !chapter) throw new Error('找不到來源頁面')
     const existing = cachedOriginalPath(this.root, page.original_path)
@@ -77,15 +77,27 @@ export class LibraryMedia {
     }
     const key = chapterId + '-' + position + '-' + createHash('sha256').update(page.source_url).digest('hex').slice(0, 16)
     const relative = path.join('media', String(chapterId), 'original', key + '.webp')
-    const buffer = await this.cached(key, relative, async () => {
+    const download = () => this.cached(key, relative, async () => {
       const { body, contentType } = await this.source.downloadSource(page.source_url, { chapterUrl: chapter.source_url, pagePosition: position })
       const image = sharp(body, { limitInputPixels: 80_000_000 })
       const meta = await image.metadata()
       if (!meta.width || !meta.height || (page.width && page.height && Math.abs((meta.width / meta.height)/(page.width/page.height) - 1) > 0.015)) throw new Error('圖片尺寸不符，請重新載入這一話。')
       return contentType === 'image/webp' && meta.format === 'webp' ? body : image.rotate().webp({ quality: 94 }).toBuffer()
     })
-    this.store.db.prepare('UPDATE pages SET original_path=? WHERE chapter_id=? AND position=? AND source_url=? AND original_path=?')
-      .run(relative, chapterId, position, page.source_url, page.original_path)
-    return buffer
+    // The chapter may have been imported or replaced while the connector
+    // was loading. Only serve the currently registered copy of this page.
+    let failure:unknown
+    try{
+      const buffer=await download()
+      const saved=this.store.db.prepare('UPDATE pages SET original_path=? WHERE chapter_id=? AND position=? AND source_url=? AND original_path=?')
+        .run(relative, chapterId, position, page.source_url, page.original_path)
+      if(saved.changes)return buffer
+    }catch(error){failure=error}
+    const latest=this.store.getPage(chapterId,position)
+    if(latest?.source_url===page.source_url&&latest.original_path!==page.original_path){
+      const current=cachedOriginalPath(this.root,latest.original_path)
+      if(current)return fs.readFile(current)
+    }
+    throw failure??new Error('章節已更新，請重新載入。')
   }
 }

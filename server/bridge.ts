@@ -1,7 +1,7 @@
 import { createServer, request, type IncomingMessage, type ServerResponse } from 'node:http'
 import { filterKey, isTermType, validFilters, validTerm, type Filters, type Term, type TermType } from './filters.js'
 import { allowedCover, legacyCover, validChapter, validHid, type BookPage, type SearchPage, type Discover } from './catalog.js'
-import { getComixStatus, imageType, type ComicSource, type VerificationState, type SourceImage, type SourceImageRequest } from './comix.js'
+import { checkAccess, imageType, SourcePause, type ComicSource, type VerificationState, type SourceImage, type SourceImageRequest } from './comix.js'
 import type { SourcePage, SourceChapter } from './types.js'
 
 type ChapterKey = Pick<SourceChapter,'id'|'url'>
@@ -30,8 +30,8 @@ export function publicVerification(state?:VerificationState):VerificationState{
   if(state?.pending===true)return {pending:true}
   return state?.completed===true?{pending:false,completed:true}:{pending:false}
 }
-function problem(res:ServerResponse, status:number, message:string) {
-  res.writeHead(status, {'Content-Type':'application/json'}).end(JSON.stringify({error:message}))
+function problem(res:ServerResponse, status:number, message:string, until?:number) {
+  res.writeHead(status, {'Content-Type':'application/json'}).end(JSON.stringify({error:message,until}))
 }
 export function connectorServer(source:ComicSource) {
   let pending=0
@@ -51,8 +51,7 @@ export function connectorServer(source:ComicSource) {
         res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify(publicVerification(state)))
         return
       }
-      const status=getComixStatus()
-      if(status.blocked) return problem(res,503,status.message??disconnected)
+      checkAccess()
       if(op.op==='cover'||op.op==='page'){
         const data=op.op==='cover'?await source.downloadSource(op.url):await source.downloadSource('',{chapterUrl:op.chapter,pagePosition:op.position})
         res.writeHead(200,{'Content-Type':imageType(data.contentType),'Content-Length':data.body.length}).end(data.body)
@@ -66,8 +65,8 @@ export function connectorServer(source:ComicSource) {
   }
   return createServer((req,res)=>{
     void run(req,res).catch(e=>{
-      const msg=e instanceof Error&&/^(?:Comix |章節|圖片)/.test(e.message)&&e.message.length<100?e.message:'Comix 暫時未能提供內容。'
-      if(!res.headersSent)problem(res,503,msg)
+      const msg=e instanceof Error&&/^(?:Comix |章節|圖片|已暫停)/.test(e.message)&&e.message.length<100?e.message:'Comix 暫時未能提供內容。'
+      if(!res.headersSent)problem(res,503,msg,e instanceof SourcePause?e.until:undefined)
       else res.destroy()
     })
   })
@@ -95,7 +94,11 @@ export class LinkedSource implements ComicSource {
         res.on('end',()=>{
           try {
             const data=Buffer.concat(chunks)
-            if(res.statusCode!==200){reject(new Error(JSON.parse(data.toString()).error||disconnected));return}
+            if(res.statusCode!==200){
+              const {error,until}=JSON.parse(data.toString())
+              reject(Number.isSafeInteger(until)&&until>=0?new SourcePause(error||disconnected,until):new Error(error||disconnected))
+              return
+            }
             if(op.op==='page'||op.op==='cover'){
               resolve({body:data,contentType:imageType(res.headers['content-type']??'')} as T)
             }else resolve(JSON.parse(data.toString()) as T)

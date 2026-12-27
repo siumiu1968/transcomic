@@ -177,6 +177,24 @@ test('offline matching checks alternate titles without returning unrelated books
   assert.deepEqual(local.items,[series])
   await assert.rejects(books.search('unknown',1),/offline/)
 })
+test('a valid local import wins even if the outstanding source request fails or returns a different page',async t=>{
+  const image=await sharp({create:{width:60,height:90,channels:3,background:'white'}}).webp().toBuffer()
+  const other=await sharp({create:{width:60,height:90,channels:3,background:'red'}}).webp().toBuffer()
+  const {store,root,books,media}=setup(t,{downloadSource:async(_,opts)=>{
+    const n=opts!.pagePosition!
+    const file='imported-'+n+'.webp'
+    fs.writeFileSync(path.join(root,file),image)
+    store.updatePage(201,n,{original_path:file})
+    if(n===1)throw Error('temporary outage')
+    return {body:other,contentType:'image/webp'}
+  }})
+  books.record(makePage(1))
+  store.upsertPages(201,[1,2].map(n=>({width:60,height:90,url:'https://comix.ws/title/ab12/201-chapter-3#page='+n})))
+  for(const n of [1,2]){
+    assert.deepEqual(await media.original(201,n),image)
+    assert.equal(store.getPage(201,n)?.original_path,'imported-'+n+'.webp')
+  }
+})
 test('reader checks page dimensions and can reopen a cached page with no source',async t=>{
   let calls=0
   const image=await sharp({create:{width:60,height:90,channels:3,background:'white'}}).webp().toBuffer()
