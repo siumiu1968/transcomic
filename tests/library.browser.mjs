@@ -182,8 +182,12 @@ test('Android shelf return, account isolation and independent save retries',asyn
   assert.ok(await tabs.evaluateAll((buttons,bottom)=>buttons.every(el=>
     el.scrollWidth<=el.clientWidth&&el.querySelector('.lg-tab-label').getBoundingClientRect().top>=bottom
   ),countBox.y+countBox.height))
-  // A stale or interrupted lazy import must not strand all three tabs.
-  await page.route(/\/anime-glisse-nav-[\w-]+\.js$/,r=>r.abort())
+  // The normal controls must work while Anime's module is offline.
+  let interrupted=true,hits=0
+  await page.route(/\/anime-glisse-nav-[\w-]+\.js(?:\?.*)?$/,r=>{
+    hits++
+    return interrupted?r.abort('internetdisconnected'):r.fallback()
+  })
   await page.reload()
   const fallback=page.locator('.nav button')
   await fallback.first().tap()
@@ -194,6 +198,19 @@ test('Android shelf return, account isolation and independent save retries',asyn
   await page.waitForURL(home+'?view=jobs')
   await fallback.nth(1).tap()
   await search.waitFor()
+  await search.fill('Moon')
+  interrupted=false
+  await page.evaluate(()=>{
+    window.dispatchEvent(new Event('online'))
+    window.dispatchEvent(new Event('online'))
+  })
+  await tabs.nth(1).waitFor()
+  assert.equal(await tabs.nth(1).getAttribute('aria-selected'),'true')
+  assert.equal(await search.inputValue(),'Moon')
+  assert.equal(await fallback.count(),0)
+  assert.equal(hits,2)
+  assert.deepEqual(writes,['DELETE','DELETE','POST','POST'])
+  assert.deepEqual(errors,[])
 })
 
 test('Android tabs load independently and resume after a long outage without replaying any writes',async t=>{
