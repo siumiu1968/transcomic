@@ -71,20 +71,27 @@ export class SourceWait extends Error {
   constructor(message:string,until:number){super(message);this.until=until}
 }
 
-const chapterImage=/^\/source-image\?chapterId=\d+&position=\d+(?:&retry=\d+)?$/
+// Only page reads returned by the chapter service may carry the account scope.
+function chapterImage(path:string) {
+  return /^\/source-image\?chapterId=\d+&position=\d+(?:&retry=\d{1,16})?$/.test(path)
+    || /^\/media\/(?:original|translated)\/\d+\/\d+(?:\?retry=\d{1,16})?$/.test(path)
+    || /^\/media\/translated\/\d+\/\d+\?lang=(?:zh-Hant|zh-Hans|ja|ko)(?:&retry=\d{1,16})?$/.test(path)
+    || /^\/premium\/(?:batch|lettering)\/\d+\/\d+\?v=[a-f0-9-]{36}(?:&layout=[23])?(?:&retry=\d{1,16})?$/.test(path)
+    || /^\/premium\/[a-f0-9-]{36}\/pages\/\d+(?:\?retry=\d{1,16})?$/.test(path)
+}
 
 export async function sourcePage(url:string,signal:AbortSignal) {
   const path=url.slice(base.length)
-  if(!url.startsWith(base)||!chapterImage.test(path))throw Error('無效頁面')
-  const image=await request(path,{signal,headers:{Accept:'image/webp, application/json'}})
-  if(!(image instanceof Blob)||!image.size)throw new ConnectionError()
+  if(!url.startsWith(base)||!chapterImage(path))throw new SourceWait('無效頁面',0)
+  const image=await request(path,{signal,headers:{Accept:'image/webp, image/png, image/jpeg, application/json'}})
+  if(!(image instanceof Blob)||!image.size)throw new SourceWait('圖片內容無效。',0)
   return image
 }
 
 async function request(path:string, init?: RequestInit) {
   if(activeScope===null)throw new AccessCheckError(changedAccount)
   const metadata=/^\/chapters\/\d+\/pages$/.test(path)
-  const source=chapterImage.test(path)
+  const source=chapterImage(path)
   if(metadata||source) {
     const controller=new AbortController()
     const abort=()=>controller.abort()
@@ -126,9 +133,14 @@ async function readResponse(path:string, init:RequestInit|undefined, reader:bool
     // Only Aulama ID can confirm that the shared session has expired.
     throw new AccessCheckError()
   }
-  if(response.ok&&chapterImage.test(path)&&response.headers.get('content-type')?.split(';')[0]==='image/webp'){
+  if(response.ok&&chapterImage(path)){
     init?.signal?.throwIfAborted()
     setAccount(response.headers.get('X-Transcomic-Scope')??'',false)
+    const type=response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
+    if(!type||!/^image\/(?:webp|png|jpeg)$/.test(type)){
+      void response.body?.cancel().catch(()=>{})
+      throw new SourceWait('圖片內容無效。',0)
+    }
     const blob=await response.blob()
     init?.signal?.throwIfAborted()
     setAccount(response.headers.get('X-Transcomic-Scope')??'',false)

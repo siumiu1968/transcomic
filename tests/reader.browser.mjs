@@ -83,7 +83,7 @@ test('reader recovers after a source pause, reconnection and a failed prefetch',
   assert.deepEqual(errors,[])
 })
 
-test('Android reader chapter navigation',async t=>{
+async function androidReader(t){
   const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})
   t.after(()=>browser.close())
   const page=await browser.newPage({hasTouch:true,isMobile:true,viewport:{width:390,height:844},userAgent:'TransComicAndroid/test'})
@@ -119,6 +119,12 @@ test('Android reader chapter navigation',async t=>{
     if(p.startsWith('/transcomic/api/media/original/'))return route.fulfill({body:picture,contentType:'image/webp'})
     return route.fulfill({status:404})
   })
+  return {page,home,picture,series,chapters,get jobCalls(){return jobCalls}}
+}
+
+test('Android reader chapter navigation',async t=>{
+  const fixture=await androidReader(t)
+  const {page,home}=fixture
   const button=name=>page.getByRole('button',{name,exact:true})
   for(const layout of ['long','single','double'])await t.test('turning back opens the last page in '+layout,async()=>{
     await page.goto(home+'?book=demo&read=42&layout='+layout)
@@ -134,7 +140,7 @@ test('Android reader chapter navigation',async t=>{
     assert.equal(await page.getByRole('slider').inputValue(),'1')
   })
   await t.test('a long strip restores the same panel only for the matching account, chapter and page',async()=>{
-    assert.equal(jobCalls,0)
+    assert.equal(fixture.jobCalls,0)
     const key='transcomic:demo:reader:strip:demo'
     const view=page.locator('.reader-body.long')
     const ready=()=>page.locator('.page.ready[data-index="0"]').waitFor()
@@ -162,7 +168,7 @@ test('Android reader chapter navigation',async t=>{
       await ready()
       assert.equal(await offset(),0)
     }
-    assert.ok(jobCalls>0)
+    assert.ok(fixture.jobCalls>0)
   })
   await t.test('missing previews never move a page under a finger',async()=>{
     await page.goto(home+'?book=demo&read=42&layout=single')
@@ -220,4 +226,144 @@ test('Android reader chapter navigation',async t=>{
     await button('返回').tap()
     await page.waitForURL(home)
   })
+})
+
+test('Android recovers a chapter and its visible image without any reader input',async t=>{
+  const {page,home,series,chapters,picture}=await androidReader(t)
+  const manifest=/\/chapters\/42\/pages$/,source=/\/source-image\?chapterId=42&position=1/
+  const onePage={series,chapter:chapters[0],pages:[{
+    position:1,width:80,height:120,originalUrl:'/transcomic/api/source-image?chapterId=42&position=1'
+  }]}
+  const posted=[],errors=[]
+  page.on('pageerror',e=>errors.push(e.message))
+  page.on('request',r=>{if(r.method()!=='GET'&&!r.url().endsWith('/api/reading'))posted.push(r.url())})
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')})
+  await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'))
+  const open=()=>page.goto(home+'?book=demo&read=42&layout=single')
+  const tick=ms=>page.clock.fastForward(ms)
+  const pause=(route,reason,seconds=15)=>route.fulfill({status:503,json:{error:reason},headers:{'Retry-After':String(seconds)}})
+  const ready=()=>page.locator('.page.ready').waitFor()
+  const hidden=value=>page.evaluate(value=>{
+    Object.defineProperty(document,'hidden',{configurable:true,value})
+    document.dispatchEvent(new Event('visibilitychange'))
+  },value)
+  let chapterCalls=0,imageCalls=0
+  await page.route(manifest,route=>++chapterCalls<=4?pause(route,'章節稍後再試 '+chapterCalls):route.fulfill({json:onePage}))
+  await page.route(source,route=>++imageCalls<=4?pause(route,'圖片稍後再試 '+imageCalls):route.fulfill({body:picture,contentType:'image/webp'}))
+  await open()
+  for(const text of ['章節稍後再試','圖片稍後再試']){
+    for(let n=1;n<=4;n++){
+      await page.getByText(text+' '+n,{exact:true}).waitFor()
+      if(n===1){
+        await tick(14_999)
+        assert.equal(text.startsWith('章節')?chapterCalls:imageCalls,1)
+      }
+      await tick(120_000)
+    }
+  }
+  await ready()
+  await tick(600_000)
+  assert.deepEqual([chapterCalls,imageCalls],[5,5])
+
+  // A cooldown may expire while the document is hidden and offline. Even
+  // without another online event, a usable link must wake the failed image.
+  await page.route(source,route=>pause(route,'等候來源'),{times:1})
+  await open()
+  await page.getByText('等候來源').waitFor()
+  await hidden(true)
+  await page.evaluate(()=>Object.defineProperty(navigator,'onLine',{configurable:true,value:false}))
+  await tick(20_000)
+  await hidden(false)
+  await tick(90_000)
+  assert.equal(imageCalls,5)
+  await page.evaluate(()=>Object.defineProperty(navigator,'onLine',{configurable:true,value:true}))
+  await tick(120_000)
+  await ready()
+  assert.equal(imageCalls,6)
+
+  // A refusal from the source can be wrapped by the service as a timed 503.
+  await page.route(source,route=>pause(route,'Comix 拒絕存取（403）'),{times:1})
+  await open()
+  await page.getByText('Comix 拒絕存取（403）').waitFor()
+  await tick(600_000)
+  await hidden(true)
+  await hidden(false)
+  await tick(120_000)
+  assert.equal(imageCalls,6)
+  assert.deepEqual(posted,[])
+  assert.deepEqual(errors,[])
+})
+
+test('Android times out hung reads, then backs off cached page probes until the service returns',async t=>{
+  const {page,home,picture}=await androidReader(t)
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')})
+  await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'))
+  const manifest=/\/chapters\/42\/pages$/,image=/\/media\/original\/42\/1(?:\?|$)/
+  const open=()=>page.goto(home+'?book=demo&read=42&layout=single')
+  const tick=ms=>page.clock.fastForward(ms)
+  const failed=()=>page.locator('.page.error').first().waitFor()
+  let chapters=0,images=0
+  // Leave the first request of each kind unresolved until the reader aborts it.
+  await page.route(manifest,route=>{if(++chapters>1)return route.fallback()})
+  await page.route(image,route=>{
+    if(++images===1)return
+    if(images<5)return route.fulfill({status:503,body:'Unavailable'})
+    return route.fallback()
+  })
+  const started=page.waitForRequest(manifest)
+  await open()
+  await started
+  await tick(18_000)
+  await page.getByText('漫畫頁面載入逾時。').waitFor()
+  const first=page.waitForRequest(image)
+  await tick(8_000)
+  await first
+  await tick(24_000)
+  await failed()
+  for(const delay of [8_000,25_000,60_000,60_000]){
+    const before=images
+    await tick(delay-1)
+    assert.equal(images,before)
+    const response=page.waitForResponse(image)
+    await tick(1)
+    await response
+    if(images<5)await failed()
+  }
+  await page.locator('.page.ready[data-index="0"]').waitFor()
+  assert.deepEqual([chapters,images],[2,5])
+
+  for(const status of [403,404]){
+    const before=images
+    await page.route(image,route=>route.fulfill({status,body:'not a picture',contentType:'image/webp'}),{times:1})
+    await open()
+    await failed()
+    await tick(600_000)
+    await page.evaluate(()=>window.dispatchEvent(new Event('online')))
+    await tick(120_000)
+    assert.equal(images,before)
+    assert.equal(await page.locator('.page.ready[data-index="0"]').count(),0)
+  }
+
+  // Let the browser decode the actual bytes. A truncated WebP gets one repair
+  // request. An equally broken repair must not turn into continuous polling.
+  await page.clock.resume()
+  for(const repair of [true,false]){
+    const requests=[]
+    await page.route(image,route=>{
+      requests.push(route.request().url())
+      const body=repair&&requests.length===2?picture:picture.subarray(0,12)
+      return route.fulfill({body,contentType:'image/webp'})
+    },{times:2})
+    const before=images
+    await open()
+    if(repair)await page.locator('.page.ready[data-index="0"]').waitFor()
+    else await failed()
+    await tick(600_000)
+    await page.evaluate(()=>window.dispatchEvent(new Event('online')))
+    await tick(120_000)
+    assert.equal(requests.length,2)
+    assert.match(requests[1],/\?retry=\d+$/)
+    assert.equal(images,before)
+    assert.equal(await page.locator('.page.ready[data-index="0"]').count(),Number(repair))
+  }
 })
