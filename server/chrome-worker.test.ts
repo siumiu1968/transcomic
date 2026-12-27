@@ -105,7 +105,7 @@ test('leaving a source tab or sending a foreign image stops the transfer',async(
 })
 
 test('Chrome imports the current reader hosts only from the selected chapter archive',async()=>{
-  for(const host of ['rxn.example.site','1xx.example.site','rxn.kkplayer.wtf','1xx.kkplayer.wtf']){
+  for(const host of ['rxn.example.site','1xx.example.site','rxn.kkplayer.wtf','1xx.kkplayer.wtf','wyr.example.site']){
     const h=harness(123,'https://'+host+'/hi/abc_12-3?version=1')
     await new Promise(r=>setImmediate(r))
     await h.send({kind:'sizes',sizes:[[32,40]]})

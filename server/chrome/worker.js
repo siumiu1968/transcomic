@@ -2,7 +2,7 @@ import { checkTarget, extractPages, sameTarget } from './archive.js'
 
 // Match only rendered /hi/ resources in the selected tab's archive.
 // This is not a list of destinations the server may request.
-const pageImage=/^https:\/\/(?:lov\.[a-z0-9-]+\.site|(?:rxn|1xx)\.(?:[a-z0-9-]+\.site|kkplayer\.wtf))\/hi\/[A-Za-z0-9_%-]+(?:\?[^\s#]*)?$/
+const pageImage=/^https:\/\/(?:(?:lov|wyr)\.[a-z0-9-]+\.site|(?:rxn|1xx)\.(?:[a-z0-9-]+\.site|kkplayer\.wtf))\/hi\/[A-Za-z0-9_%-]+(?:\?[^\s#]*)?$/
 
 // No external messages, cookies, proxy, persistent storage or network requests.
 // Bind an import to a user-created request, a single new tab and a single chapter.

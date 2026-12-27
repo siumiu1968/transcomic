@@ -109,7 +109,7 @@ class PageUnavailable extends Error {}
 // Looking backwards or jumping in a long chapter can evict the response
 // from our small buffer while Chromium still has the rendered image.
 async function renderedImage(page:Page,src:string):Promise<SourceImage|undefined>{
-  if(!/^https:\/\/(?:lov\.[a-z0-9-]+\.site|(?:rxn|1xx)\.(?:[a-z0-9-]+\.site|kkplayer\.wtf))\/hi\/[A-Za-z0-9_%-]+(?:\?[^\s#]*)?$/.test(src))return
+  if(!/^https:\/\/(?:(?:lov|wyr)\.[a-z0-9-]+\.site|(?:rxn|1xx)\.(?:[a-z0-9-]+\.site|kkplayer\.wtf))\/hi\/[A-Za-z0-9_%-]+(?:\?[^\s#]*)?$/.test(src))return
   const session=await page.context().newCDPSession(page)
   try{
     await session.send('Page.enable')
