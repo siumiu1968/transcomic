@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { statSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import sharp from 'sharp'
@@ -7,15 +8,39 @@ import type { ComicSource } from './comix.js'
 import type { Store } from './db.js'
 import { cachedOriginalPath } from './premium.js'
 
+// The chapter list only needs a stat. Decode one suspect page on a reader retry.
+async function usableOriginal(data: Buffer, verify: boolean) {
+  if (!data.length) return false
+  if (data.toString('ascii', 0, 4) === 'RIFF' && (data.length < 12 || data.readUInt32LE(4) + 8 > data.length)) return false
+  if (!verify) return true
+  try {
+    await sharp(data, { limitInputPixels: 80_000_000, failOn:'warning' }).resize(1, 1, {fit:'fill'}).raw().toBuffer()
+    return true
+  } catch { return false }
+}
+
+async function readOriginal(file: string) {
+  return fs.readFile(file).catch((error:NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error
+    return null
+  })
+}
+
 export class LibraryMedia {
   private pending = new Map<string, Promise<Buffer>>()
   constructor(private root: string, private store: Store, private source: ComicSource) {}
 
-  private async cached(key: string, relative: string, fetch: () => Promise<Buffer>): Promise<Buffer> {
+  private async cached(key: string, relative: string, fetch: () => Promise<Buffer>, verify?: (data:Buffer)=>Promise<boolean>): Promise<Buffer> {
     const filename = path.join(this.root, relative)
     const work = async () => {
-      try { return await fs.readFile(filename) } catch { /* First load. */ }
+      const found = verify ? await readOriginal(filename) : await fs.readFile(filename).catch(() => null)
+      if (found && (!verify || await verify(found))) return found
       const image = await fetch()
+      // A different writer may have repaired the same path during the download.
+      if (found && verify) {
+        const current = await readOriginal(filename)
+        if (current && !found.equals(current) && await verify(current)) return current
+      }
       await fs.mkdir(path.dirname(filename), { recursive:true, mode: 0o700 })
       const tmp = filename + '.' + randomUUID() + '.tmp'
       await fs.writeFile(tmp, image, { mode:0o600 })
@@ -66,14 +91,23 @@ export class LibraryMedia {
       sharp(file,{limitInputPixels:80_000_000}).rotate().resize({width:152,height:224,fit:'inside',withoutEnlargement:true}).webp({quality:74}).toBuffer())
   }
 
-  async original(chapterId: number, position: number) {
+  hasOriginal(stored: string) {
+    const file = cachedOriginalPath(this.root, stored)
+    if (!file) return false
+    try {
+      const stat = statSync(file, { throwIfNoEntry:false })
+      return !!stat?.isFile() && stat.size > 0
+    } catch { return false }
+  }
+
+  async original(chapterId: number, position: number, verify = false) {
     const page = this.store.getPage(chapterId,position)
     const chapter = this.store.getChapter(chapterId)
     if (!page || !chapter) throw new Error('找不到來源頁面')
     const existing = cachedOriginalPath(this.root, page.original_path)
     if (existing) {
-      const file = await fs.readFile(existing).catch(() => null)
-      if (file) return file
+      const file = await readOriginal(existing)
+      if (file && await usableOriginal(file, verify)) return file
     }
     const key = chapterId + '-' + position + '-' + createHash('sha256').update(page.source_url).digest('hex').slice(0, 16)
     const relative = path.join('media', String(chapterId), 'original', key + '.webp')
@@ -82,8 +116,10 @@ export class LibraryMedia {
       const image = sharp(body, { limitInputPixels: 80_000_000 })
       const meta = await image.metadata()
       if (!meta.width || !meta.height || (page.width && page.height && Math.abs((meta.width / meta.height)/(page.width/page.height) - 1) > 0.015)) throw new Error('圖片尺寸不符，請重新載入這一話。')
-      return contentType === 'image/webp' && meta.format === 'webp' ? body : image.rotate().webp({ quality: 94 }).toBuffer()
-    })
+      if (contentType !== 'image/webp' || meta.format !== 'webp') return image.rotate().webp({ quality: 94 }).toBuffer()
+      if (!await usableOriginal(body, verify || !!existing)) throw new Error('圖片未能完整載入，請再試。')
+      return body
+    }, data => usableOriginal(data, verify || !!existing))
     // The chapter may have been imported or replaced while the connector
     // was loading. Only serve the currently registered copy of this page.
     let failure:unknown
@@ -96,7 +132,10 @@ export class LibraryMedia {
     const latest=this.store.getPage(chapterId,position)
     if(latest?.source_url===page.source_url&&latest.original_path!==page.original_path){
       const current=cachedOriginalPath(this.root,latest.original_path)
-      if(current)return fs.readFile(current)
+      if(current){
+        const file=await fs.readFile(current)
+        if(await usableOriginal(file,verify))return file
+      }
     }
     throw failure??new Error('章節已更新，請重新載入。')
   }

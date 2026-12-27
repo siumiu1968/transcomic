@@ -416,7 +416,7 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
   const pages = rows.map(page => {
     const manual=translated?.get(page.position)
     const auto=automatic?.get(page.position)
-    const originalUrl=page.original_path && fs.existsSync(cachedOriginalPath(config.dataDir,page.original_path) ?? '')
+    const originalUrl=media.hasOriginal(page.original_path)
       ? `/transcomic/api/media/original/${chapterId}/${page.position}`
       : `/transcomic/api/source-image?chapterId=${chapterId}&position=${page.position}`
     return {
@@ -452,10 +452,14 @@ app.get('/transcomic/api/chapters/:id/preview/:position', asyncRoute(async (requ
   response.type('image/webp').send(preview)
 }))
 
+function retryImage(request: Request) {
+  return typeof request.query.retry === 'string' && /^\d{1,16}$/.test(request.query.retry)
+}
+
 app.get('/transcomic/api/source-image', asyncRoute(async (request, response) => {
   const url = String(request.query.url ?? '')
   if (url && !media.acceptsCover(url)) { response.status(400).json({error:'無效封面。'}); return }
-  const data = url ? await media.cover(url) : await media.original(parseId(request.query.chapterId), parseId(request.query.position))
+  const data = url ? await media.cover(url) : await media.original(parseId(request.query.chapterId), parseId(request.query.position),retryImage(request))
   response.setHeader('Cache-Control', 'private, max-age=86400')
   response.type('image/webp').send(data)
 }))
@@ -482,6 +486,11 @@ app.get('/transcomic/api/media/:kind/:chapterId/:position', asyncRoute(async (re
   }
   const target = path.resolve(config.dataDir, stored)
   const root = `${path.resolve(config.dataDir)}${path.sep}`
+  if (request.params.kind === 'original' && retryImage(request) && target.startsWith(root)
+    && !stored.split(path.sep).some(part=>part.startsWith('.'))) {
+    response.type('image/webp').send(await media.original(chapterId, position, true))
+    return
+  }
   if (!target.startsWith(root) || !fs.existsSync(target)) {
     response.status(404).end()
     return
