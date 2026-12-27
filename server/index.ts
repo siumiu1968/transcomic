@@ -21,6 +21,7 @@ import { ImageJobs } from './image-jobs.js'
 import { inlineLettering } from './inline-lettering.js'
 import { GptBatch } from './gpt-batch.js'
 import { ReaderCorrections } from './reader-corrections.js'
+import { SubmissionReceipts, type Accepted } from './submissions.js'
 
 const app = express()
 const store = new Store(config.dataDir)
@@ -125,7 +126,7 @@ app.get('/transcomic/api/discover', asyncRoute(async (request, response) => {
   const refresh = request.query.refresh === '1'
   const saved = !refresh && request.query.snapshot === '1' ? books.snapshot('discover') : undefined
   const lists=saved&&'trending' in saved?saved:await books.discover(refresh)
-  const cards=(items:typeof lists.trending)=>items.map(s=>chinese.card(s))
+  const cards=(items:typeof lists.trending)=>items.map(s=>chinese.card(s,false,request.query.recover!=='1'))
   response.json({...lists,trending:cards(lists.trending),updates:cards(lists.updates),newTitles:cards(lists.newTitles)})
 }))
 
@@ -153,8 +154,8 @@ app.get('/transcomic/api/search', asyncRoute(async (request, response) => {
   }
   const refresh = request.query.refresh === '1'
   const results=await books.results(query,searchPage,refresh,request.query.snapshot==='1',filters)
-  response.json({...results,items:results.items.map(s=>chinese.card(s))})
-  if(request.method==='GET'&&isPremiumAdmin(request)&&!['cross-site','same-site'].includes(request.get('Sec-Fetch-Site')??'')){
+  response.json({...results,items:results.items.map(s=>chinese.card(s,false,request.query.recover!=='1'))})
+  if(request.method==='GET'&&request.query.recover!=='1'&&isPremiumAdmin(request)&&!['cross-site','same-site'].includes(request.get('Sec-Fetch-Site')??'')){
     chinese.pretranslate(query,results,books,filters)
   }
 }))
@@ -235,15 +236,17 @@ app.use('/transcomic/api/premium', (request, response, next) => {
   if (request.method !== 'GET' && request.headers['sec-fetch-site'] === 'cross-site') { response.status(403).json({ error: '請喺工作台提交' }); return }
   next()
 })
-app.post('/transcomic/api/premium/chapters/:id/corrections',(request,response)=>{
+const submissions=new SubmissionReceipts()
+app.get('/transcomic/api/premium/submissions/:id',submissions.lookup)
+app.post('/transcomic/api/premium/chapters/:id/corrections',submissions.submit((request,response,accepted)=>{
   if(!request.is('application/json')){response.status(415).json({error:'請使用閱讀器提交修圖。'});return}
   const id=parseId(request.params.id)
   const jobs=corrections.enqueue(id,request.body?.pages,request.body?.instruction)
   const mine=shelf(response)
   for(const job of jobs)mine.follow(job.id,true)
-  response.status(202).json({jobs})
-})
-app.post('/transcomic/api/premium/batch', (request,response)=>{
+  accepted(202,{jobs})
+}))
+app.post('/transcomic/api/premium/batch',submissions.submit((request,response,accepted)=>{
   const {chapterIds,wholeSeries,language}=request.body??{}
   if(language!==undefined&&language!=='zh-Hant'){response.status(422).json({error:'GPT 譯圖目前支援繁體中文。'});return}
   const full=typeof wholeSeries==='string'&&validHid(wholeSeries)?books.info(wholeSeries):undefined
@@ -264,16 +267,16 @@ app.post('/transcomic/api/premium/batch', (request,response)=>{
   const joined=new Set(result.joined)
   for(const job of result.jobs)mine.follow(job.id,!joined.has(job.chapter_id))
   mine.recordBatch(result.jobs.map(j=>j.chapter_id),result.reused)
-  response.status(result.jobs.length?202:200).json(result)
-})
-app.post('/transcomic/api/premium/jobs/:id/retry-page',(request,response)=>{
+  accepted(result.jobs.length?202:200,result)
+}))
+app.post('/transcomic/api/premium/jobs/:id/retry-page',submissions.submit((request,response,accepted)=>{
   const id=String(request.params.id)
   if(!shelf(response).history().get(id)){
     response.status(409).json({error:'工作不存在或沒有操作權限。'});return
   }
   batch.retryPage(id,request.body?.position)
-  response.status(202).json({ok:true})
-})
+  accepted(202,{ok:true})
+}))
 app.get('/transcomic/api/premium/lettering/:chapter/:position',asyncRoute(async(request,response)=>{
   const record=batch.lettering(parseId(request.params.chapter),parseId(request.params.position),String(request.query.v??''))
   const file=record&&cachedOriginalPath(config.dataDir,record.file||record.original||'')
@@ -294,9 +297,8 @@ app.get('/transcomic/api/premium/chapters/:id', asyncRoute(async (request, respo
   const sheets=(await imageJobs.results(chapterId)).filter(s=>mine.has(s.id)||jobs.some(j=>j.id===s.id))
   response.json({sheets,jobs,premium:imageJobs.status(true)})
 }))
-app.post(['/transcomic/api/premium/prepare','/transcomic/api/premium/translate'], asyncRoute(async (request, response) => {
-  const automatic = /\/translate\/?$/iu.test(request.path)
-  if (automatic && !imageJobs.status(true).automatic) { response.status(503).json({error:'未啟用自動圖片翻譯或額度已到期。'}); return }
+async function prepareImage(request:Request,response:Response,accepted?:Accepted) {
+  if (accepted && !imageJobs.status(true).automatic) { response.status(503).json({error:'未啟用自動圖片翻譯或額度已到期。'}); return }
   const chapterId = request.body?.chapterId
   const positions: unknown = request.body?.positions
   if (!Number.isSafeInteger(chapterId) || chapterId < 1 || !Array.isArray(positions) || positions.length < 1 || positions.length > 2 || positions.some(p => !Number.isSafeInteger(p) || p < 1) || new Set(positions).size !== positions.length) {
@@ -312,19 +314,21 @@ app.post(['/transcomic/api/premium/prepare','/transcomic/api/premium/translate']
     const image = await media.original(chapter.id, position)
     inputs.push({ position, image })
   }
-  if (automatic) {
+  if (accepted) {
     if(batch.busy(chapterId)){
       response.status(409).json({error:'這一話正在翻譯，請稍後再校訂。'});return
     }
     const result = await imageJobs.start(chapterId, inputs, request.body.includeUncertain===true, request.body.combine===true)
     if(result.job) shelf(response).follow(result.job.id,!result.reused.length)
-    response.status(result.job?.status==='running'?202:200).json({...result,premium:imageJobs.status(true)})
+    accepted(result.job?.status==='running'?202:200,{...result,premium:imageJobs.status(true)})
     return
   }
   const sheet=await premium.prepare(chapterId,inputs)
   shelf(response).follow(sheet.id,true)
   response.status(201).json({sheet})
-}))
+}
+app.post('/transcomic/api/premium/prepare',asyncRoute(prepareImage))
+app.post('/transcomic/api/premium/translate',submissions.submit(prepareImage))
 app.get('/transcomic/api/premium/:id/source', asyncRoute(async (request, response) => {
   if(!shelf(response).history().has(String(request.params.id))){response.status(404).end();return}
   response.type('png').send(await premium.image(String(request.params.id), 'source'))

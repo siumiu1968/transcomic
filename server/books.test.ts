@@ -9,7 +9,7 @@ import { Books } from './books.js'
 import { ChineseBooks } from './chinese-books.js'
 import { LibraryMedia } from './media.js'
 import { parseChapter, type BookPage } from './catalog.js'
-import { type ComicSource } from './comix.js'
+import { SourcePause, type ComicSource } from './comix.js'
 import type { SourceSeries } from './types.js'
 
 const series:SourceSeries = { hid:'ab12',title:'Harbour',altTitles:['海港'],url:'/title/ab12',type:'manga',originalLanguage:'en',status:'releasing',poster:{},latestChapter:3 }
@@ -176,6 +176,72 @@ test('offline matching checks alternate titles without returning unrelated books
   assert.equal(local.cached,true)
   assert.deepEqual(local.items,[series])
   await assert.rejects(books.search('unknown',1),/offline/)
+})
+test('cached lists advertise only transient failures and never persist the retry delay',async t=>{
+  let now=Date.now(),failure:Error|undefined
+  t.mock.method(Date,'now',()=>now)
+  const {books}=setup(t,{
+    discover:async()=>{if(failure)throw failure;return {trending:[series],updates:[],newTitles:[]}},
+    search:async()=>{if(failure)throw failure;return {items:[series],meta:{page:1}}},
+  })
+  await books.discover()
+  await books.results('Harbour',1)
+  now+=16*60_000
+  for(const [error,delay] of [
+    [Object.assign(Error('slow upstream'),{name:'TimeoutError'}),5],
+    [Object.assign(Error('unavailable'),{status:503}),5],
+    [Error('Comix 暫時未能完成載入，請稍後再試'),5],
+    [new SourcePause('Comix 請求次數已達上限，請稍後再試。',now+24_001),25],
+    [new SourcePause('Comix 暫時拒絕連線（403）',now+60_000),undefined],
+    [new SourcePause('已暫停來源存取',0),undefined],
+    [Error('Comix 需要人機驗證。'),undefined],
+    [Error('Comix 搜尋頁碼不符，請重試。'),undefined],
+  ] as const){
+    failure=error
+    const lists=[await books.discover(),await books.results('Harbour',1),await books.results('海港',1)]
+    for(const list of lists){
+      assert.equal(list.cached,true)
+      assert.equal(list.retryAfter,delay,error.message)
+      assert.equal(('trending' in list?list.trending:list.items)[0]?.hid,series.hid)
+    }
+  }
+  const snapshot=await books.results('Harbour',1,false,true)
+  assert.equal(snapshot.stale,true)
+  assert.equal(snapshot.retryAfter,undefined)
+  failure=undefined
+  for(const result of [await books.discover(),await books.results('Harbour',1)]){
+    assert.equal(result.cached,undefined)
+    assert.equal(result.retryAfter,undefined)
+    assert.equal(result.updated,now)
+  }
+})
+
+test('a split search uses the longer cooldown, respects refusals and reuses healthy pages',async t=>{
+  let now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const failures=new Map<number,Error>(),calls:number[]=[]
+  const {books}=setup(t,{search:async(_query,n=1)=>{
+    calls.push(n)
+    if(failures.has(n))throw failures.get(n)
+    return {items:Array.from({length:28},(_,i)=>({...series,hid:'h'+n+'b'+i})),meta:{page:n,total:56}}
+  }})
+  const grid=()=>books.results('Harbour',2)
+  await grid()
+  now+=16*60_000
+  failures.set(1,new Error('HTTP 503'))
+  failures.set(2,new SourcePause('Comix 請求次數已達上限。',now+90_000))
+  assert.equal((await grid()).retryAfter,90)
+  failures.set(1,new Error('Comix 需要人機驗證。'))
+  assert.equal((await grid()).retryAfter,undefined)
+  failures.delete(1)
+  assert.equal((await grid()).retryAfter,90)
+  calls.length=0
+  now+=90_000
+  failures.clear()
+  const recovered=await grid()
+  assert.equal(recovered.items.length,24)
+  assert.equal(recovered.cached,undefined)
+  assert.deepEqual(calls,[2])
 })
 test('a valid local import wins even if the outstanding source request fails or returns a different page',async t=>{
   const image=await sharp({create:{width:60,height:90,channels:3,background:'white'}}).webp().toBuffer()

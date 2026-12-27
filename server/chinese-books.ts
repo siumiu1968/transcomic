@@ -95,7 +95,7 @@ export class ChineseBooks {
   // A search can outlive the page that started it. One producer fetches one
   // page per query in turn. User-visible books always lead the model queue.
   pretranslate(query:string,results:Awaited<ReturnType<Books['results']>>,books:Books,filters:Filters={}){
-    if(!this.available()||results.stale)return
+    if(!this.available()||results.stale||results.cached)return
     for(const b of results.items)this.enqueue(b,true)
     // Category-only browsing can cover the entire catalogue. Prefetch later
     // pages only when the reader has actually searched for a keyword.
@@ -148,9 +148,10 @@ export class ChineseBooks {
   }
   private available(){return !!this.settings&&this.settings.end>Date.now()&&!this.stopping&&!this.paused&&this.retryAfter<=Date.now()}
   // Returning a list is free. Keep only server-sourced text, never browser submissions.
-  card<T extends BookText>(item:T,details=false) {
+  card<T extends BookText>(item:T,details=false,localize=true) {
     if(!validHid(item.hid)||!item.title.trim())return item
     const info=this.latest(item,details,false)
+    if(!localize)return {...item,...info,localizing:undefined}
     if(info.localizing){
       const previous=this.seen.get(item.hid)
       this.seen.delete(item.hid)

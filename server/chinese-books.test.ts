@@ -30,6 +30,19 @@ function setup(t:TestContext,limit=5) {
   })
   return {create,calls,store}
 }
+test('a background catalogue recovery never queues title work and still shows existing translations',async t=>{
+  const {create,calls}=setup(t),catalogue=create()
+  const card=catalogue.card(book,false,false)
+  assert.equal('localizing' in card&&card.localizing,undefined)
+  catalogue.request([book.hid])
+  await catalogue.idle()
+  assert.equal(calls.length,0)
+  catalogue.card(book)
+  catalogue.request([book.hid])
+  await catalogue.idle()
+  assert.equal(catalogue.card(book,false,false).title,'月之城')
+  assert.equal(calls.length,1)
+})
 test('listing and polling are free, explicit card requests batch and a second account uses the same result',async t=>{
   const {create,calls}=setup(t),catalogue=create()
   for(let i=0;i<24;i++)catalogue.card({...book,hid:'ab'+i})
