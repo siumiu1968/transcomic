@@ -1,0 +1,81 @@
+// Run after npm run build with BROWSER_EXECUTABLE_PATH pointing at Chromium.
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import test from 'node:test'
+import { chromium } from 'playwright-core'
+import sharp from 'sharp'
+
+// Exercise the production React bundle, including off-screen memoized figures.
+// No network requests, real accounts, reading history, or comic pages are used.
+test('reader recovers after a source pause, reconnection and a failed prefetch',async t=>{
+  const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})
+  t.after(()=>browser.close())
+  const page=await browser.newPage()
+  page.setDefaultTimeout(5000)
+  const picture=await sharp({create:{width:80,height:120,channels:3,background:'white'}}).webp().toBuffer()
+  const series={hid:'demo',title:'示例',alt_titles:''}
+  const chapter={id:42,number:1,series_hid:series.hid}
+  const pages=Array.from({length:20},(_,i)=>({
+    position:i+1,width:80,height:120,originalUrl:'/transcomic/api/source-image?chapterId=42&position='+(i+1)
+  }))
+  const calls=[],marks=[],errors=[]
+  let scenario='cooldown'
+  page.on('pageerror',e=>errors.push(e.message))
+  await page.addInitScript(()=>localStorage.setItem('transcomic:layout','"single"'))
+  await page.route('**/*',async route=>{
+    const url=new URL(route.request().url()),p=url.pathname
+    const json=(value,status=200,headers={})=>route.fulfill({json:value,status,headers:{'X-Transcomic-Scope':'demo',...headers}})
+    if(url.origin!=='https://reader.test')return route.abort()
+    if(p==='/transcomic/'||/^\/transcomic\/assets\/[\w.-]+\.(js|css|woff2)$/.test(p)){
+      const file=p.slice('/transcomic/'.length)||'index.html'
+      return route.fulfill({body:await readFile(new URL('../dist/'+file,import.meta.url)),
+        contentType:({js:'text/javascript',css:'text/css',woff2:'font/woff2',html:'text/html'})[file.split('.').pop()]})
+    }
+    if(p==='/hermes-auth/me')return json({user:{uid:'demo',role:'super_admin'}})
+    if(p==='/transcomic/api/library')return json({items:[],marks:[]})
+    if(p==='/transcomic/api/translation-status')return json({premium:{allowed:true,automatic:true}})
+    if(p==='/transcomic/api/chapters/42/pages')return json({series,chapter,pages})
+    if(p==='/transcomic/api/books/demo')return json({book:{series,details:{},chapters:[chapter],complete:true}})
+    if(p==='/transcomic/api/jobs')return json({items:[]})
+    if(p==='/transcomic/api/reading'){marks.push(route.request().postDataJSON().page);return json({})}
+    if(p==='/transcomic/api/source-image'){
+      const position=Number(url.searchParams.get('position'))
+      calls.push({position,at:Date.now()})
+      if(scenario==='cooldown'&&calls.length===1)return json({error:'暫時無法讀取'},503,{'Retry-After':'1'})
+      if(scenario==='offline'||scenario==='cooldown'&&position===2)return json({error:'暫時無法讀取'},503)
+      return route.fulfill({body:picture,contentType:'image/webp',headers:{'X-Transcomic-Scope':'demo'}})
+    }
+    return route.fulfill({status:404})
+  })
+  const open=()=>page.goto('https://reader.test/transcomic/?book=demo&read=42')
+  const ready=n=>page.locator('figure.page.ready[data-index="'+(n-1)+'"]').waitFor()
+  await open()
+  await page.locator('.page.error').waitFor()
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')))
+  await ready(1)
+  assert.ok(calls[1].at-calls[0].at>=1000)
+  await page.locator('figure.page.error[hidden]').waitFor({state:'attached'})
+  scenario='available'
+  await page.getByRole('button',{name:'下一頁',exact:true}).click()
+  await ready(2)
+  await page.locator('figure.page.ready[hidden]').waitFor({state:'attached'})
+  assert.deepEqual(calls.map(c=>c.position),[1,1,2,2,3])
+  const range=await page.getByRole('slider').boundingBox()
+  const y=range.y+range.height/2
+  await page.mouse.move(range.x+8,y)
+  await page.mouse.down()
+  await page.mouse.move(range.x+range.width-8,y,{steps:15})
+  assert.equal(calls.length,5)
+  await page.mouse.up()
+  await ready(20)
+  assert.ok(!marks.some(p=>p>2&&p<20))
+  scenario='offline'
+  await open()
+  await page.locator('.page.error').waitFor()
+  await page.context().setOffline(true)
+  await page.waitForFunction(()=>!navigator.onLine)
+  scenario='available'
+  await page.context().setOffline(false)
+  await ready(1)
+  assert.deepEqual(errors,[])
+})

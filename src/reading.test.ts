@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { androidTapStep, captureAnchor, observeStrip, pinchPoints, pinchScale, readingWindow, restoreAnchor, translatedPage } from './reading.ts'
+import { androidTapStep, captureAnchor, downloadWindow, observeStrip, pinchPoints, pinchScale, readerBudget, readingWindow, restoreAnchor, translatedPage } from './reading.ts'
+import type { ReaderPage } from './types'
 
 test('Android strips advance vertically, regardless of horizontal reading order',()=>{
   for(const rtl of [true,false]){
@@ -64,7 +65,7 @@ test('a point on a scrolled page stays under the fingers as they spread and move
   assert.equal(top+4000*v,380)
 })
 
-test('a strip loads all visible pages plus neighbours, even after a distant jump',t=>{
+test('the strip observer reports only visible sheets, even after a distant jump',t=>{
   const figures=Array.from({length:1000},(_,index)=>({dataset:{index:String(index)}}))
   const view={querySelectorAll:()=>figures} as unknown as HTMLElement
   let notify:IntersectionObserverCallback
@@ -85,22 +86,22 @@ test('a strip loads all visible pages plus neighbours, even after a distant jump
   const report=(indices:number[],isIntersecting:boolean)=>notify(indices.map(i=>({
     target:figures[i],isIntersecting,
   })) as unknown as IntersectionObserverEntry[],{} as IntersectionObserver)
-  let mounted=new Set<number>()
-  const stop=observeStrip(view,pages=>{mounted=pages})
+  let visible=new Set<number>()
+  const stop=observeStrip(view,pages=>{visible=pages})
   assert.equal(observed,figures.length)
   report([0,1,2],true)
-  assert.deepEqual(mounted,new Set([0,1,2,3]))
+  assert.deepEqual(visible,new Set([0,1,2]))
   report([3],true)
   report([0,1],false)
-  assert.deepEqual(mounted,new Set([1,2,3,4]))
+  assert.deepEqual(visible,new Set([2,3]))
   report([999],true)
-  assert.deepEqual(mounted,new Set([1,2,3,4,998,999]))
+  assert.deepEqual(visible,new Set([2,3,999]))
   report([2,3],false)
-  assert.deepEqual(mounted,new Set([998,999]))
+  assert.deepEqual(visible,new Set([999]))
   stop()
   assert.ok(disconnected)
   report([0],true)
-  assert.deepEqual(mounted,new Set([998,999]))
+  assert.deepEqual(visible,new Set([999]))
 })
 
 test('use the inline edition when available, keeping the unmodified original selectable',()=>{
@@ -133,6 +134,89 @@ test('changing notes above and below a long comic keeps the same panel in view',
 const portrait={width:900,height:1350}
 const wide={width:1600,height:900}
 const strip={width:500,height:3000}
+function chapter(count=10):ReaderPage[]{
+  return Array.from({length:count},(_,i)=>({
+    ...portrait,position:i+1,status:'completed',translatedUrl:null,
+    originalUrl:'/transcomic/api/media/original/42/'+(i+1),
+  }))
+}
+const budget={ahead:4,parallel:2}
+
+test('scrolling retains decoded neighbours and fills the next free slots in reading direction',()=>{
+  const pages=chapter(1000)
+  const status=new Map<string,boolean>()
+  const windowAt=(indices:number[],direction=1)=>downloadWindow(pages,'long',indices[0],new Set(indices),status,false,direction,budget)
+  const initial=windowAt([3,4])
+  assert.deepEqual(initial.visible,new Set([3,4]))
+  assert.deepEqual(initial.mounted,new Set([3,4,5,6]))
+  for(const i of [2,3,4,5])status.set(pages[i].originalUrl,true)
+  assert.deepEqual(windowAt([3,4]).mounted,new Set([2,3,4,5,6,7]))
+  assert.deepEqual(windowAt([3,4],-1).mounted,new Set([0,1,2,3,4,5]))
+  assert.deepEqual(windowAt([998]).mounted,new Set([998,999]))
+  assert.deepEqual(windowAt([999],-1).mounted,new Set([997,998,999]))
+})
+
+test('a stale viewport cannot pull pages outside a chapter after the page count changes',()=>{
+  const pages=chapter(3)
+  for(const viewport of [new Set([97]),new Set([2,3]),new Set<number>()]){
+    const {visible,mounted}=downloadWindow(pages,'long',2,viewport,new Map(),false,1,budget)
+    assert.deepEqual(visible,new Set([2]))
+    assert.deepEqual(mounted,visible)
+  }
+})
+
+test('slow connections limit outstanding downloads and data saver keeps only what is visible',()=>{
+  const pages=chapter()
+  const visible=new Set([2,3])
+  for(const network of [{saveData:true},{effectiveType:'slow-2g'},{effectiveType:'2g'}]){
+    const limits=readerBudget(network,true)
+    assert.deepEqual(downloadWindow(pages,'long',2,visible,new Map(),false,1,limits).mounted,visible)
+  }
+  const normal=readerBudget(),fast=readerBudget(undefined,true)
+  assert.ok(normal.parallel>=2&&fast.parallel>=normal.parallel&&fast.ahead>=normal.ahead)
+  for(const network of [{effectiveType:'3g'},{downlink:1}]){
+    const limits=readerBudget(network,true)
+    assert.ok(limits.ahead<=normal.ahead)
+    assert.deepEqual(downloadWindow(pages,'long',2,visible,new Map(),false,1,limits).mounted,new Set([2,3,4]))
+  }
+})
+
+test('cold pages wait for the viewport, share one source slot and do not block saved translations',()=>{
+  const pages=chapter()
+  for(const p of pages)p.originalUrl='/transcomic/api/source-image?chapterId=42&position='+p.position
+  pages[2].premiumUrl='/transcomic/api/premium/42/3?v=2'
+  const status=new Map<string,boolean>()
+  const mounted=(translated=false)=>downloadWindow(pages,'long',0,new Set([0]),status,translated,1,budget).mounted
+  assert.deepEqual(mounted(),new Set([0]))
+  status.set(pages[0].originalUrl,true)
+  assert.deepEqual(mounted(),new Set([0,1]))
+  assert.deepEqual(mounted(true),new Set([0,1,2]))
+  status.set(pages[1].originalUrl,false)
+  assert.deepEqual(mounted(),new Set([0,1]))
+  status.set(pages[1].originalUrl,true)
+  assert.deepEqual(mounted(),new Set([0,1,2]))
+  assert.deepEqual(mounted(true),new Set([0,1,2,3]))
+})
+
+test('paged mode waits for the current spread and loads only the next spread, never splitting wide art',()=>{
+  const pages=chapter()
+  Object.assign(pages[5],wide)
+  const status=new Map<string,boolean>()
+  const at=(index:number,mode:'single'|'double'='double')=>downloadWindow(pages,mode,index,new Set([9]),status,false,1,budget)
+  assert.deepEqual(at(0).mounted,new Set([0]))
+  status.set(pages[0].originalUrl,true)
+  assert.deepEqual(at(0).mounted,new Set([0,1,2]))
+  assert.deepEqual(at(0,'single').mounted,new Set([0,1]))
+  status.set(pages[1].originalUrl,true)
+  assert.deepEqual(at(1).mounted,new Set([1,2]))
+  status.set(pages[2].originalUrl,true)
+  assert.deepEqual(at(2).visible,new Set([1,2]))
+  assert.deepEqual(at(2).mounted,new Set([1,2,3,4]))
+  for(const i of [3,4,9])status.set(pages[i].originalUrl,true)
+  assert.deepEqual(at(3).mounted,new Set([3,4,5]))
+  assert.deepEqual(at(9).mounted,new Set([9]))
+})
+
 test('double reader preserves cover, landscape art, strips, and final page',()=>{
   const pages=[portrait,portrait,portrait,wide,portrait,strip,portrait,portrait,portrait]
   assert.deepEqual(pages.map((_,i)=>readingWindow(pages,i,true).first),[0,1,1,3,4,5,6,6,8])

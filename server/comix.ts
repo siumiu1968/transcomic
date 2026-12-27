@@ -21,6 +21,9 @@ export interface ComicSource {
 
 let pauseUntil = 0
 let pauseReason = ''
+export class SourcePause extends Error {
+  constructor(message:string,readonly until:number){super(message)}
+}
 export function getComixStatus(): { blocked: boolean; message?: string } {
   const message = process.env.COMIX_ACCESS_BLOCKED === '1'
     ? '已暫停來源存取，仍可閱讀已儲存的頁面。'
@@ -29,25 +32,25 @@ export function getComixStatus(): { blocked: boolean; message?: string } {
 }
 const pauses = new Map<string,{until:number;message:string}>()
 function titleId(path:string) { return /^\/title\/([a-z0-9]{2,24})(?:-|\/|$)/.exec(path)?.[1] }
-function checkAccess(hid?:string) {
+export function checkAccess(hid?:string) {
   const { blocked, message } = getComixStatus()
-  if (blocked) throw new Error(message)
+  if (blocked) throw new SourcePause(message!,process.env.COMIX_ACCESS_BLOCKED==='1'?0:pauseUntil)
   const pause=hid&&pauses.get(hid)
-  if(pause&&pause.until>Date.now())throw new Error(pause.message)
+  if(pause&&pause.until>Date.now())throw new SourcePause(pause.message,pause.until)
 }
 function denied(status: number, hid?:string, headers:Record<string,string>={}) {
   const now=Date.now(), retry=headers['retry-after']??''
   const retryAt=/^\d+$/.test(retry)?now+Number(retry)*1000:Date.parse(retry)
   const until=Math.max(now+5*60_000,Number.isFinite(retryAt)?retryAt:0)
   if(status===403&&hid&&headers['cf-mitigated']!=='challenge'&&!retry){
-    const message='Comix 拒絕存取這套作品（403），請稍後再試或在原站確認存取權限。'
+    const message=hid.startsWith('image:')?'Comix 暫時拒絕提供此頁圖片（403）。':'Comix 拒絕存取這套作品（403），請稍後再試或在原站確認存取權限。'
     for(const [id,entry] of pauses)if(entry.until<=now)pauses.delete(id)
     pauses.set(hid,{until,message})
-    return new Error(message)
+    return new SourcePause(message,until)
   }
   pauseUntil = Math.max(pauseUntil,until)
   pauseReason = status === 429 ? 'Comix 請求次數已達上限，請稍後再試。' : 'Comix 暫時拒絕連線（403），請稍後再試或在原站確認存取權限'
-  return new Error(pauseReason)
+  return new SourcePause(pauseReason,pauseUntil)
 }
 
 // Only transport failures and unavailable servers can use another official
@@ -95,7 +98,30 @@ export function imageType(value: string): string {
   return type
 }
 
-type Tab = { page: Page; images: Map<string, Promise<SourceImage | undefined>> }
+type Tab = {
+  page: Page
+  images: Map<string, Promise<SourceImage | undefined>>
+  refusals: Map<string,{status:number;headers:Record<string,string>}>
+  failedPages:Set<number>
+}
+class PageUnavailable extends Error {}
+
+// Looking backwards or jumping in a long chapter can evict the response
+// from our small buffer while Chromium still has the rendered image.
+async function renderedImage(page:Page,src:string):Promise<SourceImage|undefined>{
+  if(!/^https:\/\/(?:(?:lov|wyr)\.[a-z0-9-]+\.site|(?:rxn|1xx)\.(?:[a-z0-9-]+\.site|kkplayer\.wtf))\/hi\/[A-Za-z0-9_%-]+(?:\?[^\s#]*)?$/.test(src))return
+  const session=await page.context().newCDPSession(page)
+  try{
+    await session.send('Page.enable')
+    const {frameTree}=await session.send('Page.getResourceTree')
+    const image=frameTree.resources.find(item=>item.type==='Image'&&item.url===src)
+    if(!image||image.failed||image.canceled||!image.contentSize||image.contentSize>24*1024*1024)return
+    const contentType=imageType(image.mimeType)
+    const result=await session.send('Page.getResourceContent',{frameId:frameTree.frame.id,url:src})
+    if(!result.base64Encoded||!result.content||result.content.length>32*1024*1024)return
+    return {body:Buffer.from(result.content,'base64'),contentType}
+  }finally{await session.detach().catch(()=>{})}
+}
 const readError = 'Comix 暫時未能完成載入，請稍後再試'
 function sourceError(error: unknown) {
   return error instanceof Error && /^(?:Comix |已暫停|章節|圖片|作品)/.test(error.message) && error.message.length < 130 ? error : new Error(readError)
@@ -236,12 +262,23 @@ export class ComixClient implements ComicSource {
     if (name === 'search') this.lastSearch = ''
     const page = await ctx.newPage()
     const images: Tab['images'] = new Map()
+    const refusals: Tab['refusals'] = new Map()
     page.on('popup', child => void child.close().catch(() => undefined))
     page.on('dialog', dialog => void dialog.dismiss().catch(() => undefined))
     if (name === 'reader') {
       page.on('response', response => {
         const uri = response.url()
-        if (!response.ok() || !uri.startsWith('https://') || response.request().resourceType() !== 'image' || !response.headers()['content-type']?.startsWith('image/')) return
+        if (!uri.startsWith('https://') || response.request().resourceType() !== 'image') return
+        const status=response.status(),headers=response.headers()
+        // A reader also requests ads and other pages. Only act on a refusal
+        // if this exact resource becomes the requested page's terminal error.
+        if(status===403||status===429||headers['cf-mitigated']==='challenge'){
+          if(refusals.size>=32)refusals.delete(refusals.keys().next().value!)
+          refusals.set(uri,{status,headers:{'retry-after':headers['retry-after']??'','cf-mitigated':headers['cf-mitigated']??''}})
+          return
+        }
+        if (!response.ok() || !headers['content-type']?.startsWith('image/')) return
+        refusals.delete(uri)
         if (images.size >= 12) images.delete(images.keys().next().value!)
         images.set(uri, (async () => {
           const contentType = imageType(response.headers()['content-type']!)
@@ -251,24 +288,26 @@ export class ComixClient implements ComicSource {
         })().catch(() => undefined))
       })
     }
-    const tab = { page, images }
+    const tab = { page, images, refusals, failedPages:new Set<number>() }
     this.tabs.set(name, tab)
     return tab
   }
 
-  private withTab<T>(name: string, task: (tab: Tab) => Promise<T>, hid?:string): Promise<T> {
+  private withTab<T>(name: string, task: (tab: Tab) => Promise<T>, hid?:string, imageKey?:string): Promise<T> {
     const generation = this.generation
     const started = Date.now()
     const run = async (retry: boolean): Promise<T> => {
       if (generation !== this.generation) throw new Error('Comix 連線已關閉，請重試')
       checkAccess(hid)
+      if(imageKey)checkAccess(imageKey)
       if(await this.pendingVerification())throw new Error(verificationMessage)
       let tab = this.tabs.get(name)
       try {
         if (!tab || tab.page.isClosed() || !this.browser?.isConnected()) tab = await this.newTab(name)
         return await task(tab)
       } catch (error) {
-        if (tab && this.verification?.page===tab.page) throw sourceError(error)
+        if (error instanceof PageUnavailable || (imageKey && error instanceof SourcePause) ||
+            tab && this.verification?.page===tab.page) throw sourceError(error)
         if (tab && this.tabs.get(name) === tab) {
           this.tabs.delete(name)
           await tab.page.close().catch(() => undefined)
@@ -484,6 +523,8 @@ export class ComixClient implements ComicSource {
     const { page, images } = tab
     if (new URL(page.url()).pathname !== path || !await page.locator('.rpage-page').count()) {
       images.clear()
+      tab.refusals.clear()
+      tab.failedPages.clear()
       await this.navigate(page, path)
     }
     await page.locator('.rpage-page[data-page]').first().waitFor({ state: 'attached', timeout: 38_000 })
@@ -507,19 +548,45 @@ export class ComixClient implements ComicSource {
     if (request.chapterUrl) {
       const pos = request.pagePosition ?? 0
       if (!Number.isSafeInteger(pos) || pos < 1 || pos > 1000 || !validChapter(request.chapterUrl)) throw new Error('章節頁碼無效')
+      const imageKey='image:'+request.chapterUrl+'#'+pos
       return this.withTab('reader', async tab => {
         await this.openReader(tab, request.chapterUrl!)
         const container = tab.page.locator('.rpage-page[data-page="' + pos + '"]')
         await container.scrollIntoViewIfNeeded({ timeout: 5500 })
-        await tab.page.waitForFunction(position => {
+        // The source leaves a failed image in place. After the access check
+        // above, retry just that page using the reader's own control.
+        if(tab.failedPages.has(pos)){
+          const retry=container.locator('button.rpage-page__retry')
+          if(await retry.isVisible())await retry.click({timeout:2500})
+          tab.failedPages.delete(pos)
+        }
+        const result=await tab.page.waitForFunction(position => {
           const root = document.querySelector('.rpage-page[data-page="' + position + '"]')
           const img = root?.querySelector('img')
           const canvas = root?.querySelector('canvas')
-          return (img && img.complete && img.naturalWidth > 0) || (canvas && canvas.width > 0 && canvas.height > 0)
-        }, pos, { timeout: 50_000 })
-        const src = await container.evaluate(item => item.querySelector('img')?.currentSrc ?? '')
+          if(img?.complete && img.naturalWidth>0 && img.currentSrc)return {src:img.currentSrc,failed:false}
+          if(canvas && canvas.width>0 && canvas.height>0)return {src:'',failed:false}
+          const retry=root?.querySelector('.rpage-page__retry')
+          if(root?.classList.contains('is-errored')||retry?.getClientRects().length)return {src:img?.currentSrc||img?.src||'',failed:true}
+          return false
+        }, pos, { timeout: 16_000, polling:100 }).catch(error=>{
+          if(error?.name==='TimeoutError'){
+            tab.failedPages.add(pos)
+            throw new PageUnavailable('Comix 圖片載入逾時。')
+          }
+          throw error
+        })
+        const state=await result.jsonValue().finally(()=>result.dispose())
+        if(!state)throw new PageUnavailable('Comix 圖片未能載入。')
+        const {src}=state
+        if(state.failed){
+          tab.failedPages.add(pos)
+          const refusal=tab.refusals.get(src)
+          if(refusal)throw denied(refusal.status===429?429:403,imageKey,refusal.headers)
+          throw new PageUnavailable('Comix 圖片暫時未能載入。')
+        }
         if (src) {
-          const loaded = await tab.images.get(src)
+          const loaded = await tab.images.get(src)??await renderedImage(tab.page,src).catch(()=>undefined)
           if (loaded) return loaded
           // Use the URL of the rendered page only. Never accept a caller-supplied CDN location.
           const u = new URL(src)
@@ -529,7 +596,7 @@ export class ComixClient implements ComicSource {
         const png = await container.locator('canvas').evaluate(c => (c as HTMLCanvasElement).toDataURL('image/png'))
         if (png.length > 34_000_000 || !png.startsWith('data:image/png;base64,')) throw new Error('圖片資料無效')
         return { body: Buffer.from(png.slice(22), 'base64'), contentType: 'image/png' }
-      },titleId(request.chapterUrl))
+      },titleId(request.chapterUrl),imageKey)
     }
     if (!isAllowedSourceUrl(rawUrl)) throw new Error('圖片來源網域不受信任')
     return this.readImage(rawUrl).catch(e => { throw sourceError(e) })

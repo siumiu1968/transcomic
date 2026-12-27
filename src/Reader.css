@@ -34,13 +34,17 @@
 .double .paper.rtl{flex-direction:row-reverse}
 .single .page,.double .page{height:100%;max-width:100%;margin:0;flex:0 1 auto;background:transparent}
 .double .page{max-width:calc(50% - 1px)}
-.double .page:only-child{max-width:100%}
-.double .paper .page:only-child>img{object-position:center}
+.paper .page[hidden]{display:none}
+.double .paper.solo .page{max-width:100%}
+.double .paper.solo .page:first-child>img{object-position:center}
 .single .page>img,.double .page>img{height:100%;object-fit:contain;cursor:pointer}
-.double .page:first-child>img{object-position:right}.double .page:last-child>img{object-position:left}
-.double .rtl .page:first-child>img{object-position:left}.double .rtl .page:last-child>img{object-position:right}
+.double .page:first-child>img{object-position:right}.double .page:nth-child(2)>img{object-position:left}
+.double .rtl .page:first-child>img{object-position:left}.double .rtl .page:nth-child(2)>img{object-position:right}
 .page-state{position:absolute;inset:0;justify-content:center;flex-direction:column;gap:12px;color:var(--muted);font-size:14px;pointer-events:none}
 .page-state button{pointer-events:auto}
+.page.error .page-state{padding:8px 14px;gap:8px;text-align:center}
+.page.error .page-state span{max-width:26em;line-height:1.5}
+.long .page.error{min-height:190px}
 .page:not(.ready)>img{visibility:hidden}
 .page .original-only{position:absolute;bottom:8px;right:8px;padding:3px 8px;border-radius:6px;background:#171719db;color:white;font-size:13px;pointer-events:none}
 .reader .end{display:flex;align-items:center;gap:18px;justify-content:center;padding:32px 14px;color:var(--muted)}

@@ -113,7 +113,7 @@ export function ChromeImport({message,retry,chapter=0,hid,page=1,query='',onBook
     window.addEventListener('message',receive)
     return ()=>{window.removeEventListener('message',receive);if(task.current)stop()}
   },[chapter,target,path,page,query,connected])
-  const reason=/驗證|403/.test(message)?'Comix 要求在原站確認存取權限。':message
+  const reason=/驗證/.test(message)?'Comix 要求在原站確認存取權限。':message
   if(!message&&(!connected||!path))return null
   return <div className={message||progress||error?'notice verify-comix':'chrome-entry'} role="status">
     {(progress||error||reason)&&<span>{progress||error||reason}</span>}
