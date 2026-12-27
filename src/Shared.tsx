@@ -157,7 +157,10 @@ export function Shelf({ title, items, open, all, first=false }: { title: string;
   useEffect(()=>{
     const el=scroll.current
     if (!el) return
-    const update=()=>setEdges([el.scrollLeft<4,el.scrollWidth-el.clientWidth-el.scrollLeft<4])
+    const update=()=>{
+      const start=el.scrollLeft<4,end=el.scrollWidth-el.clientWidth-el.scrollLeft<4
+      setEdges(prev=>prev[0]===start&&prev[1]===end?prev:[start,end])
+    }
     const observer=new ResizeObserver(update)
     observer.observe(el)
     el.addEventListener('scroll',update,{passive:true})

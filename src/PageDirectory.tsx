@@ -39,8 +39,9 @@ export function PageDirectory({id,pages,current,jump,close}:Props) {
           if(controller.signal.aborted)return
           for(const img of batch){
             const data=result?.images[img.dataset.page!]
+            // Keep the slot even when a thumbnail is missing. Collapsing it
+            // moves a different page under the finger during a tap.
             if(data)img.src='data:image/webp;base64,'+data
-            else img.hidden=true
           }
         }
       }finally{loading=false}
@@ -69,7 +70,7 @@ export function PageDirectory({id,pages,current,jump,close}:Props) {
       {pages.map(p=><button key={p.position} aria-label={'第 '+p.position+' 頁'} aria-current={p.position===current+1?'page':undefined} onClick={()=>jump(p.position-1)}>
         {p.originalUrl.startsWith('/transcomic/api/media/original/')&&
           <img alt="" decoding="async" data-page={p.position}
-            onLoad={e=>e.currentTarget.classList.add('loaded')} onError={e=>{e.currentTarget.hidden=true}}/>}
+            onLoad={e=>e.currentTarget.classList.add('loaded')}/>}
         <span>{p.position===current+1&&<Check aria-hidden="true"/>}{p.position}</span>
       </button>)}
     </div>

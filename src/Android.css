@@ -8,6 +8,28 @@
   --dock-space:calc(var(--dock-height) + var(--dock-bottom) + 12px)
 }
 .tc.android .inner{padding-bottom:calc(var(--dock-space) + 12px)}
+.tc.android .shelf{margin-top:clamp(22px,3vw,34px)}
+.tc.android .section-head{margin-bottom:12px}
+.tc.android .resume{gap:12px}
+.tc.android .resume>button{background:var(--surface);border:0;padding:8px;gap:11px}
+.tc.android .resume .cover{width:48px}
+.tc.android .resume-info{gap:4px}
+.tc.android .resume-info>span{font-variant-numeric:tabular-nums}
+.tc.android .main .cover:after{box-shadow:none}
+.tc.android .splash .quick button:not(.filter-toggle){background:#fffac7e8;color:#32280a}
+@media(min-width:641px) and (max-width:890px){
+  .tc.android .splash-art{mask-image:linear-gradient(to right,transparent 24%,#000 52%)}
+}
+@media(min-width:641px) and (max-width:1100px){
+  .tc.android .resume{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .tc.android .resume>button{gap:9px;padding-right:12px}
+  .tc.android .resume>button>svg{display:none}
+  .tc.android .resume-info b{font-size:15px}
+  .tc.android .resume-info>span{font-size:12px}
+}
+@media(min-width:800px){.tc.android{--cols:5}}
+@media(min-width:980px){.tc.android{--cols:6}}
+@media(min-width:1160px){.tc.android{--cols:7}}
 .tc.android .notice[role=alert]{padding-block:6px;padding-inline-end:8px}
 .tc.android :is(.notice,.saved-note) button{min-width:44px;min-height:44px}
 .tc.android .mast{
@@ -59,7 +81,7 @@
   .tc.android .nav::before{transition:transform .26s cubic-bezier(.2,.75,.25,1)}
 }
 
-.tc.android .main :is(button,a,input){scroll-margin-bottom:var(--dock-space)}
+.tc.android .main :is(button,a,input,.filter-error){scroll-margin-bottom:var(--dock-space)}
 .tc.android[data-keyboard=true] .carousel:has(.card:focus-visible) .card:not(:focus-visible){scroll-snap-align:none}
 .tc.android[data-keyboard=true] .carousel .card:focus-visible{scroll-snap-align:center}
 .tc.android .chapter-list~.selection-bar,.tc.android .inner+.toast{bottom:var(--dock-space)}
@@ -166,4 +188,64 @@
   .tc.android .chapter-heading .head-ops{gap:4px}
   .tc.android .chapter-heading .secondary{padding-inline:9px}
   .tc.android .chapter-heading .secondary svg:not(.spin){display:none}
+}
+
+/* Let the comic scroll under the glass. Only the controls catch a gesture. */
+.reader.android .reader-tools{
+  --pane:linear-gradient(150deg,#ffffff12,transparent 54%),rgb(18 24 36 / 67%);
+  --active:#b4deff;--muted:#e2e8f1;--thumb:#ffffff29;
+  pointer-events:none
+}
+.reader.android .reader-tools :is(button,input,.page-scrubber,.mode-choices,.zoom,.edit-header>b){pointer-events:auto}
+.reader.android .reader-tools :is(.ico,.reader-title>button:last-child,.mode-choices,.zoom,.language,.page-scrubber,.edit-header>.quiet,.edit-header>b){
+  background:var(--pane);color:white;border-radius:999px;
+  -webkit-backdrop-filter:saturate(150%) blur(13px);backdrop-filter:saturate(150%) blur(13px);
+  box-shadow:0 3px 12px #0002
+}
+.reader.android .reader-tools .ico:disabled{opacity:1;color:#ffffff83}
+.reader.android .reader-tools :is(.zoom .ico,.page-counter){background:none;box-shadow:none;backdrop-filter:none}
+.reader.android .reader-tools .language[aria-pressed=true]{background:rgb(14 66 113 / 76%)}
+.reader.android .reader-tools .reader-title{gap:7px}
+.reader.android .reader-tools .reader-title>button:last-child{
+  padding:4px 15px;border-radius:22px;line-height:1.28
+}
+.reader.android .reader-tools .edit-header b{font-size:14px;padding:8px 12px;line-height:1.3}
+.reader.android :is(.single,.double) .edit-page,.reader.android .long .page:first-child .edit-page{padding-top:calc(var(--bar-height) + 8px)}
+.reader.android .long .page{overflow:clip}
+.reader.android .long .edit-page{padding-bottom:calc(var(--bar-height) + 8px)}
+.reader.android .long .edit-page>span{position:sticky;top:calc(var(--bar-height) + 8px)}
+.reader.android .reader-tools .read-actions{gap:7px}
+.reader.android .reader-footer{gap:8px}
+.reader.android .page-scrubber{
+  display:flex;flex:1 1 0;align-items:center;gap:4px;max-width:510px;min-width:0;
+  min-height:44px;padding-inline:14px 6px
+}
+.reader.android .page-scrubber input{
+  appearance:none;background:transparent;border-radius:20px;touch-action:none
+}
+.reader.android .page-scrubber input::-webkit-slider-runnable-track{
+  height:5px;border-radius:9px;
+  background:linear-gradient(to right,#84caff var(--read-progress),#ffffff54 var(--read-progress))
+}
+.reader.android .page-scrubber input::-webkit-slider-thumb{
+  appearance:none;width:15px;height:15px;margin-top:-5px;border-radius:50%;background:white;box-shadow:0 1px 5px #0003
+}
+.reader.android .page-scrubber .page-counter{padding-inline:6px;min-width:46px;line-height:1.1;white-space:normal;overflow-wrap:anywhere}
+.tc.android[data-keyboard=true] .reader-tools :is(button,input):focus-visible{outline-offset:-3px}
+@media(max-width:380px){
+  .reader.android .reader-tools :is(.reader-header,.reader-title,.read-actions,.reader-footer){gap:5px}
+  .reader.android .reader-tools .reader-title>button:last-child{padding-inline:10px}
+  .reader.android .page-scrubber{padding-inline:10px 4px;gap:2px}
+  .reader.android .page-scrubber .page-counter{font-size:12px}
+}
+@media(min-width:600px){
+  .reader.android .reader-tools :is(.reader-title,.read-actions,.reader-footer){gap:10px}
+  .reader.android .reader-tools .reader-title>button:last-child{padding-inline:17px}
+}
+@media(prefers-reduced-transparency:reduce),(forced-colors:active){
+  .reader.android .reader-tools{--pane:var(--surface)}
+}
+@media(prefers-reduced-motion:no-preference){
+  .reader.android .page-scrubber input::-webkit-slider-thumb{transition:transform .15s ease}
+  .reader.android .page-scrubber input:active::-webkit-slider-thumb{transform:scale(1.25)}
 }
