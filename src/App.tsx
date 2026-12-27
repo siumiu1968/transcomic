@@ -18,7 +18,14 @@ const areas = [
   {id:'library', label:'我的書庫',icon:BookMarked},
   {id:'jobs', label:'翻譯進度',icon:ListChecks},
 ] as const
-const AndroidDock=lazy(()=>import('./AndroidDock'))
+// Use the same self-contained, versioned module as Anime. Load it only in
+// Android and leave the native navigation links usable while it downloads.
+const animeNavigation='/transcomic/assets/anime-glisse-nav-e3e30a4dffe0.js'
+const AndroidDock=lazy(async()=>{
+  const [dock]=await Promise.all([import('./AndroidDock'),import(/* @vite-ignore */ animeNavigation)])
+  if(typeof window.__aulamaGlisseNavigation!=='function')throw new Error('導覽未能載入')
+  return dock
+})
 const supportsDock=typeof CSS!=='undefined'&&CSS.supports('width','1cqi')&&CSS.supports('color','color-mix(in srgb,black,white)')
 class DockBoundary extends Component<{children:ReactNode;fallback:ReactNode}> {
   state={failed:false}

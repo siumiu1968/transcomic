@@ -1,8 +1,18 @@
 // Run after npm run build with BROWSER_EXECUTABLE_PATH pointing at Chromium.
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { chromium } from 'playwright-core'
+
+test('Android bundles the original versioned Anime navigation assets unchanged',async()=>{
+  for(const [file,digest] of [
+    ['public/assets/anime-glisse-nav-e3e30a4dffe0.js','e3e30a4dffe011acd211b513e666c4b8a9a5fa24903d822414acea7198e94db0'],
+    ['src/anime-glisse-nav-fc721839e2bd.css','fc721839e2bd9c09d311908e9e5abad9592183384676ce9d295369fc20157a7b'],
+  ]){
+    assert.equal(createHash('sha256').update(await readFile(new URL('../'+file,import.meta.url))).digest('hex'),digest)
+  }
+})
 
 test('Android shelf return, account isolation and independent save retries',async t=>{
   const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})
@@ -29,7 +39,8 @@ test('Android shelf return, account isolation and independent save retries',asyn
     if(path==='/transcomic/api/discover')return json({trending:[],updates:[],newTitles:[],updated:Date.now()})
     if(path==='/transcomic/api/library')return json({items:books.filter(b=>saved||b.hid!=='tc1'),marks:[]})
     if(path==='/transcomic/api/translation-status')return json({premium:{allowed:true,automatic:true}})
-    if(path==='/transcomic/api/jobs'||path==='/transcomic/api/catalogue/chinese')return json({items:[]})
+    if(path==='/transcomic/api/jobs')return json({items:[],active:123})
+    if(path==='/transcomic/api/catalogue/chinese')return json({items:[]})
     if(path==='/transcomic/api/books/tc1'){
       if(failCatalogue)return json({error:'目錄暫時無法更新。'},503)
       return json({book:{series:books[1],saved,details:{},complete:true,refreshed:Date.now(),
@@ -132,11 +143,52 @@ test('Android shelf return, account isolation and independent save retries',asyn
   await tabs.nth(1).tap()
   await search.waitFor()
   assert.equal(await tabs.nth(1).evaluate(el=>getComputedStyle(el).outlineStyle),'none')
+  const tabBar=page.getByRole('tablist',{name:'漫畫導覽'})
+  const badge=page.locator('.dock-slot b')
+  await badge.waitFor()
+  assert.equal(await badge.textContent(),'99+')
+  await page.getByRole('tab',{name:/翻譯進度.*123 話處理中/}).waitFor()
+  for(const width of [320,390,800]){
+    await page.setViewportSize({width,height:Math.max(568,width+240)})
+    const rect=await badge.boundingBox()
+    assert.ok(rect.x+rect.width<=width)
+    assert.ok(await tabBar.evaluate((bar,bottom)=>{
+      return bar.matches('.glisse-preview-bar:not(.is-mobile)')&&[...bar.querySelectorAll('.lg-tab,.lg-tab-copy')].every(el=>{
+        const box=el.getBoundingClientRect()
+        const icon=el.querySelector('svg').getBoundingClientRect()
+        const label=el.querySelector('.lg-tab-label').getBoundingClientRect()
+        return box.height>=44&&icon.width>0&&icon.left>=box.left&&icon.right<label.left&&
+          label.right<=box.right&&label.top>bottom&&Math.abs(icon.y+icon.height/2-label.y-label.height/2)<1
+      })
+    },rect.y+rect.height))
+  }
+  const start=await tabs.nth(1).boundingBox(),end=await tabs.first().boundingBox()
+  await page.mouse.move(start.x+start.width/2,start.y+22)
+  await page.mouse.down()
+  await page.mouse.move(end.x+end.width/2,start.y+22,{steps:6})
+  assert.ok(await tabBar.evaluate(bar=>bar.hasAttribute('data-lifted')))
+  const lens=page.locator('.tc-dock .glisse-preview-bar[data-painted-glass]')
+  if(await page.locator('.tc-dock .reference-nav-canvas').count())await lens.waitFor()
+  await page.mouse.up()
+  await page.waitForURL(home)
+  await lens.waitFor({state:'detached'})
+  await page.setViewportSize({width:320,height:568})
+  await tabs.nth(1).tap()
+  await search.waitFor()
+  // WebView can enlarge text without increasing the width of a tab.
+  const root=page.locator('.tc.android')
+  await root.evaluate(el=>el.style.fontSize='28px')
+  const countBox=await badge.boundingBox()
+  assert.ok(await tabs.evaluateAll((buttons,bottom)=>buttons.every(el=>
+    el.scrollWidth<=el.clientWidth&&el.querySelector('.lg-tab-label').getBoundingClientRect().top>=bottom
+  ),countBox.y+countBox.height))
   // A stale or interrupted lazy import must not strand all three tabs.
-  await page.route(/\/AndroidDock-[\w-]+\.js$/,r=>r.abort())
+  await page.route(/\/anime-glisse-nav-[\w-]+\.js$/,r=>r.abort())
   await page.reload()
   const fallback=page.locator('.nav button')
   await fallback.first().tap()
+  assert.ok(await fallback.evaluateAll(buttons=>buttons.length===3&&buttons.every(el=>
+    getComputedStyle(el).flexDirection==='row'&&el.clientHeight>=44&&el.scrollWidth<=el.clientWidth)))
   await page.waitForURL(home)
   await fallback.last().tap()
   await page.waitForURL(home+'?view=jobs')
