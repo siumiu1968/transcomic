@@ -1,0 +1,52 @@
+/* The slotted dock is in the document alongside Glisse's SVG optics. */
+transcomic-workspace > .tc-dock.lg-tab-bar[data-icons]{
+  --lg-tab-inset:4px;
+  --lg-tab-width:calc((100cqi - 2 * var(--lg-tab-inset)) / var(--lg-tabs));
+  --lg-tab-height:calc(var(--dock-height) - 2 * var(--lg-tab-inset));
+  --lg-lens-grow-x:16px;--lg-lens-grow-y:18px;
+  --lg-tab-bend:.25;--lg-tab-dispersion:4.2;
+  --lg-foreground:var(--ink);--lg-tab-selected:var(--active);--lg-field-outline:transparent;
+  --lg-field-glass:rgb(250 252 255 / 68%);
+  --lg-blur:12px;
+  box-sizing:border-box;width:100%;font:inherit;line-height:1;
+  translate:var(--rail-shift,0px);
+  -webkit-text-size-adjust:100%
+}
+transcomic-workspace > .tc-dock[data-theme=dark].lg-tab-bar[data-icons]{
+  --lg-field-glass:rgb(29 37 52 / 60%);--lg-tab-well:rgb(173 200 235 / 13%);
+  --lg-lens:rgb(166 196 240 / 7.5%);--lg-lens-drop:rgb(0 8 23 / 35%);--lg-lens-shine:1.65
+}
+.tc-dock.lg-tab-bar[data-icons] :is(.lg-tab,.lg-tab-copy){
+  box-sizing:border-box;min-width:0;margin:0;padding:0;gap:4px;
+  border:0;box-shadow:none;background:none;outline:none;
+  font:inherit;font-weight:750;font-size:12px;line-height:1.2;letter-spacing:normal;
+  white-space:nowrap;-webkit-tap-highlight-color:transparent
+}
+.tc-dock[data-keyboard=true].lg-tab-bar[data-icons] .lg-tab:focus-visible{
+  outline:3px solid var(--focus);outline-offset:-3px
+}
+.tc-dock .lg-tab-icon{align-items:center;gap:2px}
+.tc-dock .lg-tab-icon svg{display:block;width:20px;height:20px;stroke-width:1.9;flex:none;color:inherit}
+.tc-dock .lg-tab-icon b{
+  display:grid;place-items:center;min-width:17px;min-height:17px;translate:0 -2px;
+  box-sizing:border-box;padding:1px 4px;border-radius:20px;text-align:center;
+  background:#ffd338;color:#191817;font-size:11px;line-height:1.35;font-weight:750
+}
+.tc-dock:not([data-away]) .lg-tab[data-selected] .lg-tab-icon b{visibility:hidden}
+.tc-dock .dock-summary{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+@media(min-width:600px){
+  @container (width >= 44ch){
+    .tc-dock.lg-tab-bar[data-icons] :is(.lg-tab,.lg-tab-copy){flex-direction:row;gap:8px;font-size:15px}
+  }
+}
+@container (width < 24ch){
+  .tc-dock.lg-tab-bar[data-icons] :is(.lg-tab,.lg-tab-copy){font-size:11px}
+  .tc-dock .lg-tab-icon b{font-size:10px}
+}
+@media(prefers-reduced-motion:no-preference){
+  .tc-dock{transition:translate .24s cubic-bezier(.2,.75,.25,1)}
+  .tc-dock[data-lifted]{transition-duration:.1s}
+}
+@media(prefers-reduced-motion:reduce){
+  .tc-dock,.tc-dock *,.tc-dock ::after,.tc-dock ::before{transition:none!important}
+}

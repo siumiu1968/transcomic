@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { BookMarked, Compass, Languages, ListChecks, Moon, Sun } from 'lucide-react'
 import { AccessCheckError, api, ConnectionError, errorText, hrefFor, parseRoute, readLocal, resumeReadingSync, writeLocal } from './api'
 import { useReconnect } from './useReconnect'
@@ -18,6 +18,16 @@ const areas = [
   {id:'library', label:'我的書庫',icon:BookMarked},
   {id:'jobs', label:'翻譯進度',icon:ListChecks},
 ] as const
+const AndroidDock=lazy(()=>import('./AndroidDock'))
+const supportsDock=typeof CSS!=='undefined'&&CSS.supports('width','1cqi')&&CSS.supports('color','color-mix(in srgb,black,white)')
+class DockBoundary extends Component<{children:ReactNode;fallback:ReactNode}> {
+  state={failed:false}
+  static getDerivedStateFromError(){return {failed:true}}
+  render(){
+    return this.state.failed?this.props.fallback:<Suspense fallback={this.props.fallback}>{this.props.children}</Suspense>
+  }
+}
+
 // A failed shelf must not discard a successful permission check or leave
 // its error on every tab. Keep the last good response during a refresh.
 function useResource<T>(path:string, version:number, visible:boolean) {
@@ -74,7 +84,7 @@ export default function App({android}: {android:boolean}) {
     setRoute(next)
     if(!next.read)window.scrollTo({top:0,behavior:'instant'})
     if(keyboard)requestAnimationFrame(()=>{
-      if (!main.current?.querySelector('.card:focus')) main.current?.focus({preventScroll:true})
+      if (!document.activeElement?.closest('.tc-dock')&&!main.current?.querySelector('.card:focus')) main.current?.focus({preventScroll:true})
     })
   },[keyboard,beforeRoute])
   useEffect(()=>{
@@ -150,6 +160,26 @@ export default function App({android}: {android:boolean}) {
     }
   },[route.area,route.book,version])
 
+  const navigation=<nav aria-label="漫畫導覽" className="nav" data-area={android?route.area:undefined} onKeyDown={e=>{
+    if(!['ArrowRight','ArrowLeft','Home','End'].includes(e.key))return
+    e.preventDefault()
+    const links=[...e.currentTarget.querySelectorAll<HTMLElement>('a,button')]
+    const n=links.indexOf(e.target as HTMLElement)
+    const next=e.key==='Home'?0:e.key==='End'?links.length-1:(n+(e.key==='ArrowLeft'?-1:1)+links.length)%links.length
+    links[next]?.focus()
+  }}>
+    {areas.map(({label,id,icon:Icon})=>{
+      const current=route.area===id?'page':undefined
+      const count=id==='jobs'&&active>0?active:0
+      if(android)return <button key={id} type="button" aria-current={current} onClick={()=>go({area:id})}>
+        <span><Icon/>{count>0&&<b aria-label={count+' 話處理中'}>{count>99?'99+':count}</b>}</span>{label}
+      </button>
+      return <a key={id} href={hrefFor({area:id})} aria-current={current}
+        onClick={e=>{if(!e.metaKey&&!e.ctrlKey){e.preventDefault();go({area:id})}}}>
+        <Icon/>{label}{count>0&&<b>{count}</b>}
+      </a>
+    })}
+  </nav>
   return <div ref={root} onClickCapture={remember} className={'tc '+(dark?'dark ':'light ')+'standalone'+(android?' android':'')} data-keyboard={keyboard?'true':'false'}>
     {/* The loading animation must not transform the next screen's fixed navigation. */}
     {loading&&!error?<div key="loading" className="empty" role="status">載入書庫中…</div>:route.read&&readerReady?<Reader android={android} key={route.read} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:
@@ -158,16 +188,9 @@ export default function App({android}: {android:boolean}) {
           <a className="brand" aria-label="TransComic" href={hrefFor({area:'explore'})} onClick={e=>{if(!e.metaKey&&!e.ctrlKey){e.preventDefault();go({area:'explore'})}}}>
             <img src="/transcomic/logo-1954c1ff.png" width="46" height="46" alt=""/><span>TransComic</span>
           </a>
-          <nav aria-label="漫畫導覽" className="nav" onKeyDown={e=>{
-            if(!['ArrowRight','ArrowLeft','Home','End'].includes(e.key))return
-            e.preventDefault()
-            const links=[...e.currentTarget.querySelectorAll('a')]
-            const n=links.indexOf(e.target as HTMLAnchorElement)
-            const next=e.key==='Home'?0:e.key==='End'?links.length-1:(n+(e.key==='ArrowLeft'?-1:1)+links.length)%links.length
-            links[next]?.focus()
-          }}>
-            {areas.map(({label,id,icon:Icon})=><a key={id} href={hrefFor({area:id})} aria-current={route.area===id?'page':undefined} onClick={e=>{if(!e.metaKey&&!e.ctrlKey){e.preventDefault();go({area:id})}}}><Icon/>{label}{id==='jobs'&&!!active&&<b>{active}</b>}</a>)}
-          </nav>
+          {android&&supportsDock?<DockBoundary fallback={navigation}>
+            <AndroidDock areas={areas} selected={route.area} active={active} go={go} dark={dark} keyboard={keyboard}/>
+          </DockBoundary>:navigation}
           <div className="mast-end">
             <a className="translate-link" href="/translate/" aria-label="返回 Aulama Translate"><Languages/><span>Translate</span></a>
             <IconButton label={dark?'使用淺色模式':'使用深色模式'} onClick={()=>{const value=dark?'light':'dark';setTheme(value);writeLocal('theme',value)}}>{dark?<Sun/>:<Moon/>}</IconButton>
