@@ -47,6 +47,16 @@ final class Welcome extends ScrollView {
         return screen;
     }
 
+    static View connecting(Activity a, String message, Runnable back) {
+        Welcome screen = new Welcome(a);
+        TextView status = screen.label(message, 17, TEXT);
+        status.setAccessibilityLiveRegion(ACCESSIBILITY_LIVE_REGION_POLITE);
+        screen.content.addView(status, screen.row(24));
+        screen.actions.addView(screen.button("返回", SECONDARY, back), screen.row(0));
+        screen.content.addView(screen.actions, screen.row(28));
+        return screen;
+    }
+
     static View error(Activity a, boolean forbidden, Runnable retry, Runnable changeAccount) {
         Welcome screen = new Welcome(a);
         TextView title = screen.label(forbidden ? "此帳戶未獲授權" : "暫時無法連線", 23, TEXT);

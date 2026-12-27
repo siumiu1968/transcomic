@@ -5,8 +5,6 @@ import android.content.ActivityNotFoundException;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.net.ConnectivityManager;
-import android.net.Network;
-import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -26,6 +24,7 @@ import android.widget.Toast;
 
 import androidx.activity.ComponentActivity;
 import androidx.activity.OnBackPressedCallback;
+import androidx.annotation.VisibleForTesting;
 import androidx.browser.customtabs.CustomTabsIntent;
 import androidx.core.view.WindowCompat;
 import androidx.webkit.WebMessageCompat;
@@ -33,6 +32,7 @@ import androidx.webkit.WebViewCompat;
 import androidx.webkit.WebViewFeature;
 
 import java.util.Collections;
+import java.util.function.BiConsumer;
 
 import static android.view.ViewGroup.LayoutParams.MATCH_PARENT;
 import static org.aulama.transcomic.AccountFlow.*;
@@ -54,15 +54,20 @@ public final class MainActivity extends ComponentActivity {
     private int pressedVolume;
     private int navigation;
     private int mounted = -1;
-    private int attempts;
-    private ConnectivityManager.NetworkCallback reconnect;
+    private int failedNavigation = -1;
+    private int committed = -1, finished = -1;
+    @VisibleForTesting BiConsumer<WebView, String> loadEntry = WebView::loadUrl;
+    private EntryRecovery recovery;
+    private boolean pendingEntry;
+    private View connection;
     private String retry = HOME;
     private final Runnable timeout = () -> {
-        if (web != null && progress.getVisibility() == View.VISIBLE) unavailable(true);
+        if (web != null && progress.getVisibility() != View.GONE) unavailable(pendingEntry, 0);
     };
-
-    private final Runnable resumeEntry = () -> {
-        if (error && retryEntry(retry) && !isFinishing() && !isDestroyed()) open(retry);
+    private final Runnable slowEntry = () -> {
+        if (web != null && !workspace && web.getAlpha() == 0 && progress.getVisibility() != View.GONE) {
+            connecting(login(Uri.parse(retry).getPath()) ? "正在連接 Aulama ID…" : "正在連接 TransComic…");
+        }
     };
 
     @Override protected void onCreate(Bundle state) {
@@ -75,6 +80,11 @@ public final class MainActivity extends ComponentActivity {
         accounts = new AccountFlow(this, this::fromBrowser);
         studio = new StudioFiles(this);
         prefs = getSharedPreferences("entry", MODE_PRIVATE);
+        recovery = new EntryRecovery(getSystemService(ConnectivityManager.class), () -> {
+            if (error && web == null && retryEntry(retry) && !isFinishing() && !isDestroyed()) {
+                loadEntry.accept(createWeb(retry), retry);
+            }
+        });
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override public void handleOnBackPressed() {
                 if (web != null && workspace && !resetHistory) dismissOverlayOrBack(web);
@@ -128,40 +138,29 @@ public final class MainActivity extends ComponentActivity {
         closeWeb();
         if (denied) prefs.edit().remove("entered").apply();
         error = true;
-        View screen = Welcome.error(this, denied, () -> { attempts = 0; open(retry); },
+        View screen = Welcome.error(this, denied, () -> open(retry),
                 () -> open(entry(false, true, null).toString()));
         container.addView(screen, MATCH_PARENT, MATCH_PARENT);
         Welcome.enter(screen);
     }
 
-    private void unavailable(boolean retryable) {
-        showError(false);
-        // Never replay a form, account switch or one-time handoff.
-        if (!retryable || !retryEntry(retry)) return;
-        ConnectivityManager manager = getSystemService(ConnectivityManager.class);
-        if (manager != null && !online(manager.getNetworkCapabilities(manager.getActiveNetwork()))) {
-            reconnect = new ConnectivityManager.NetworkCallback() {
-                @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
-                    if (online(caps)) container.post(() -> {
-                        if (this == reconnect) resumeEntry.run();
-                    });
-                }
-            };
-            try {
-                manager.registerDefaultNetworkCallback(reconnect);
-                return;
-            } catch (RuntimeException unavailable) {
-                reconnect = null;
-            }
-        }
-        if (attempts < 2) {
-            attempts++;
-            container.postDelayed(resumeEntry, attempts == 1 ? 1500 : 5000);
-        }
+    private void connecting(String message) {
+        if (connection != null) return;
+        if (progress != null) progress.setVisibility(View.INVISIBLE);
+        connection = Welcome.connecting(this, message, this::welcome);
+        container.addView(connection, MATCH_PARENT, MATCH_PARENT);
     }
 
-    private static boolean online(NetworkCapabilities caps) {
-        return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+    private void unavailable(boolean retryable, long minimumDelay) {
+        if (!retryable || !retryEntry(retry)) {
+            showError(false);
+            return;
+        }
+        // Keep a single, cancellable status screen across failed attempts.
+        disposeWeb();
+        error = true;
+        connecting("正在重新連線…");
+        recovery.failed(minimumDelay);
     }
 
     static boolean retryEntry(String url) {
@@ -178,12 +177,15 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void closeWeb() {
+        recovery.reset();
+        disposeWeb();
+        container.removeAllViews();
+        connection = null;
+    }
+
+    private void disposeWeb() {
         container.removeCallbacks(timeout);
-        container.removeCallbacks(resumeEntry);
-        if (reconnect != null) {
-            getSystemService(ConnectivityManager.class).unregisterNetworkCallback(reconnect);
-            reconnect = null;
-        }
+        container.removeCallbacks(slowEntry);
         navigation++;
         volumeTurns = false;
         pressedVolume = 0;
@@ -191,8 +193,11 @@ public final class MainActivity extends ComponentActivity {
         studio.detach();
         WebView old = web;
         web = null;
-        container.removeAllViews();
+        pendingEntry = false;
+        if (progress != null) container.removeView(progress);
+        progress = null;
         if (old != null) {
+            container.removeView(old);
             old.stopLoading();
             old.destroy();
         }
@@ -200,13 +205,20 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void open(String url) {
-        prepareWeb(url).loadUrl(url);
+        loadEntry.accept(prepareWeb(url), url);
+    }
+
+    WebView prepareWeb(String url) {
+        closeWeb();
+        return createWeb(url);
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    WebView prepareWeb(String url) {
-        closeWeb();
+    private WebView createWeb(String url) {
         error = false;
+        // Only a known initial GET can time out into another attempt. Once the
+        // form or app is visible the next navigation may be a POST or handoff.
+        pendingEntry = retryEntry(url);
         retry = url.contains("/mobile-handoff/") ? entry(false, true, null).toString() : url;
         resetHistory = true;
         web = new WebView(this);
@@ -240,11 +252,11 @@ public final class MainActivity extends ComponentActivity {
                     });
         }
         web.setWebViewClient(new Pages());
-        container.addView(web, MATCH_PARENT, MATCH_PARENT);
+        container.addView(web, 0, new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
         progress = new ProgressBar(this);
         progress.setContentDescription("載入中");
         int dp = Math.round(36 * getResources().getDisplayMetrics().density);
-        container.addView(progress, new FrameLayout.LayoutParams(dp, dp, Gravity.CENTER));
+        container.addView(progress, 1, new FrameLayout.LayoutParams(dp, dp, Gravity.CENTER));
         busy();
         return web;
     }
@@ -271,7 +283,9 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void busy() {
-        progress.setVisibility(View.VISIBLE);
+        progress.setVisibility(connection == null ? View.VISIBLE : View.INVISIBLE);
+        container.removeCallbacks(slowEntry);
+        if (connection == null) container.postDelayed(slowEntry, 3_000);
         container.removeCallbacks(timeout);
         container.postDelayed(timeout, 35_000);
     }
@@ -292,30 +306,46 @@ public final class MainActivity extends ComponentActivity {
         return retry.appendQueryParameter("next", next).build().toString();
     }
 
-    private void ready(WebView view, int request, int tries) {
-        if (view != web || request != navigation) return;
-        view.evaluateJavascript(WORKSPACE,
-                result -> {
-                    if (view != web || request != navigation) return;
-                    if ("true".equals(result)) {
-                        if (mounted == request) return;
-                        attempts = 0;
-                        mounted = request;
-                        prefs.edit().putBoolean("entered", true).apply();
-                        workspace = true;
-                        retry = HOME;
-                        studio.attach(view);
-                        reveal(view);
-                    } else if (tries > 0) {
-                        container.postDelayed(() -> ready(view, request, tries - 1), 200);
-                    } else {
-                        unavailable(true);
-                    }
-                });
+    private boolean probing(WebView view, int request, boolean early) {
+        return view == web && request == navigation && request != failedNavigation && request != mounted
+                && (!early || request != finished && workspacePage(Uri.parse(String.valueOf(view.getUrl()))));
+    }
+
+    private void ready(WebView view, int request, int tries, boolean early) {
+        if (!probing(view, request, early)) return;
+        view.evaluateJavascript(WORKSPACE, result -> {
+            if (!probing(view, request, early)) return;
+            if ("true".equals(result)) {
+                mounted = request;
+                acceptDocument(view, true);
+                prefs.edit().putBoolean("entered", true).apply();
+                workspace = true;
+                retry = HOME;
+                studio.attach(view);
+                reveal(view);
+            } else if (tries > 0) {
+                container.postDelayed(() -> ready(view, request, tries - 1, early), 200);
+            } else if (!early) {
+                unavailable(pendingEntry, 0);
+            }
+        });
+    }
+
+    private void acceptDocument(WebView view, boolean entered) {
+        if (resetHistory || entered && !workspace) {
+            view.clearHistory();
+            resetHistory = false;
+        }
+        CookieManager.getInstance().flush();
     }
 
     private void reveal(WebView view) {
+        recovery.reset();
+        pendingEntry = false;
         container.removeCallbacks(timeout);
+        container.removeCallbacks(slowEntry);
+        if (connection != null) container.removeView(connection);
+        connection = null;
         progress.setVisibility(View.GONE);
         view.animate().alpha(1).setDuration(220).start();
     }
@@ -325,7 +355,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     static boolean transientHttp(int status) {
-        return status == 500 || status == 502 || status == 503 || status == 504;
+        return status == 408 || status == 500 || status == 502 || status == 503 || status == 504;
     }
 
     static boolean transientNetwork(int code) {
@@ -334,25 +364,31 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void pageFailure(WebView view, WebResourceRequest request, boolean denied,
-                             boolean temporary, boolean retryable) {
+                             boolean temporary, long minimumDelay) {
         if (view != web || !request.isForMainFrame()) return;
         int generation = navigation;
         Uri dest = request.getUrl();
         boolean get = "GET".equals(request.getMethod());
-        boolean safeEntry = get && (workspacePage(dest) || retryEntry(dest.toString()));
+        boolean safeEntry = get && (pendingEntry && retryEntry(dest.toString())
+                || mounted == generation && workspacePage(dest) && HOME.equals(retry));
         Runnable fail = () -> {
             if (view != web || generation != navigation) return;
             if (denied) showError(true);
-            else unavailable(safeEntry && retryable);
+            else unavailable(safeEntry && temporary, minimumDelay);
         };
         // WebView can report a main-frame 503 after pushState, while the original
         // document and all three tabs are healthy. A new document always gets a
         // new generation in onPageStarted. Never suppress an access decision.
         if (get && temporary && mounted == generation && workspacePage(dest)
                 && workspacePage(Uri.parse(String.valueOf(view.getUrl())))) {
-            view.evaluateJavascript("document.readyState==='complete' && " + WORKSPACE,
+            view.evaluateJavascript(WORKSPACE,
                     alive -> { if (!"true".equals(alive)) fail.run(); });
-        } else container.post(fail);
+        } else {
+            // An error document also receives onPageFinished. Do not reveal it
+            // or let that callback reset a running retry sequence.
+            failedNavigation = generation;
+            container.post(fail);
+        }
     }
 
     private final class Pages extends WebViewClient {
@@ -374,7 +410,12 @@ public final class MainActivity extends ComponentActivity {
                     return true;
                 }
                 if (login(path) || path.startsWith("/transcomic/") || "/transcomic".equals(path)
-                        || path.startsWith("/account/") || path.startsWith("/__/auth/")) return false;
+                        || path.startsWith("/account/") || path.startsWith("/__/auth/")) {
+                    if (!request.isRedirect()) {
+                        pendingEntry = "GET".equals(request.getMethod()) && retryEntry(dest.toString());
+                    }
+                    return false;
+                }
                 if ("/translate/".equals(path) && !request.hasGesture()) {
                     int generation = navigation;
                     container.post(() -> { if (view == web && generation == navigation) showError(true); });
@@ -398,6 +439,7 @@ public final class MainActivity extends ComponentActivity {
             container.setKeepScreenOn(false);
             navigation++;
             Uri uri = Uri.parse(url);
+            pendingEntry &= retryEntry(url);
             if (!internal(uri)) {
                 view.stopLoading();
                 return;
@@ -417,24 +459,29 @@ public final class MainActivity extends ComponentActivity {
             busy();
         }
 
+        @Override public void onPageCommitVisible(WebView view, String url) {
+            // Cover images may still be loading. A committed app shell can be
+            // shown now, but only the normal finish path may declare a failure.
+            if (view != web || committed == navigation || !workspacePage(Uri.parse(url))) return;
+            committed = navigation;
+            ready(view, navigation, 24, true);
+        }
+
         @Override public void onPageFinished(WebView view, String url) {
-            if (view != web || !url.equals(view.getUrl())) return;
+            if (view != web || failedNavigation == navigation || !url.equals(view.getUrl())) return;
             Uri uri = Uri.parse(url);
             if (!internal(uri)) return;
             if (mounted == navigation && workspacePage(uri)) return;
             String path = uri.getPath();
             if ("/hermes-auth/mobile-handoff/consume".equals(path)) return;
-            boolean entered = path.startsWith("/transcomic/");
-            if (resetHistory || entered && !workspace) {
-                view.clearHistory();
-                resetHistory = false;
-            }
-            CookieManager.getInstance().flush();
-            if (entered) {
+            if (path.startsWith("/transcomic/")) {
+                if (finished == navigation) return;
+                finished = navigation;
                 retry = HOME;
-                ready(view, navigation, 24);
+                ready(view, navigation, 24, false);
                 return;
             }
+            acceptDocument(view, false);
             if (login(path)) {
                 // Google and passkeys use a browser-owned authentication session.
                 view.evaluateJavascript("""
@@ -493,18 +540,22 @@ public final class MainActivity extends ComponentActivity {
             if (view != web || !request.isForMainFrame()) return;
             int status = response.getStatusCode();
             boolean reader = internal(request.getUrl()) && request.getUrl().getPath().startsWith("/transcomic/");
-            boolean wait = response.getResponseHeaders() != null && response.getResponseHeaders().keySet()
-                    .stream().anyMatch("Retry-After"::equalsIgnoreCase);
-            pageFailure(view, request, status == 403 && reader, transientHttp(status), transientHttp(status) && !wait);
+            var headers = response.getResponseHeaders();
+            long minimumDelay = EntryRecovery.retryAfter(EntryRecovery.header(headers, "Retry-After"),
+                    System.currentTimeMillis());
+            boolean challenge = "challenge".equalsIgnoreCase(EntryRecovery.header(headers, "CF-Mitigated"))
+                    || EntryRecovery.header(headers, "WWW-Authenticate") != null;
+            boolean temporary = !challenge && (transientHttp(status) || status == 429 && minimumDelay >= 0);
+            pageFailure(view, request, status == 403 && reader, temporary, minimumDelay);
         }
 
         @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError failure) {
             boolean temporary = transientNetwork(failure.getErrorCode());
-            pageFailure(view, request, false, temporary, temporary);
+            pageFailure(view, request, false, temporary, 0);
         }
 
         @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
-            if (view == web) showError(false);
+            if (view == web) unavailable(pendingEntry || mounted == navigation && workspace, 0);
             return true;
         }
     }
@@ -512,10 +563,12 @@ public final class MainActivity extends ComponentActivity {
     @Override protected void onResume() {
         super.onResume();
         if (web != null) web.onResume();
+        recovery.resume();
         updates.onResume();
     }
 
     @Override protected void onPause() {
+        recovery.pause();
         updates.onPause();
         if (web != null) web.onPause();
         super.onPause();

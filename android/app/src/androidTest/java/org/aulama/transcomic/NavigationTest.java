@@ -1,22 +1,38 @@
 package org.aulama.transcomic;
 
+import android.content.SharedPreferences;
 import android.net.Uri;
+import android.os.SystemClock;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.TextView;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import androidx.lifecycle.Lifecycle;
 import androidx.test.core.app.ActivityScenario;
+import androidx.test.platform.app.InstrumentationRegistry;
+import androidx.test.runner.lifecycle.ActivityLifecycleCallback;
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry;
+import androidx.test.runner.lifecycle.Stage;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 
+import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
+import java.io.ByteArrayInputStream;
+import java.lang.reflect.Field;
 import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
@@ -33,21 +49,70 @@ public final class NavigationTest {
             </script>
             """;
     private WebView web;
+    private SharedPreferences preferences;
+    private boolean entered;
+
+    // Keep these tests local, including the unrelated automatic update poll.
+    private final ActivityLifecycleCallback localOnly = (activity, stage) -> {
+        if (!(activity instanceof MainActivity) || stage != Stage.CREATED) return;
+        try {
+            Field updates = MainActivity.class.getDeclaredField("updates");
+            updates.setAccessible(true);
+            Field check = UpdateManager.class.getDeclaredField("nextCheck");
+            check.setAccessible(true);
+            check.setLong(updates.get(activity), SystemClock.elapsedRealtime() + TimeUnit.HOURS.toMillis(1));
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+    };
+
+    @Before public void isolateEntry() {
+        var instrumentation = InstrumentationRegistry.getInstrumentation();
+        preferences = instrumentation.getTargetContext().getSharedPreferences("entry", 0);
+        entered = preferences.getBoolean("entered", false);
+        preferences.edit().remove("entered").apply();
+        instrumentation.runOnMainSync(() ->
+                ActivityLifecycleMonitorRegistry.getInstance().addLifecycleCallback(localOnly));
+    }
+
+    @After public void restoreEntry() {
+        InstrumentationRegistry.getInstrumentation().runOnMainSync(() ->
+                ActivityLifecycleMonitorRegistry.getInstance().removeLifecycleCallback(localOnly));
+        if (entered) preferences.edit().putBoolean("entered", true).apply();
+        else preferences.edit().remove("entered").apply();
+    }
 
     private static WebResourceRequest request(String url, boolean main) {
+        return request(url, main, "GET");
+    }
+
+    private static WebResourceRequest request(String url, boolean main, String method) {
         return new WebResourceRequest() {
             @Override public Uri getUrl() { return Uri.parse(url); }
             @Override public boolean isForMainFrame() { return main; }
             @Override public boolean isRedirect() { return false; }
             @Override public boolean hasGesture() { return false; }
-            @Override public String getMethod() { return "GET"; }
+            @Override public String getMethod() { return method; }
             @Override public Map<String,String> getRequestHeaders() { return Collections.emptyMap(); }
         };
     }
 
     private void http(String url, int code, boolean main) {
-        web.getWebViewClient().onReceivedHttpError(web, request(url, main),
-                new WebResourceResponse("text/plain", "utf-8", code, "Test", Collections.emptyMap(), null));
+        http(request(url, main), code, Collections.emptyMap());
+    }
+
+    private void http(WebResourceRequest request, int code, Map<String, String> headers) {
+        web.getWebViewClient().onReceivedHttpError(web, request,
+                new WebResourceResponse("text/plain", "utf-8", code, "Test", headers, null));
+    }
+
+    private static View text(View view, String label) {
+        if (view instanceof TextView && label.contentEquals(((TextView) view).getText())) return view;
+        if (view instanceof ViewGroup group) for (int i = 0; i < group.getChildCount(); i++) {
+            View found = text(group.getChildAt(i), label);
+            if (found != null) return found;
+        }
+        return null;
     }
 
     private void waitFor(ActivityScenario<MainActivity> activity, BooleanSupplier condition) throws Exception {
@@ -105,6 +170,150 @@ public final class NavigationTest {
                 http(HOME, 503, true);
             });
             waitFor(activity, () -> !web.isAttachedToWindow());
+        }
+    }
+
+    @Test public void slowLoginCanBeCancelledAndNeverCoversTheLoadedForm() throws Exception {
+        String login = entry(false, false, null).toString();
+        try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+            activity.onActivity(a -> web = a.prepareWeb(login));
+            waitFor(activity, () -> text(web.getRootView(), "正在連接 Aulama ID…") != null);
+            activity.onActivity(a -> {
+                View root = web.getRootView();
+                assertTrue(text(root, "返回").performClick());
+                assertFalse(web.isAttachedToWindow());
+                assertNotNull(text(root, "使用 Aulama ID 登入"));
+                web = a.prepareWeb(login);
+                web.loadDataWithBaseURL(login, "<form></form>", "text/html", "utf-8", login);
+            });
+            waitFor(activity, () -> web.getAlpha() == 1);
+            Thread.sleep(3_100);
+            activity.onActivity(a -> assertNull(text(web.getRootView(), "正在連接 Aulama ID…")));
+        }
+    }
+
+    @Test public void neverReplaysSubmissionsChallengesOrHandoffs() throws Exception {
+        try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+            for (String kind : new String[]{"submit", "challenge", "handoff", "switch", "denied", "auth"}) {
+                String url = switch (kind) {
+                    case "handoff" -> ORIGIN + "/hermes-auth/mobile-handoff/consume?code=unused";
+                    case "switch" -> entry(false, true, null).toString();
+                    default -> HOME;
+                };
+                int code = kind.equals("denied") ? 403 : kind.equals("auth") ? 401 : 503;
+                Map<String, String> headers = kind.equals("challenge")
+                        ? Collections.singletonMap("cf-mitigated", "challenge") : Collections.emptyMap();
+                activity.onActivity(a -> {
+                    web = a.prepareWeb(url);
+                    http(request(url, true, kind.equals("submit") ? "POST" : "GET"), code, headers);
+                });
+                waitFor(activity, () -> !web.isAttachedToWindow());
+                activity.onActivity(a -> {
+                    View root = a.getWindow().getDecorView();
+                    assertNull(kind, text(root, "正在重新連線…"));
+                    assertNotNull(kind, text(root, kind.equals("denied") ? "此帳戶未獲授權" : "暫時無法連線"));
+                });
+            }
+        }
+    }
+
+    @Test public void retriesPastTwoFailuresInForegroundOnlyAndRestoresTheReader() throws Exception {
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicLong firstRetry = new AtomicLong();
+        String seconds = InstrumentationRegistry.getArguments().getString("entryRetryAfter", "3");
+        long minimum = TimeUnit.SECONDS.toMillis(Long.parseLong(seconds));
+        CountDownLatch recovered = new CountDownLatch(1);
+        try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+            activity.onActivity(a -> {
+                web = a.prepareWeb(HOME);
+                long start = SystemClock.elapsedRealtime();
+                a.loadEntry = (next, url) -> {
+                    firstRetry.compareAndSet(0, SystemClock.elapsedRealtime() - start);
+                    assertEquals(HOME, url);
+                    web = next;
+                    if (attempts.incrementAndGet() < 3) http(HOME, 503, true);
+                    else {
+                        next.loadDataWithBaseURL(HOME, SHELL, "text/html", "utf-8", HOME);
+                        recovered.countDown();
+                    }
+                };
+                http(request(HOME, true), 503, Collections.singletonMap("retry-after", seconds));
+            });
+            waitFor(activity, () -> !web.isAttachedToWindow());
+            activity.moveToState(Lifecycle.State.CREATED);
+            Thread.sleep(3_300);
+            assertEquals(0, attempts.get());
+            activity.moveToState(Lifecycle.State.RESUMED);
+            assertTrue(recovered.await(minimum + 45_000, TimeUnit.MILLISECONDS));
+            assertTrue("Retry-After shortened", firstRetry.get() >= minimum);
+            waitFor(activity, () -> web.isAttachedToWindow() && web.getAlpha() == 1);
+            activity.onActivity(a -> assertNull(text(web.getRootView(), "正在重新連線…")));
+            assertEquals(3, attempts.get());
+        }
+    }
+
+    @Test public void mountedWorkspaceIsVisibleBeforeSlowCoverFinishes() throws Exception {
+        CountDownLatch requested = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean finished = new AtomicBoolean();
+        try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+            activity.onActivity(a -> {
+                web = a.prepareWeb(HOME);
+                WebViewClient pages = web.getWebViewClient();
+                web.setWebViewClient(new WebViewClient() {
+                    @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                        if (request.isForMainFrame()) return null;
+                        return new WebResourceResponse("image/png", null, new ByteArrayInputStream(new byte[0]) {
+                            @Override public int read(byte[] b, int off, int length) {
+                                requested.countDown();
+                                try {
+                                    release.await(30, TimeUnit.SECONDS);
+                                } catch (InterruptedException cancelled) {
+                                    Thread.currentThread().interrupt();
+                                }
+                                return -1;
+                            }
+                        });
+                    }
+                    @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap icon) {
+                        pages.onPageStarted(view, url, icon);
+                    }
+                    @Override public void onPageCommitVisible(WebView view, String url) {
+                        pages.onPageCommitVisible(view, url);
+                    }
+                    @Override public void onPageFinished(WebView view, String url) {
+                        finished.set(true);
+                        pages.onPageFinished(view, url);
+                    }
+                    @Override public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                                               WebResourceResponse response) {
+                        pages.onReceivedHttpError(view, request, response);
+                    }
+                });
+                web.loadDataWithBaseURL(HOME, SHELL + "<p>漫畫書庫</p><img src='/transcomic/slow-cover.png'>",
+                        "text/html", "utf-8", HOME);
+            });
+            try {
+                assertTrue(requested.await(15, TimeUnit.SECONDS));
+                waitFor(activity, () -> web.getAlpha() == 1 && web.isAttachedToWindow());
+                assertFalse("the cover was still pending", finished.get());
+                activity.onActivity(a -> http(HOME + "?view=library", 503, true));
+                script(activity, "document.readyState");
+                activity.onActivity(a -> assertTrue(web.isAttachedToWindow()));
+            } finally {
+                release.countDown();
+            }
+            waitFor(activity, finished::get);
+            activity.onActivity(a -> assertEquals(1f, web.getAlpha(), 0f));
+        }
+    }
+
+    @Test public void retryAfterAcceptsDeltaAndHttpDateWithoutTreatingMalformedHeadersAsPermanent() {
+        assertEquals(31_000, EntryRecovery.retryAfter(" 31 ", 0));
+        assertEquals(60_000, EntryRecovery.retryAfter("Thu, 1 Jan 1970 00:01:05 GMT", 5_000));
+        assertEquals(0, EntryRecovery.retryAfter("Thu, 01 Jan 1970 00:01:05 GMT", 75_000));
+        for (String invalid : new String[]{"", null, "-2", "invalid", "1.5"}) {
+            assertEquals(-1, EntryRecovery.retryAfter(invalid, 0));
         }
     }
 
