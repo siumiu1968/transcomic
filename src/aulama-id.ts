@@ -1,4 +1,4 @@
-import { accountReturnPath, clearAccount } from './api'
+import { accountReturnPath, clearAccount, recoveryDelay, retryDeadline, temporaryResponse } from './api'
 
 // Both web clients use the Aulama ID session. Only the server grants access.
 export interface AulamaUser {
@@ -136,16 +136,34 @@ export const AulamaID = (() => {
     let channel: BroadcastChannel | undefined
     let delayed: number | undefined
     let lastCheck = 0
+    let failures=0,notBefore=0
+    let recovery:ReturnType<typeof setTimeout>|undefined
+    const resume=()=>{
+      if(leaving||document.hidden)return
+      if(navigator.onLine===false){recovery=setTimeout(resume,8000);return}
+      void check()
+    }
     async function check() {
       if (leaving) return
+      clearTimeout(recovery)
+      if(notBefore>Date.now()){
+        recovery=setTimeout(resume,Math.min(notBefore-Date.now(),2_147_483_647))
+        return
+      }
       pending?.abort()
       const request = pending = new AbortController()
       const timer = setTimeout(() => request.abort(), 10000)
+      let retry=true
       try {
         const response = await fetch('/hermes-auth/me', {
           credentials:'same-origin', redirect:'error', cache:'no-store',
           headers:{Accept:'application/json'}, signal:request.signal,
         })
+        if(request!==pending||leaving)return
+        const until=retryDeadline(response.headers.get('Retry-After'))
+        if(response.headers.get('cf-mitigated')==='challenge'){retry=false;return}
+        retry=temporaryResponse(response.status,until)||response.ok
+        if(retry&&!response.ok)notBefore=until
         const result = await response.json().catch(() => null)
         if (request.signal.aborted || leaving) return
         if (response.status === 401 || response.status === 403 ||
@@ -156,6 +174,8 @@ export const AulamaID = (() => {
         }
         const me = response.ok && profile(result)
         if (me) {
+          retry=false
+          failures=notBefore=0
           lastCheck = Date.now()
           update(me)
           if (!avatar(me, location.origin)) {
@@ -168,7 +188,11 @@ export const AulamaID = (() => {
           }
         }
       } catch { /* A temporary network error is not a sign-out. */ }
-      finally { clearTimeout(timer) }
+      finally {
+        clearTimeout(timer)
+        if(retry&&pending===request&&!leaving&&!document.hidden)
+          recovery=setTimeout(resume,recoveryDelay(failures++))
+      }
     }
     const focus = () => {
       if (!document.hidden && Date.now() - lastCheck > 1000) void check()
@@ -205,7 +229,10 @@ export const AulamaID = (() => {
     window.addEventListener('aulama:check-session', check)
     void check()
     return () => {
-      pending?.abort()
+      const request=pending
+      pending=undefined
+      request?.abort()
+      clearTimeout(recovery)
       window.clearInterval(timer)
       window.clearTimeout(delayed)
       window.removeEventListener('storage', sync)

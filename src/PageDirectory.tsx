@@ -1,6 +1,7 @@
 import {useEffect, useRef, useState} from 'react'
 import {Check, ChevronsLeft, ChevronsRight} from 'lucide-react'
-import {api} from './api'
+import {AccessCheckError, api, ConnectionError} from './api'
+import {useAutoRecover} from './useReconnect'
 import {Dialog, IconButton} from './Shared'
 import type {ReaderPage} from './types'
 
@@ -15,6 +16,9 @@ interface Props {
 export function PageDirectory({id,pages,current,jump,close}:Props) {
   const [page,setPage]=useState(String(current+1))
   const grid=useRef<HTMLDivElement>(null)
+  const retry=useRef(()=>{})
+  const [failure,setFailure]=useState<ConnectionError>()
+  useAutoRecover(failure,()=>retry.current(),false)
   useEffect(()=>{
     const list=grid.current!
     const selected=list.querySelector('[aria-current="page"]')
@@ -24,38 +28,53 @@ export function PageDirectory({id,pages,current,jump,close}:Props) {
     }
     const controller=new AbortController()
     const pending=new Set<HTMLImageElement>()
-    let loading=false
-    // One authenticated request per visible group, even on a high-density screen.
+    let active:{images:HTMLImageElement[];request:AbortController}|undefined
+    let paused=false
+    const defer=(error:ConnectionError)=>{paused=true;setFailure(error)}
+    // Leave intersecting images under observation until a definitive reply.
+    // Scrolling during backoff changes the next batch without starting another one.
     const load=async()=>{
-      if(loading)return
-      loading=true
-      try{
-        while(pending.size&&!controller.signal.aborted){
-          const batch=Array.from(pending).slice(0,20)
-          const pages=batch.map(img=>img.dataset.page).join(',')
-          batch.forEach(img=>{pending.delete(img);lazy.unobserve(img)})
+      if(active||paused)return
+      while(pending.size&&!controller.signal.aborted){
+        if(document.hidden||navigator.onLine===false){defer(new ConnectionError());return}
+        const batch=Array.from(pending).slice(0,20)
+        const pages=batch.map(img=>img.dataset.page).join(',')
+        const request=new AbortController()
+        active={images:batch,request}
+        try{
           const result=await api<{images:Record<string,string>}>('/chapters/'+id+'/previews?pages='+pages,
-            {signal:controller.signal}).catch(()=>undefined)
-          if(controller.signal.aborted)return
+            {signal:request.signal})
+          if(request.signal.aborted)continue
           for(const img of batch){
-            const data=result?.images[img.dataset.page!]
             // Keep the slot even when a thumbnail is missing. Collapsing it
             // moves a different page under the finger during a tap.
+            const data=result.images?.[img.dataset.page!]
             if(data)img.src='data:image/webp;base64,'+data
           }
-        }
-      }finally{loading=false}
+        }catch(error){
+          if(request.signal.aborted)continue
+          if(error instanceof ConnectionError){defer(error);return}
+          if(error instanceof AccessCheckError){lazy.disconnect();pending.clear();return}
+        }finally{active=undefined}
+        setFailure(undefined)
+        batch.forEach(img=>{pending.delete(img);lazy.unobserve(img)})
+      }
     }
+    retry.current=()=>{paused=false;void load()}
+    const suspend=()=>{if(document.hidden||navigator.onLine===false)active?.request.abort()}
+    window.addEventListener('offline',suspend,{signal:controller.signal})
+    document.addEventListener('visibilitychange',suspend,{signal:controller.signal})
     const lazy=new IntersectionObserver(items=>{
       for(const item of items){
         const image=item.target as HTMLImageElement
         if(item.isIntersecting)pending.add(image)
         else pending.delete(image)
       }
+      if(active&&active.images.every(img=>!pending.has(img)))active.request.abort()
       void load()
     },{root:list,rootMargin:'64px'})
     list.querySelectorAll('img[data-page]').forEach(img=>lazy.observe(img))
-    return()=>{controller.abort();lazy.disconnect()}
+    return()=>{controller.abort();active?.request.abort();lazy.disconnect()}
   },[id])
   const valid=/^\d+$/u.test(page)&&Number(page)>=1&&Number(page)<=pages.length
   return <Dialog title="跳到指定頁" className="reader-directory" close={close}>

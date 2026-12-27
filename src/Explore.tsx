@@ -1,32 +1,57 @@
 import { filterKey, parseFilters, type Filters } from '../server/filters'
 import { SearchFilters } from './SearchFilters'
 import { GlassSelect } from './GlassSelect'
-import { useEffect, useState } from 'react'
+import { Component, useEffect, useRef, useState, type RefObject } from 'react'
 import { Fold } from './Fold'
 import { BookOpen, ChevronRight, ListFilter, Search } from 'lucide-react'
-import { api, ConnectionError, errorText, resumeMarks, searchParams } from './api'
-import { useReconnect } from './useReconnect'
+import { AccessCheckError, api, ConnectionError, errorText, resumeMarks, searchParams } from './api'
+import { useAutoRecover } from './useReconnect'
 import { Back, Card, Cover, Loading, Message, Pager, SearchBox, Shelf } from './Shared'
-import type { Feed, Go, Results, Route, Series } from './types'
+import type { Feed, Go, Mark, Results, Route, Series } from './types'
 import art from './reading.webp'
 
 const shelves = { trending:'人氣漫畫', updates:'最近更新', newTitles:'新上架' } as const
 const sections = Object.keys(shelves) as (keyof typeof shelves)[]
 let lastFeed: Feed | undefined
 let lastSearch: { key: string; data: Results } | undefined
+// Remember the original deadline if a tab is left and reopened during a cooldown.
+const pendingRefresh=new WeakMap<Feed|Results,ConnectionError>()
 function cacheDate(when?:number) {
   return when ? new Date(when).toLocaleDateString('zh-HK', {month:'short',day:'numeric'}) : ''
 }
-function Continue({go,origin,library}:{go:Go;origin:Route;library:Series[]}) {
-  const marks=resumeMarks(library).slice(0,3)
-  if (!marks.length) return null
-  return <section className="shelf"><header className="section-head"><h2>繼續閱讀</h2></header>
-    <div className="resume">{marks.map(m=><button key={m.hid} onClick={()=>go({...origin,book:m.hid,read:m.id})}>
-      <Cover title={m.title} url={m.cover}/><span className="resume-info"><b>{m.title}</b>
-      <span>第 {m.number} 話{m.total>0 && ' · '+m.page+' / '+m.total+' 頁'}</span>{m.total>0 && <progress value={m.page} max={m.total}/>} </span><ChevronRight/></button>)}</div>
-  </section>
+type ContinueProps={go:Go;origin:Route;marks:Mark[];splash?:RefObject<HTMLElement|null>}
+type Anchor={rail:Element;top:number}
+class Continue extends Component<ContinueProps,unknown,Anchor|null> {
+  // A slow library can insert this row after the reader has scrolled into the catalogue.
+  getSnapshotBeforeUpdate(prev:ContinueProps) {
+    const splash=this.props.splash?.current
+    if(!splash||prev.marks.length===this.props.marks.length||scrollY<=0)return null
+    // Never scroll a visible search field or open filter form out of reach.
+    const form=splash.parentElement?.querySelector('.filter-fold:not([hidden])')??splash.querySelector('.searchbox')
+    if(form&&form.getBoundingClientRect().bottom>0)return null
+    const rail=splash.parentElement?.querySelector('.carousel')
+    if(!rail)return null
+    const top=rail.getBoundingClientRect().top
+    return top<innerHeight?{rail,top}:null
+  }
+  componentDidUpdate(_prev:ContinueProps,_state:unknown,anchor:Anchor|null) {
+    if(!anchor?.rail.isConnected)return
+    // Chromium may already have anchored the visible card during layout.
+    const delta=anchor.rail.getBoundingClientRect().top-anchor.top
+    if(Math.abs(delta)>.5)window.scrollBy({top:delta,behavior:'instant'})
+  }
+  render(){
+    const {go,origin,marks}=this.props
+    if(!marks.length)return null
+    return <section className="shelf"><header className="section-head"><h2>繼續閱讀</h2></header>
+      <div className="resume">{marks.map(m=><button key={m.hid} onClick={()=>go({...origin,book:m.hid,read:m.id})}>
+        <Cover title={m.title} url={m.cover}/><span className="resume-info"><b>{m.title}</b>
+        <span>第 {m.number} 話{m.total>0 && ' · '+m.page+' / '+m.total+' 頁'}</span>{m.total>0 && <progress value={m.page} max={m.total}/>} </span><ChevronRight/></button>)}</div>
+    </section>
+  }
 }
 export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]}) {
+  const splash=useRef<HTMLElement>(null)
   const [feed,setFeed] = useState<Feed | undefined>(lastFeed)
   const {q='',page=1,shelf,filters={}} = route
   const filterParams=filterKey(filters)
@@ -37,11 +62,12 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
   const [draft,setDraft]=useState<Filters>(filters)
   const [invalid,setInvalid]=useState('')
   const [results,setResults] = useState<Results | undefined>(()=>lastSearch?.key===searchKey ? lastSearch.data : undefined)
-  const [error,setError] = useState<unknown>()
-  const [retry,setRetry] = useState(0)
+  const offline=searching?results:feed
+  const [error,setError] = useState<unknown>(()=>offline&&pendingRefresh.get(offline))
+  const [retry,setRetry] = useState<{automatic:boolean}>()
   const [loading,setLoading] = useState(false)
   const key = sections.find(k=>k===shelf)
-  useReconnect(error instanceof ConnectionError,()=>setRetry(n=>n+1))
+  useAutoRecover(error,()=>setRetry({automatic:true}),loading)
   const open=(hid:string)=>go({...route,book:hid})
   const submit=(text:string,options:Filters=draft)=>{
     const match = text.match(/^(?:https?:\/\/)?(?:www\.)?comix\.(?:ws|to|li|st)\/title\/([a-z0-9]{2,24})(?:-|\/|\?|#|$)/i)
@@ -73,35 +99,56 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
   const searchBox=(compact=false)=><SearchBox q={text} setQ={setText} compact={compact} submit={submit}
     allowEmpty={expanded||searching||Object.keys(draft).length>0}/>
   useEffect(()=>{
+    const saved=searching?(lastSearch?.key===searchKey?lastSearch.data:undefined):lastFeed
+    if(!retry&&saved&&pendingRefresh.has(saved))return
     if (!searching && !retry && lastFeed && (!lastFeed.cached && Date.now()-lastFeed.updated<600_000)) return
     const c=new AbortController()
     queueMicrotask(()=>{if(!c.signal.aborted){setError('');setLoading(true)}})
     const url=searching ? '/search?'+searchKey : '/discover?view=explore'
     const display=(data:Results|Feed)=>{
       if(c.signal.aborted)return
+      const seconds=data.retryAfter
+      if(data.cached&&seconds&&Number.isSafeInteger(seconds)&&seconds>0){
+        const failure=new ConnectionError(undefined,Date.now()+seconds*1000)
+        pendingRefresh.set(data,failure)
+        setError(failure)
+      }
       if ('items' in data) {
         lastSearch={key:searchKey,data}
         setResults(data)
       } else {lastFeed=data;setFeed(data)}
     }
     const load=async()=>{
-      const first=await api<(Results|Feed)&{stale?:boolean}>(url+(retry?'&refresh=1':'&snapshot=1'),{signal:c.signal})
+      // Automatic retries bypass the stale snapshot but reuse any fresh source pages.
+      const mode=!retry?'&snapshot=1':retry.automatic?'&recover=1':'&refresh=1'
+      const first=await api<(Results|Feed)&{stale?:boolean}>(url+mode,{signal:c.signal})
       display(first)
-      if(first.stale && !c.signal.aborted) {
+      if(first.stale && !first.cached && !c.signal.aborted) {
         try {
           const updated=await api<Results|Feed>(url,{signal:c.signal})
           display(updated)
-        } catch { display({...first,cached:true}) }
+        } catch(e) {
+          if(e instanceof AccessCheckError)throw e
+          display({...first,cached:true})
+          if(e instanceof ConnectionError)throw e
+        }
       }
     }
-    void load().catch(e=>{if(!c.signal.aborted)setError(e)}).finally(()=>{if(!c.signal.aborted)setLoading(false)})
+    void load().catch(e=>{
+      if(c.signal.aborted)return
+      if(e instanceof AccessCheckError){
+        lastFeed=lastSearch=undefined
+        setFeed(undefined)
+        setResults(undefined)
+      }
+      setError(e)
+    }).finally(()=>{if(!c.signal.aborted)setLoading(false)})
     return ()=>c.abort()
   },[searching,searchKey,retry])
-  const reload = ()=>setRetry(n=>n+1)
-  const offline=searching?results:feed
+  const reload = ()=>setRetry({automatic:false})
   return <>
     {searching||key ? <div className="search-head"><Back go={()=>go({area:'explore'})} label="探索"/>{searchBox(true)}{filterButton}</div> :
-      <section className="splash">
+      <section ref={splash} className="splash">
         <img src={art} className="splash-art" alt="" fetchPriority="high"/>
         <div className="splash-content"><h1>今日想睇咩？</h1>
           {searchBox()}
@@ -112,9 +159,9 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
       <SearchFilters value={draft} labels={results?.labels} change={patch=>{setDraft(prev=>({...prev,...patch}));setInvalid('')}}
         keyword={text.trim()} apply={()=>submit(text.trim())} reset={reset} error={invalid}/>
     </Fold>
-    {!searching && !key && <Continue library={library} origin={route} go={go}/>}
-    {offline?.cached && !error && <div className="saved-note" role="status"><span>只顯示已儲存的{searching?'搜尋結果':'書目'}{cacheDate(offline.updated)?' · '+cacheDate(offline.updated):''}</span><button disabled={loading} onClick={reload}>{loading?'更新中…':'重新連接'}</button></div>}
-    {!!error && <Message retry={reload}>{errorText(error)}</Message>}
+    {!searching && !key && <Continue marks={resumeMarks(library).slice(0,3)} splash={splash} origin={route} go={go}/>}
+    {offline?.cached && (!error||error instanceof ConnectionError) && <div className="saved-note" role="status"><span>只顯示已儲存的{searching?'搜尋結果':'書目'}{cacheDate(offline.updated)?' · '+cacheDate(offline.updated):''}</span><button disabled={loading} onClick={reload}>{loading?'更新中…':'重新連接'}</button></div>}
+    {!!error && !(offline?.cached&&error instanceof ConnectionError) && <Message retry={reload}>{errorText(error)}</Message>}
     {searching && <h1 className="results-title">{q?'「'+q+'」的搜尋結果':'篩選結果'}
       {results?.meta.total!==undefined&&<small>{results.meta.total.toLocaleString('zh-HK')} 套</small>}</h1>}
     {loading && !offline && <><Loading>{searching?'正在搜尋 Comix…':'正在載入漫畫…'}</Loading><div aria-hidden="true" className="book-grid placeholders">{Array.from({length:6},(_,i)=><span key={i}/>)}</div></>}
@@ -137,6 +184,6 @@ export function Library({library,go,loading,view,change}:{library:Series[];go:Go
     {loading && !library.length ? <Loading/> : !library.length ? <div className="empty"><BookOpen/><h2>書庫還未有漫畫</h2><button className="primary" onClick={()=>go({area:'explore'})}>探索漫畫</button></div> :
       !items.length ? <div className="empty"><h2>書庫沒有符合的漫畫</h2><button className="quiet" onClick={()=>go({area:'explore',q:filter})}>搜尋 Comix</button></div> :
       <div className="book-grid">{items.map(s=><Card item={s} key={s.hid} open={hid=>go({area:'library',book:hid})}/>)}</div>}
-    {!filter && <Continue library={library} origin={{area:'library'}} go={go}/>}
+    {!filter && <Continue marks={resumeMarks(library).slice(0,3)} origin={{area:'library'}} go={go}/>}
   </>
 }

@@ -118,7 +118,8 @@ export interface Status {
   premium: { allowed: boolean; automatic: boolean; remaining?: number | null; editsRemaining?: number | null; model?: string; until?: string }
   source: { blocked: boolean; message?: string }
 }
-export interface Feed { trending: SearchSeries[]; updates: SearchSeries[]; newTitles: SearchSeries[]; updated: number; cached?: boolean }
-export interface Results { labels?: TermLabels; items: SearchSeries[]; meta: { page: number; total?: number; lastPage: number; hasNext: boolean }; cached?: boolean; updated?: number }
+interface CacheStatus { cached?: boolean; retryAfter?: number }
+export interface Feed extends CacheStatus { trending: SearchSeries[]; updates: SearchSeries[]; newTitles: SearchSeries[]; updated: number }
+export interface Results extends CacheStatus { labels?: TermLabels; items: SearchSeries[]; meta: { page: number; total?: number; lastPage: number; hasNext: boolean }; updated?: number }
 export type Route = { area: 'explore' | 'library' | 'jobs'; q?: string; page?: number; filters?: Filters; book?: string; read?: number; shelf?: string; imagePage?: number; startAtEnd?: boolean }
 export type Go = (to: Route, replace?: boolean) => void

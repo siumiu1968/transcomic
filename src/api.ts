@@ -16,7 +16,7 @@ const returnScope='transcomic:return-scope'
 // An empty scope is still loading. A detached page must never accept a late response.
 let activeScope:string|null=''
 let marks:Mark[]=[]
-const unsynced=new Map<string,Mark>()
+const unsynced=new Map<string,{mark:Mark;retryAt:number}>()
 export function clearAccount(){
   activeScope=null
   marks=[]
@@ -61,10 +61,53 @@ export class AccessCheckError extends Error {
 }
 
 export class ConnectionError extends Error {
-  constructor(message='暫時連不上漫畫服務，請檢查網絡後再試。') { super(message) }
+  // A server response can defer retries to the foreground scheduler, even
+  // when it has no explicit deadline. Only transport loss gets quick retries.
+  readonly retryAt?:number
+  constructor(message='暫時連不上漫畫服務，請檢查網絡後再試。',retryAt?:number) {
+    super(message)
+    this.retryAt=retryAt
+  }
+}
+
+export function recoveryDelay(failures:number){
+  return Math.min(60_000,5000*2**Math.min(failures,4))
+}
+
+export function temporaryResponse(status:number,until:number){
+  return [408,500,502,503,504,520,521,522,523,524].includes(status)||(status===429&&until>0)
+}
+
+export function retryDeadline(value:string|null){
+  if(!value)return 0
+  const now=Date.now()
+  const time=/^\d+$/.test(value)?now+Number(value)*1000:Date.parse(value)
+  return Number.isFinite(time)?Math.max(now+1000,time):0
 }
 
 export class ReaderTimeout extends ConnectionError {}
+
+export class UnconfirmedSubmission extends ConnectionError {
+  constructor(){
+    super('未能連接漫畫服務，請先查看翻譯進度，確認是否已提交。')
+  }
+}
+
+class MissingReceipt extends Error {}
+
+function submission(path:string){
+  return /^\/premium\/(?:batch|translate|jobs\/[\w-]+\/retry-page|chapters\/\d+\/corrections)$/.test(path)
+}
+
+function accepted(path:string,value:unknown){
+  if(!value||typeof value!=='object')return false
+  const data=value as Record<string,unknown>
+  if(path.endsWith('/retry-page'))return data.ok===true
+  if(path.endsWith('/corrections'))return Array.isArray(data.jobs)
+  if(!Array.isArray(data.reused))return false
+  if(path==='/premium/translate')return Array.isArray(data.skipped)&&!!data.premium
+  return Array.isArray(data.jobs)&&Array.isArray(data.joined)
+}
 
 export class SourceWait extends Error {
   readonly until:number
@@ -92,15 +135,24 @@ async function request(path:string, init?: RequestInit) {
   if(activeScope===null)throw new AccessCheckError(changedAccount)
   const metadata=/^\/chapters\/\d+\/pages$/.test(path)
   const source=chapterImage(path)
-  if(metadata||source) {
+  const reader=metadata||source
+  const local=path==='/library'||path==='/translation-status'||path==='/reading'||path.includes('?local=1')
+  const timeout=source?24_000:metadata?18_000:local?12_000:
+    path.startsWith('/premium/submissions/')?5000:
+    path==='/premium/translate'||path==='/premium/prepare'||path.endsWith('/result')?120_000:
+    submission(path)?20_000:
+    /^\/(?:jobs(?:\?|\/|$)|library\/|premium\/chapters\/|chapters\/\d+\/previews|search\/suggestions)/.test(path)?15_000:
+    /^\/(?:search\?|discover\?|books\/)/.test(path)?60_000:0
+  if(timeout) {
     const controller=new AbortController()
     const abort=()=>controller.abort()
     init?.signal?.throwIfAborted()
     init?.signal?.addEventListener('abort',abort,{once:true})
-    const timer=setTimeout(abort,source?24_000:18_000)
-    try{return await readResponse(path,{...init,signal:controller.signal},true)}
+    const timer=setTimeout(abort,timeout)
+    try{return await readResponse(path,{...init,signal:controller.signal},reader)}
     catch(e){
       init?.signal?.throwIfAborted()
+      if(controller.signal.aborted&&!reader)throw new ConnectionError('連線逾時。',0)
       if(controller.signal.aborted)throw new ReaderTimeout(source?'圖片載入逾時。':'漫畫頁面載入逾時。')
       throw e
     }finally{
@@ -112,11 +164,7 @@ async function request(path:string, init?: RequestInit) {
 }
 
 async function readResponse(path:string, init:RequestInit|undefined, reader:boolean) {
-  const local=path==='/library'||path==='/translation-status'||path==='/reading'||path.includes('?local=1')
-  const timeout=local?12_000:(path==='/jobs'||path.startsWith('/jobs?'))?15_000:0
-  const signal=timeout&&typeof AbortSignal.any==='function'
-    ?AbortSignal.any([...(init?.signal?[init.signal]:[]),AbortSignal.timeout(timeout)])
-    :init?.signal
+  const signal=init?.signal
   let response:Response
   try{
     response=await fetch(base + path, {
@@ -128,7 +176,7 @@ async function readResponse(path:string, init:RequestInit|undefined, reader:bool
     if(e instanceof TypeError||signal?.aborted)throw new ConnectionError()
     throw e
   }
-  if (response.status === 401 || response.status === 403 || response.redirected) {
+  if (response.status === 401 || response.status === 403 || response.redirected || response.headers.get('cf-mitigated')==='challenge') {
     window.dispatchEvent(new Event('aulama:check-session'))
     // Only Aulama ID can confirm that the shared session has expired.
     throw new AccessCheckError()
@@ -146,38 +194,56 @@ async function readResponse(path:string, init:RequestInit|undefined, reader:bool
     setAccount(response.headers.get('X-Transcomic-Scope')??'',false)
     return blob
   }
-  const wait=response.headers.get('Retry-After')
-  if(reader&&!response.ok&&wait){
-    const until=/^\d+$/.test(wait)?Date.now()+Number(wait)*1000:Date.parse(wait)
-    if(Number.isFinite(until)){
-      const reason=await response.json().catch(()=>null)
-      init?.signal?.throwIfAborted()
-      setAccount(response.headers.get('X-Transcomic-Scope')??'',response.status===409&&reason?.error===changedAccount)
-      throw new SourceWait(typeof reason?.error==='string'&&reason.error||'來源暫時無法提供圖片。',Math.max(Date.now()+1000,until))
-    }
+  const until=retryDeadline(response.headers.get('Retry-After'))
+  const transient=temporaryResponse(response.status,until)
+  if(reader&&transient&&until){
+    const reason=await response.json().catch(()=>null)
+    init?.signal?.throwIfAborted()
+    setAccount(response.headers.get('X-Transcomic-Scope')??'',response.status===409&&reason?.error===changedAccount)
+    throw new SourceWait(typeof reason?.error==='string'&&reason.error||'來源暫時無法提供圖片。',until)
   }
+  const catalogue=!reader&&(init?.method??'GET')==='GET'&&/^\/(?:library|translation-status|jobs|discover|search|books\/[a-z0-9]+|premium\/chapters\/\d+|chapters\/\d+\/previews)(?:\?|$)/.test(path)
   if (!response.headers.get('content-type')?.includes('application/json')) {
     void response.body?.cancel().catch(()=>{})
     const message='未能連接漫畫服務，請稍後再試。'
-    if([500,502,503,504].includes(response.status))throw new ConnectionError(message)
+    if(transient||response.ok&&(reader||catalogue||submission(path)))throw new ConnectionError(message,until||undefined)
     throw new Error(message)
   }
   let body:{error?:string}
   try{body=await response.json()}
   catch{
     init?.signal?.throwIfAborted()
-    if(response.ok)throw new ConnectionError()
+    if(response.ok||transient&&(catalogue||reader||submission(path)))throw new ConnectionError(undefined,until||undefined)
     throw new Error('未能完成操作，請再試。')
   }
   init?.signal?.throwIfAborted()
   // The gateway returns a scope mismatch before adding its normal scope header.
-  setAccount(response.headers.get('X-Transcomic-Scope')??'',response.status===409&&body.error===changedAccount)
+  setAccount(response.headers.get('X-Transcomic-Scope')??'',response.status===409&&body?.error===changedAccount)
+  if(response.status===404&&path.startsWith('/premium/submissions/'))throw new MissingReceipt()
+  if(!body||typeof body!=='object')throw response.ok||transient?new ConnectionError(undefined,until):new Error('回應資料無效。')
   if(!response.ok&&reader){
     const message=body.error??'未能載入漫畫。'
-    if(/驗證|已暫停|拒絕|403|存取權限|次數已達上限/.test(message)||response.status<500)throw new SourceWait(message,0)
+    if(/驗證|已暫停|拒絕|403|存取權限|次數已達上限/.test(message)||!transient)throw new SourceWait(message,0)
     throw new ConnectionError(message)
   }
-  if (!response.ok) throw new Error(body.error ?? '未能完成操作，請再試。')
+  if (!response.ok) {
+    const message=body.error ?? '未能完成操作，請再試。'
+    if(submission(path)&&transient&&response.status!==429&&!/驗證|已暫停|拒絕|權限|未啟用|額度|次數已達上限/.test(message))
+      throw new ConnectionError(message,until)
+    if(transient&&(catalogue||path==='/reading')&&!/驗證|已暫停|拒絕|403|存取權限|未獲授權|已處理/.test(message)&&
+       (until||!message.includes('次數已達上限')))throw new ConnectionError(message,until)
+    throw new Error(message)
+  }
+  if(catalogue){
+    const data=body as Record<string,unknown>
+    if((path==='/library'||path.startsWith('/jobs')||path.startsWith('/search'))&&!Array.isArray(data.items)
+        ||path==='/translation-status'&&typeof (data.premium as {allowed?:unknown}|null)?.allowed!=='boolean'
+        ||path.startsWith('/premium/chapters/')&&!Array.isArray(data.jobs)
+        ||/^\/premium\/chapters\/\d+$/.test(path)&&(!Array.isArray(data.sheets)||!data.premium)
+        ||path.includes('/previews?')&&(!data.images||typeof data.images!=='object')
+        ||path.startsWith('/discover')&&![data.trending,data.updates,data.newTitles].every(Array.isArray))
+      throw new ConnectionError('漫畫資料未完整，正在重新載入。',0)
+  }
   if(path==='/library') {
     const list=(body as {marks?:Mark[]}).marks
     if(Array.isArray(list)){
@@ -192,15 +258,47 @@ async function readResponse(path:string, init:RequestInit|undefined, reader:bool
   return body
 }
 
+async function submitOnce<T>(path:string,init:RequestInit):Promise<T>{
+  const scope=activeScope
+  const id=scope&&globalThis.crypto?.randomUUID?.()
+  try{
+    const result=await request(path,id?{...init,headers:{...init.headers,'X-Transcomic-Request':id}}:init)
+    if(!accepted(path,result))throw new ConnectionError()
+    return result as T
+  }catch(e){
+    init.signal?.throwIfAborted()
+    if(!(e instanceof ConnectionError))throw e
+    // The server may have committed the job before the reply was lost.
+    // Only look up this account's exact receipt, never infer success from
+    // similar chapters or repeat the paid operation.
+    for(let attempt=0;id&&scope===activeScope&&(e.retryAt??0)<=Date.now()&&attempt<2;attempt++){
+      if(attempt)await waitForRetry(900,init.signal)
+      if(scope!==activeScope||globalThis.navigator?.onLine===false||globalThis.document?.hidden)break
+      try{
+        const receipt=await request('/premium/submissions/'+id,{signal:init.signal,cache:'no-store'})
+        if(accepted(path,receipt))return receipt as T
+        break
+      }catch(readError){
+        init.signal?.throwIfAborted()
+        if(readError instanceof AccessCheckError)throw readError
+        if(!(readError instanceof MissingReceipt))break
+      }
+    }
+    throw new UnconfirmedSubmission()
+  }
+}
+
 export async function api<T>(path:string, init?:RequestInit):Promise<T>{
+  if(init?.method==='POST'&&submission(path))return submitOnce(path,init)
   // A link can drop before the headers or halfway through the body.
   // Only retry reads. A lost reply does not mean a paid job was rejected.
   const delays=[450,1250]
   for(let i=0;;i++){
     init?.signal?.throwIfAborted()
-    try{return await request(path,init) as T}
+    const readPath=i&&/^\/(?:search|discover)\?/.test(path)&&!path.includes('&recover=1')?path+'&recover=1':path
+    try{return await request(readPath,init) as T}
     catch(e){
-      if(!(e instanceof ConnectionError)||e instanceof ReaderTimeout||(init?.method??'GET')!=='GET'||i>=delays.length)throw e
+      if(!(e instanceof ConnectionError)||e.retryAt!==undefined||e instanceof ReaderTimeout||(init?.method??'GET')!=='GET'||i>=delays.length)throw e
       await waitForRetry(delays[i],init?.signal)
     }
   }
@@ -290,17 +388,20 @@ function syncMark(mark:Mark){
     const send=()=>api('/reading',{method:'PUT',keepalive:true,body:JSON.stringify({id:mark.id,page:mark.page})})
     try{await send()}
     catch(e){
-      if(!(e instanceof ConnectionError)||navigator.onLine===false||!current())throw e
+      if(!(e instanceof ConnectionError)||e.retryAt!==undefined||navigator.onLine===false||!current())throw e
       await waitForRetry(900)
       if(current())await send()
     }
   }).catch(e=>{
     if(!current())return
-    if(e instanceof ConnectionError)unsynced.set(mark.hid,mark)
+    if(e instanceof ConnectionError)unsynced.set(mark.hid,{mark,retryAt:e.retryAt??0})
     window.dispatchEvent(new Event('transcomic:progress-failed'))
   })
 }
 export function resumeReadingSync(){
-  for(const mark of unsynced.values())syncMark(mark)
-  unsynced.clear()
+  for(const [hid,{mark,retryAt}] of unsynced){
+    if(retryAt>Date.now())continue
+    unsynced.delete(hid)
+    syncMark(mark)
+  }
 }

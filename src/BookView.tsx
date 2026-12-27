@@ -6,8 +6,8 @@ import { TranslationDialog } from './TranslationDialog'
 import { useChinese } from './useChinese'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDownUp, BookOpen, Bookmark, BookmarkCheck, Check, ListChecks, ChevronDown, ChevronRight, ExternalLink, Languages, LoaderCircle, RefreshCw, Search, X } from 'lucide-react'
-import { api, ConnectionError, errorText, readLocal, resumeMarks, searchParams, writeLocal } from './api'
-import { useReconnect } from './useReconnect'
+import { api, errorText, readLocal, resumeMarks, searchParams, writeLocal } from './api'
+import { useAutoRecover, watchRead } from './useReconnect'
 import { Segments, Back, Cover, IconButton, Loading, Message } from './Shared'
 import { batchChapters, editionRows, releaseGroups, eligibleSelection, chapterBatch, chapterList, moreChapters, gptReady, translatedChapter, isBusy, seriesStatusLabel, statusLabel, synopsisText, type ChapterFilter } from './workbench'
 import type { Book, Chapter, Go, Job, Route, SearchSeries, Status } from './types'
@@ -36,9 +36,11 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   const [failure,setError]=useState<unknown>()
   const error=failure?errorText(failure):''
   const [query,setQuery]=useState('')
-  const [preferred,setPreferred]=useState(()=>readLocal<string>('group:'+hid,''))
+  // A deep link can mount before the first account-scoped response arrives.
+  const [preferred,setPreferred]=useState<string>()
   const groups=useMemo(()=>book?releaseGroups(book):[],[book])
-  const group=groups.includes(preferred)?preferred:''
+  const source=preferred??(book?readLocal<string>('group:'+hid,''):'')
+  const group=groups.includes(source)?source:''
   const [filter,setFilter]=useState<ChapterFilter>('all')
   const [ascending,setAscending]=useState(false)
   const [expanded,setExpanded]=useState(false)
@@ -94,25 +96,24 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
     finally{if(!controller.signal.aborted)setLoading(false)}
   },[hid,origin])
   // Only resume catalogue reads automatically.
-  useReconnect(!!retry&&failure instanceof ConnectionError,()=>void fetchBook(retry))
+  useAutoRecover(failure,()=>void fetchBook(retry),loading,!!retry)
   useEffect(()=>{
     let mounted=true
     queueMicrotask(()=>{if(mounted)void fetchBook({init:true})})
     return()=>{mounted=false;active.current?.abort()}
   },[fetchBook])
-  const live=jobs.filter(j=>j.series_hid===hid && ['running','queued'].includes(j.status)).map(j=>j.id+'-'+j.current_page).join(',')
-  const following=book&&editionRows(book).some(c=>c.premiumBusy)
-  const last=useRef(live)
+  const live=jobs.some(j=>j.series_hid===hid && ['running','queued'].includes(j.status))
+  const following=live||!!book&&editionRows(book).some(c=>c.premiumBusy)
+  const last=useRef(false)
   useEffect(()=>{
-    const c=new AbortController()
-    const reload=()=>void api<Data>('/books/'+hid+'?local=1',{signal:c.signal}).then(({book:b})=>{
-      if(b&&!c.signal.aborted)setBook(current=>current&&(current.refreshed>b.refreshed||current.refreshed===b.refreshed&&current.loadedPages>b.loadedPages)?current:b)
-    }).catch(()=>{})
-    if(last.current!==live)reload()
-    last.current=live
-    const timer=following?window.setInterval(()=>{if(!document.hidden)reload()},6000):undefined
-    return()=>{c.abort();window.clearInterval(timer)}
-  },[hid,live,following])
+    if(!following&&!last.current)return
+    last.current=following
+    return watchRead(async signal=>{
+      const {book:b}=await api<Data>('/books/'+hid+'?local=1',{signal})
+      if(b&&!signal.aborted)setBook(current=>current&&(current.refreshed>b.refreshed||current.refreshed===b.refreshed&&current.loadedPages>b.loadedPages)?current:b)
+      return following
+    },6000)
+  },[hid,following])
   const chapters=book?editionRows(book,group):[]
   const mark=resumeMarks(book?[book.series]:[]).find(m=>m.hid===hid&&chapters.some(c=>c.id===m.id))
   const chosen=eligibleSelection(chapters,picked)

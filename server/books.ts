@@ -1,7 +1,7 @@
 import { filterKey, type Filters } from './filters.js'
 import { type Store } from './db.js'
 import { type BookPage, type Discover, type SearchPage, parseChapter, preferredChapters, validChapter, validHid } from './catalog.js'
-import { type ComicSource } from './comix.js'
+import { SourcePause, type ComicSource } from './comix.js'
 import { type ChapterRow, type SourceSeries } from './types.js'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
@@ -9,9 +9,24 @@ import path from 'node:path'
 
 interface Progress { imported?:boolean; groups?:Record<number,string>; pages: number[]; chapterPages?: Record<number,number[]>; lastPage: number; sourceCount: number; refreshed: number; official: Record<string, boolean> }
 type Entry = { saved: number; catalogue: string; details: string }
-export type Shelf = Discover & { updated: number; cached?: boolean }
-export type Search = SearchPage & { cached?: boolean; updated?: number }
+type CacheStatus = { cached?: boolean; retryAfter?: number }
+export type Shelf = Discover & CacheStatus & { updated: number }
+export type Search = SearchPage & CacheStatus & { updated?: number }
 const MAX_WAIT = 15 * 60_000
+// The HTTP response still succeeds when a saved list is available. Only a
+// known temporary failure may ask the client to try again (in seconds).
+function fallback(error:unknown):CacheStatus {
+  const saved={cached:true}
+  if(!(error instanceof Error)||/驗證|拒絕|已暫停|權限|未獲授權|401|403|captcha|forbidden|challenge/i.test(error.message))return saved
+  if(error instanceof SourcePause){
+    const seconds=Math.ceil((error.until-Date.now())/1000)
+    return Number.isSafeInteger(seconds)&&seconds>0?{...saved,retryAfter:seconds}:saved
+  }
+  const temporary='status' in error ? [408,500,502,503,504].includes(Number(error.status)) :
+    error.name==='TimeoutError'||/\b(?:timeout|timed out|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|HTTP (?:408|500|502|503|504))\b/i.test(error.message)||
+    /^Comix (?:暫時未能完成載入，請稍後再試|連接器暫時離線，只可閱讀已儲存的頁面。|連接器繁忙，請稍後再試。)$/.test(error.message)
+  return temporary?{...saved,retryAfter:5}:saved
+}
 const searchKey = (query: string, page: number, filters?:Filters) => {
   const key=filterKey(filters)
   return 'search-' + createHash('sha256').update(query.toLowerCase() + '\n' + page + (key?'\n'+key:'')).digest('hex')
@@ -74,7 +89,7 @@ export class Books {
         return result
       } catch (error) {
         if (!old) throw error
-        return { ...old, cached: true }
+        return { ...old, ...fallback(error) }
       }
     })
   }
@@ -114,10 +129,13 @@ export class Books {
     const items=left.items.slice(start,Math.min(28,start+24))
     if(right)items.push(...right.items.slice(0,start+24-28))
     const lastPage=Math.max(1,Math.ceil(total/24))
+    // One grid can span two upstream pages. A refusal on either page wins.
+    const retryAfter=left.cached&&!left.retryAfter||right?.cached&&!right.retryAfter
+      ? undefined : Math.max(left.retryAfter??0,right?.retryAfter??0)||undefined
     return {items:[...new Map(items.map(b=>[b.hid,b])).values()],labels:left.labels??right?.labels,
       meta:{page,total,lastPage,hasNext:page<lastPage},
       updated:Math.min(left.updated??Infinity,right?.updated??Infinity),
-      cached:left.cached||right?.cached,stale:'stale' in left||!!right&&'stale' in right}
+      cached:left.cached||right?.cached,retryAfter,stale:'stale' in left||!!right&&'stale' in right}
   }
 
   // Walk the source pages, including the four titles beyond the first
@@ -157,7 +175,7 @@ export class Books {
         }
         return result
       } catch (error) {
-        if (old) return { ...old, cached: true }
+        if (old) return { ...old, ...fallback(error) }
         // A title-only fallback cannot honour genre exclusions, sort or ranges.
         if (filterKey(filters)) throw error
         const shelf = this.read<Shelf>('discover')
@@ -172,7 +190,7 @@ export class Books {
         const needle = fold(query)
         const items = [...new Map(choices.filter(s => needle && [s.title, ...s.altTitles].some(n => fold(n).includes(needle))).map(s => [s.hid,s])).values()]
         if (!items.length || page !== 1) throw error
-        return { items, meta: { page: 1, lastPage: 1, hasNext:false }, cached: true, updated: shelf?.updated }
+        return { items, meta: { page: 1, lastPage: 1, hasNext:false }, ...fallback(error), updated: shelf?.updated }
       }
     })
   }

@@ -3,7 +3,7 @@ import { hrefFor } from './api'
 import type { Route } from './types'
 
 type Selection = {
-  hid: string; title: string; url?: string; from: string; top: number
+  hid: string; title: string; url?: string; from: string; top: number; railTop?: number
   shelf: number; rails: number[]; keyboard: boolean
 }
 type Position = { rect: DOMRect; image: HTMLImageElement }
@@ -67,13 +67,14 @@ export function useCardTravel(route: Route) {
     const card = (event.target as Element).closest<HTMLButtonElement>('.card')
     if (!card?.dataset.hid || !root.current) return
     const rails = Array.from(root.current.querySelectorAll('.carousel'))
+    const shelf = rails.findIndex(rail => rail.contains(card))
     const cover = card.querySelector('.cover')
     const img = cover?.querySelector<HTMLImageElement>('img.loaded')
     start.current = position(cover)
     pending.current = {
       hid: card.dataset.hid, title: card.title, from: hrefFor(route), top: scrollY,
       url: img?.src && new URL(img.src).searchParams.get('url') || card.dataset.poster,
-      shelf: rails.findIndex(rail => rail.contains(card)), rails: rails.map(rail => rail.scrollLeft),
+      shelf, railTop: rails[shelf]?.getBoundingClientRect().top, rails: rails.map(rail => rail.scrollLeft),
       keyboard: event.detail === 0,
     }
   }
@@ -96,14 +97,28 @@ export function useCardTravel(route: Route) {
     if (prev.book !== selection.hid || hrefFor(route) !== selection.from) return
     const rails = main.querySelectorAll<HTMLElement>('.carousel')
     rails.forEach((rail, i) => { rail.scrollLeft = selection.rails[i] ?? 0 })
-    const scope = rails[selection.shelf] ?? main
+    const rail = rails[selection.shelf]
+    const scope = rail ?? main
     const card = Array.from(scope.querySelectorAll<HTMLButtonElement>('.card')).find(c=>c.dataset.hid===selection.hid)
     if (!card) return
-    window.scrollTo({ top: selection.top, behavior:'instant' })
     card.dataset.returned = 'true'
     if (selection.keyboard) card.focus({ preventScroll:true })
     const cover = card.querySelector<HTMLElement>('.cover')
-    if (cover && origin) return travel(origin, cover, main)
+    if (!rail || selection.railTop === undefined) {
+      window.scrollTo({ top: selection.top, behavior:'instant' })
+      if (cover && origin) return travel(origin, cover, main)
+      return
+    }
+    // History can restore the old scrollY after popstate. Before the next paint,
+    // align the row even if Continue reading arrived while the book was open.
+    const railTop = selection.railTop
+    let finish: (()=>void) | undefined
+    const frame = requestAnimationFrame(() => {
+      const delta = rail.getBoundingClientRect().top - railTop
+      if (Math.abs(delta) > .5) window.scrollBy({ top: delta, behavior:'instant' })
+      if (cover && origin) finish = travel(origin, cover, main)
+    })
+    return () => { cancelAnimationFrame(frame); finish?.() }
   }, [route, selection])
   return { root, remember, beforeRoute, preview: selection?.hid===route.book ? selection : undefined }
 }

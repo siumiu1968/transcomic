@@ -97,13 +97,14 @@ const PageImage=memo(function PageImage({page,translated,enabled,visible,paged,o
   },[enabled,url,retry,onResult])
   // Keep the observed figure in place when its image leaves the loading window.
   if(!enabled&&state!=='loading')setState('loading')
+  if(!enabled&&retry)setRetry(0)
   const ratio=(page.width||2)+' / '+(page.height||3)
   return <figure hidden={paged&&!visible} className={enabled&&state!=='loading'?'page '+(failure?'error':'ready'):'page'} data-index={page.position-1} style={{'--ratio':ratio} as CSSProperties}>
     {enabled && <img ref={image} alt={'第 '+page.position+' 頁'+(show?'譯文':'原文')} width={page.width||undefined} height={page.height||undefined} fetchPriority={visible?'high':'low'} decoding="async" draggable="false"/>}
     {state==='loading' && enabled && visible && <div className="page-state"><LoaderCircle className="spin"/>第 {page.position} 頁</div>}
     {enabled&&visible&&failure&&<div className="page-state" role="status"><ImageOff/><span>第 {page.position} 頁未能載入</span>
       {failure instanceof SourceWait&&<span>{failure.message}</span>}
-      <button className="secondary" onClick={manualRetry}>重試</button></div>}
+      {readerRetryAfter(failure)?<span>稍後自動重試</span>:<button className="secondary" onClick={manualRetry}>重試</button>}</div>}
     {enabled&&visible&&state==='ready'&&select&&page.editVersion&&<button className="edit-page" aria-label={'選取第 '+page.position+' 頁修圖'}
       aria-pressed={selected} onClick={()=>select(page)}><span>{selected&&<Check aria-hidden="true"/>}第 {page.position} 頁</span></button>}
     {translated&&!show&&<figcaption className="original-only">這頁只有原文</figcaption>}
@@ -138,19 +139,41 @@ function PageScrubber({page,label,total,jump,open}:{page:number;label:string|num
 
 interface Props { chapterId:number; go:Go;route:Route;status?:Status;refresh:()=>void;android:boolean }
 type Initial={data:ChapterData}|{error:unknown}
+async function readChapter(id:number,signal:AbortSignal){
+  const data=await api<ChapterData>('/chapters/'+id+'/pages',{signal})
+  if(data.chapter?.id!==id||typeof data.series?.hid!=='string'||!data.series.hid||
+     !Array.isArray(data.pages)||!data.pages.length||
+     data.pages.some((page,i)=>page?.position!==i+1||typeof page.originalUrl!=='string'||!page.originalUrl))
+    throw new ConnectionError('漫畫頁面資料未完整，正在重新載入。',0)
+  return data
+}
 // Start metadata alongside the shelf, but wait for the account, saved page
 // and edition permissions before mounting any image or writing progress.
-export function Reader(props:Props&{ready:boolean}){
+export function Reader(props:Props&{ready:boolean;waitingError?:unknown}){
   const [initial,setInitial]=useState<Initial>()
   useEffect(()=>{
     const c=new AbortController()
-    void api<ChapterData>('/chapters/'+props.chapterId+'/pages',{signal:c.signal}).then(
+    void readChapter(props.chapterId,c.signal).then(
       data=>{if(!c.signal.aborted)setInitial({data})},
       error=>{if(!c.signal.aborted)setInitial({error})}
     )
     return()=>c.abort()
   },[props.chapterId])
-  return props.ready?<Reading {...props} initial={initial}/>:<Loading>正在載入漫畫頁面…</Loading>
+  const {go,route,ready,waitingError}=props
+  const back=useCallback(()=>{
+    if(history.state?.transcomic)history.back()
+    else go({...route,read:undefined,imagePage:undefined,startAtEnd:undefined},true)
+  },[go,route])
+  useEffect(()=>{
+    if(ready)return
+    const escape=(event:KeyboardEvent)=>{if(event.key==='Escape')back()}
+    window.addEventListener('keydown',escape)
+    return()=>window.removeEventListener('keydown',escape)
+  },[ready,back])
+  return ready?<Reading {...props} initial={initial}/>:<div className="reader waiting"><Back go={back} label="返回"/>
+    <div className="reader-waiting-content">{waitingError?
+      <Message retry={waitingError instanceof ConnectionError?undefined:props.refresh}>{errorText(waitingError)}</Message>:
+      <Loading>正在載入漫畫頁面…</Loading>}</div></div>
 }
 
 function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{initial?:Initial}) {
@@ -161,7 +184,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   const error=failure?errorText(failure):''
   const [reload,setReload]=useState(0)
   const refetch=useCallback(()=>{setError('');setReload(n=>n+1)},[setReload])
-  const retryChapter=useReaderRecovery(failure,!data,refetch)
+  const retryChapter=useReaderRecovery(failure,true,refetch)
   const [retryImage,setRetryImage]=useState(0)
   const [options,setOptions]=useState(()=>preferences(android?route.book:undefined))
   const {layout,rtl}=options
@@ -250,15 +273,14 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   const openBook=()=>leave('book')
   const watch=!!data?.chapter.premiumBusy
   useEffect(()=>{
-    if(!watch)return
-    const timer=window.setInterval(()=>{
-      if(!document.hidden)setReload(v=>v+1)
-    },5000)
-    return()=>window.clearInterval(timer)
-  },[chapterId,watch])
-  useEffect(()=>{
     if(!reload&&!initial)return
     const c=new AbortController()
+    let timer=0
+    const poll=()=>{
+      if(c.signal.aborted)return
+      if(document.hidden||navigator.onLine===false){timer=window.setTimeout(poll,8000);return}
+      setReload(v=>v+1)
+    }
     const catalogue=async(hid:string)=>{
       const res=await api<{book:Book}>('/books/'+hid+'?local=1',{signal:c.signal})
       if(!c.signal.aborted)setBook(res.book)
@@ -266,7 +288,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
     // Show local translations even when another source has not loaded.
     if(route.book)void catalogue(route.book).catch(()=>{})
     const load=async()=>{
-      if(reload||!initial)return api<ChapterData>('/chapters/'+chapterId+'/pages',{signal:c.signal})
+      if(reload||!initial)return readChapter(chapterId,c.signal)
       if('error' in initial)throw initial.error
       return initial.data
     }
@@ -276,9 +298,12 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
       setError('')
       setCurrent(n=>Math.max(0,Math.min(n,d.pages.length-1)))
       setData(d)
+      // Start the interval after the response. Cancelling every five
+      // seconds prevented a busy chapter on a slower link from ever updating.
+      if(d.chapter.premiumBusy)timer=window.setTimeout(poll,5000)
       if(d.series.hid!==route.book)void catalogue(d.series.hid).catch(()=>{})
     }).catch(e=>{if(!c.signal.aborted)setError(e)})
-    return()=>c.abort()
+    return()=>{c.abort();clearTimeout(timer)}
   },[chapterId,reload,route.book,android,initial])
   useEffect(()=>{
     const prev=document.body.style.overflow
@@ -522,7 +547,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   if(!data)return <div className="reader waiting"><Back go={exit} label="返回"/>
     <div className="reader-waiting-content">
     <ExistingTranslations items={alternatives} read={readEdition}/>
-    {error?!android&&status?.premium.allowed&&/Comix|章節未有可用圖片/.test(error)&&!error.includes('次數已達上限')
+    {error?readerRetryAfter(failure)?<Message>{error}</Message>:!android&&status?.premium.allowed&&/Comix|章節未有可用圖片/.test(error)&&!error.includes('次數已達上限')
       ?<ChromeImport message={error} chapter={chapterId} retry={retrySource}/>
       :<Message retry={retrySource}>{error}</Message>
       :<Loading>正在載入漫畫頁面…</Loading>}
