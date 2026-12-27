@@ -72,55 +72,47 @@ function JobChapters({group,chapter}:{group:SeriesJobs;chapter:(job:Job,showSour
 export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:boolean; items:Job[];active:number;go:Go;status?:Status;refresh:()=>void }) {
   const [filter,setFilter]=useState('all')
   const [openBook,setOpenBook]=useState('')
-  const anchor=useRef<{button:HTMLButtonElement;top:number}>(null)
-  const opening=useRef<HTMLButtonElement>(null)
-  // Make the first chapter reachable above the app dock, without fighting a manual scroll.
+  const opening=useRef<{button:HTMLButtonElement;top:number}>(null)
   useLayoutEffect(()=>{
-    const button=opening.current
+    const target=opening.current
     opening.current=null
-    const dock=button?.closest('.tc.android')?.querySelector('.nav')
-    const panel=button?.closest('.job-group')?.nextElementSibling
-    if(!dock||!panel||!button)return
+    if(!target)return
+    const {button,top}=target
+    const panel=button.closest('.job-group')?.nextElementSibling
+    const shelf=button.closest('.jobs')
+    if(!panel||!shelf)return
+    // Pin the tapped cover while a previous row closes. Only then reveal
+    // the new chapter, even if reduced motion finishes the opening first.
+    const above=Array.from(shelf.querySelectorAll<HTMLElement>('.job-detail[inert]:not([hidden])'))
+      .filter(el=>el.getBoundingClientRect().bottom<=button.getBoundingClientRect().top)
     const controller=new AbortController()
-    const stop=()=>controller.abort()
-    for(const type of ['wheel','touchmove','keydown','pointerdown']){
-      window.addEventListener(type,stop,{signal:controller.signal,passive:true})
-    }
-    void Promise.allSettled(panel.getAnimations().map(effect=>effect.finished)).then(()=>{
+    let opened=false
+    const observer=new ResizeObserver(place)
+    function stop(){observer.disconnect();controller.abort()}
+    function place(){
       if(controller.signal.aborted)return
+      if(!button.isConnected||!button.getClientRects().length||panel?.hasAttribute('inert'))return stop()
+      if(above.length){
+        const offset=button.getBoundingClientRect().top-top
+        if(Math.abs(offset)>.5)window.scrollBy({top:offset,behavior:'instant'})
+      }
+      if(!opened||above.some(el=>el.offsetHeight))return
       stop()
-      const row=panel.querySelector('.job,.disclosure')
-      if(!row||!panel.isConnected||panel.hasAttribute('inert'))return
+      const row=panel?.querySelector('.job,.disclosure')
+      const dock=button.closest('.tc.android')?.querySelector('.dock-slot,.nav')
+      if(!dock||!row)return
       const gap=dock.getBoundingClientRect().top-row.getBoundingClientRect().bottom
       const distance=Math.min(button.getBoundingClientRect().top-12,12-gap)
       if(distance>0)window.scrollBy({top:distance,behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'})
-    })
-    return stop
-  },[openBook])
-  // A previous row can be several screens tall. Keep the newly pressed
-  // toggle in place as that row shrinks, until the user starts scrolling.
-  useLayoutEffect(()=>{
-    const target=anchor.current
-    anchor.current=null
-    if(!target)return
-    const {button,top}=target
-    const shelf=button.closest('.jobs')
-    if(!shelf)return
-    const above=Array.from(shelf.querySelectorAll<HTMLElement>('.job-detail[inert]:not([hidden])'))
-      .filter(el=>el.getBoundingClientRect().bottom<=button.getBoundingClientRect().top)
-    if(!above.length)return
-    const observer=new ResizeObserver(()=>{
-      if(!button.isConnected||!button.getClientRects().length){stop();return}
-      const offset=button.getBoundingClientRect().top-top
-      if(Math.abs(offset)>.5)window.scrollBy({top:offset,behavior:'instant'})
-      if(above.every(el=>!el.offsetHeight))stop()
-    })
-    const controller=new AbortController()
-    function stop(){observer.disconnect();controller.abort()}
+    }
     for(const type of ['wheel','touchmove','keydown','pointerdown']){
       window.addEventListener(type,stop,{signal:controller.signal,passive:true})
     }
     above.forEach(el=>observer.observe(el))
+    void Promise.allSettled(panel.getAnimations().map(effect=>effect.finished)).then(()=>{
+      opened=true
+      place()
+    })
     return stop
   },[openBook])
   const [sources,setSources]=useState(new Map<string,string>())
@@ -230,8 +222,7 @@ export function Jobs({ items,active,go,status,refresh,stale=false }: { stale?:bo
             <JobSummary group={group} stale={stale}/>
             <button className="job-toggle" aria-expanded={open} aria-controls={panel} aria-label={toggle+' · '+title}
               onClick={({currentTarget:button})=>{
-                if(!open)opening.current=button
-                if(!open&&openBook)anchor.current={button,top:button.getBoundingClientRect().top}
+                if(!open)opening.current={button,top:button.getBoundingClientRect().top}
                 setOpenBook(open?'':key)
               }}>
               {toggle}<ChevronDown aria-hidden="true"/>

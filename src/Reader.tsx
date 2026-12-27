@@ -111,8 +111,9 @@ function PageScrubber({page,label,total,jump,open}:{page:number;label:string|num
   const drag=useRef<number|null>(null)
   const [preview,setPreview]=useState<number>()
   const reset=()=>{drag.current=null;setPreview(undefined)}
-  return <>
+  return <div className="page-scrubber">
     <input aria-label="跳到指定頁" type="range" min={1} max={total} value={preview??page}
+      style={{'--read-progress':100*((preview??page)-1)/Math.max(1,total-1)+'%'} as CSSProperties}
       onPointerDown={e=>{
         if(!e.isPrimary||e.button!==0)return
         drag.current=e.pointerId
@@ -127,7 +128,7 @@ function PageScrubber({page,label,total,jump,open}:{page:number;label:string|num
       }}
       onPointerCancel={reset} onLostPointerCapture={reset} onBlur={reset}/>
     <button className="page-counter" onClick={open}>{preview??label} / {total}</button>
-  </>
+  </div>
 }
 
 interface Props { chapterId:number; go:Go;route:Route;status?:Status;refresh:()=>void;android:boolean }

@@ -191,6 +191,10 @@ export function SearchFilters({value,change,keyword,apply,reset,error,labels}:Ed
       <button className="secondary" type="button" onClick={reset}><RotateCcw/>重設篩選</button>
       <button className="primary" type="submit">套用篩選</button>
     </div>
-    {error&&<p className="filter-error" role="alert">{error}</p>}
+    {error&&<p className="filter-error" role="alert" ref={showError}>{error}</p>}
   </form></SelectedNames>
+}
+
+function showError(message:HTMLParagraphElement|null){
+  message?.scrollIntoView({block:'nearest',behavior:'instant'})
 }
