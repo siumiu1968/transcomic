@@ -121,7 +121,7 @@ export function useMotion(root: RefObject<HTMLDivElement | null>) {
     })
     function interact(event: Event) {
       if (!(event.target instanceof Element)) return
-      const el = event.target.closest('button,a')
+      const el = event.target.closest('button,a,input,textarea,select')
       if (!el) return
       if (event.type!=='pointerover') {
         const item = el.closest(targets)

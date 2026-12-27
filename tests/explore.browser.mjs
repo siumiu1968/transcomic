@@ -94,7 +94,10 @@ test('Android keeps the same comic under the finger when reading progress arrive
     if(scenario.column)await card.evaluate(el=>el.scrollIntoView({block:'nearest',inline:'start',behavior:'instant'}))
     await page.evaluate(y=>scrollTo({top:y,behavior:'instant'}),scenario.y)
     const target=scenario.typing?page.getByRole('searchbox'):card
-    if(scenario.typing)await target.fill('冬夜')
+    if(scenario.typing){
+      await target.fill('冬夜')
+      assert.equal(await target.evaluate(el=>el.closest('.searchbox').getAnimations().length),0)
+    }
     const before=await position(target)
     if(scenario.y)assert.ok(before.hit)
     if(scenario.back){
