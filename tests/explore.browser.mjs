@@ -11,7 +11,7 @@ const items=['冬夜','星光','夏日','遠方','霧雨','海岸'].map((title,i
 const marks=items.slice(0,3).map(({hid,title},i)=>({hid,title,id:41+i,number:1,page:3,total:10,time:Date.now()-i,cover:''}))
 const poster=await readFile(new URL('../src/reading.webp',import.meta.url))
 
-async function open(t,browser,{width=320,height=568,reduced=false,query='',stale=false,responses}){
+async function open(t,browser,{width=320,height=568,reduced=false,query='',stale=false,responses,cover}){
   const page=await browser.newPage({viewport:{width,height},isMobile:true,hasTouch:true,
     reducedMotion:reduced?'reduce':'no-preference',colorScheme:reduced?'light':'dark',
     userAgent:'Mozilla/5.0 (Android) TransComicAndroid/1.0',serviceWorkers:'block'})
@@ -39,7 +39,7 @@ async function open(t,browser,{width=320,height=568,reduced=false,query='',stale
     if(api==='library')return json({items:[],marks:await library.promise})
     if(api==='translation-status')return json({premium:{allowed:false}})
     if(api==='jobs'||api==='catalogue/chinese')return json({items:[]})
-    if(api==='source-image')return route.fulfill({body:poster,contentType:'image/webp'})
+    if(api==='source-image')return cover?.(route,url)??route.fulfill({body:poster,contentType:'image/webp'})
     if(api==='discover'||api==='search'){
       queries.push(url.searchParams)
       if(++reads===2&&stale)return json({error:'更新失敗'},await refresh.promise)
@@ -94,7 +94,10 @@ test('Android keeps the same comic under the finger when reading progress arrive
     if(scenario.column)await card.evaluate(el=>el.scrollIntoView({block:'nearest',inline:'start',behavior:'instant'}))
     await page.evaluate(y=>scrollTo({top:y,behavior:'instant'}),scenario.y)
     const target=scenario.typing?page.getByRole('searchbox'):card
-    if(scenario.typing)await target.fill('冬夜')
+    if(scenario.typing){
+      await target.fill('冬夜')
+      assert.equal(await target.evaluate(el=>el.closest('.searchbox').getAnimations().length),0)
+    }
     const before=await position(target)
     if(scenario.y)assert.ok(before.hit)
     if(scenario.back){
@@ -143,6 +146,38 @@ test('Background refresh distinguishes access errors from a temporary outage',as
     assert.equal(reads(),3)
     assert.equal(await error.count(),0)
   })
+})
+
+test('visible covers self-heal without an online event and respect refusals, cooldowns and unmount',async t=>{
+  const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})
+  t.after(()=>browser.close())
+  const calls=Array(items.length).fill(0)
+  const {page}=await open(t,browser,{query:'?q=winter',responses:[{}],reduced:true,width:390,height:780,cover:(route,url)=>{
+    const id=Number(url.searchParams.get('url').split('/').at(-1))
+    const count=++calls[id]
+    if((id===0&&count===1)||id===4)return route.fulfill({status:503})
+    if(id===1&&count===1)return route.fulfill({status:429,headers:{'Retry-After':'30'}})
+    if(id===2)return route.fulfill({status:403})
+    if(id===3&&!url.searchParams.has('retry'))return route.fulfill({body:'broken',contentType:'image/webp'})
+  }})
+  const card=id=>page.locator('.card[data-hid="tc'+id+'"]')
+  for(const id of [0,1,2,4])await card(id).locator('.cover-fallback').waitFor()
+  await card(3).locator('img.loaded').waitFor()
+  await page.clock.fastForward(4999)
+  assert.equal(calls[0],1)
+  await page.clock.fastForward(1)
+  await card(0).locator('img.loaded').waitFor()
+  await page.evaluate(()=>window.dispatchEvent(new Event('online')))
+  await page.clock.fastForward(24_999)
+  assert.deepEqual(calls.slice(0,4),[2,1,1,2])
+  await page.clock.fastForward(1)
+  await card(1).locator('img.loaded').waitFor()
+  assert.equal(calls[1],2)
+  await page.getByRole('tab',{name:'我的書庫'}).evaluate(el=>el.click())
+  await page.locator('.title-line').waitFor()
+  const before=calls.slice()
+  await page.clock.fastForward(120_000)
+  assert.deepEqual(calls,before)
 })
 
 test('Cached HTTP 200 lists recover only when the server allows another read',async t=>{

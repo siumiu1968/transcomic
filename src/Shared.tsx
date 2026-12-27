@@ -2,8 +2,9 @@ import { useChinese } from './useChinese'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type ComponentProps } from 'react'
 import { usePresence } from './motion'
 import { ArrowLeft, ArrowRight, ChevronsLeft, ChevronsRight, ChevronLeft, ChevronRight, LoaderCircle, Search, X } from 'lucide-react'
-import { sourceImage } from './api'
-import { coverSources, loadImage, loadCover } from './covers'
+import { ConnectionError, sourceImage } from './api'
+import { watchRead } from './useReconnect'
+import { coverSources, drawCover, loadCover } from './covers'
 import type { SearchSeries, Series } from './types'
 import { seriesStatusLabel } from './workbench'
 
@@ -81,53 +82,47 @@ export function Cover({ url, alternate, title, thumbnail, eager=false, backdrop=
   useEffect(() => {
     const img = ref.current
     if (!img || !primary) return
-    const controller = new AbortController()
-    const { signal } = controller
     const sources = backup ? [primary, backup] : [primary]
-    let busy = false
-    const start = () => {
-      if (busy || signal.aborted) return
-      busy = true
-      setFailed('')
-      void loadCover(sources, signal, src => loadImage(img, src, signal)).then(() => {
-        if (!signal.aborted) {
-          if (art.current) art.current.src = img.currentSrc || img.src
-          setReady(primary)
-          stop()
-        }
-      }).catch(() => {
-        if (!signal.aborted) {
-          busy = false
-          setFailed(primary)
-          img.closest('button')?.addEventListener('focus', start, { signal })
-          img.parentElement?.addEventListener('pointerenter', start, { signal })
-        }
+    let observer: IntersectionObserver | undefined
+    let stop: (()=>void) | undefined
+    let objectUrl='', finished=false, retryAt=0
+    const start=()=>{
+      if(stop||finished)return
+      stop=watchRead(async signal=>{
+        if(retryAt>Date.now())throw new ConnectionError(undefined,retryAt)
+        await loadCover(sources,signal,async src=>{
+          const loaded=await drawCover(img,src,signal)
+          if(signal.aborted){ URL.revokeObjectURL(loaded); signal.throwIfAborted() }
+          objectUrl=loaded
+          img.dataset.coverUrl=src
+        })
+        signal.throwIfAborted()
+        if(art.current)art.current.src=objectUrl
+        setReady(primary)
+        setFailed('')
+        finished=true
+        observer?.disconnect()
+        return false
+      },0,error=>{
+        setFailed(primary)
+        if(error instanceof ConnectionError)retryAt=error.retryAt??0
+        else { finished=true; observer?.disconnect() }
       })
     }
-    const stop = () => {
-      window.removeEventListener('online', start)
-      document.removeEventListener('visibilitychange', resume)
-      img.closest('button')?.removeEventListener('focus', start)
-      img.parentElement?.removeEventListener('pointerenter', start)
-    }
-    const resume = () => { if (!document.hidden) start() }
-    const activate = () => {
-      window.addEventListener('online', start)
-      document.addEventListener('visibilitychange', resume)
-      start()
-    }
-    let observer: IntersectionObserver | undefined
-    if (eager || !window.IntersectionObserver) activate()
-    else {
-      observer = new IntersectionObserver(entries => {
-        if (entries.some(entry => entry.isIntersecting)) {
-          observer?.disconnect()
-          activate()
-        }
-      }, { rootMargin: '280px 140px' })
+    if(eager||!window.IntersectionObserver)start()
+    if(window.IntersectionObserver){
+      observer=new IntersectionObserver(entries=>{
+        if(entries[entries.length-1]?.isIntersecting)start()
+        else {stop?.();stop=undefined}
+      },{rootMargin:'280px 140px'})
       observer.observe(img)
     }
-    return () => { controller.abort(); observer?.disconnect(); stop() }
+    return ()=>{
+      finished=true
+      observer?.disconnect()
+      stop?.()
+      if(objectUrl)URL.revokeObjectURL(objectUrl)
+    }
   }, [primary, backup, eager, backdrop])
   return <>
     {backdrop && <span aria-hidden="true" className="detail-art"><img ref={art} key={primary} alt="" decoding="async"/></span>}

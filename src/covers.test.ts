@@ -1,8 +1,8 @@
 /// <reference types="node" />
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { coverSources, loadCover, queueCover } from './covers'
-import { AccessCheckError, api } from './api'
+import { coverSources, drawCover, loadCover, queueCover, readCover } from './covers'
+import { AccessCheckError, api, ConnectionError } from './api'
 
 const small='https://comix.ws/images/covers/21/3a/213a54c1362076bc19cfde4c6c6f95f52f630550@280.jpg'
 const large=small.replace('@280','')
@@ -116,4 +116,50 @@ test('an unmounted card stops retrying while offline',async()=>{
   controller.abort()
   await assert.rejects(job,{name:'AbortError'})
   assert.equal(count,1)
+})
+
+test('cover reads stop on refusal and wait for the proxy before trying another size',async t=>{
+  const urls=coverSources(small,large)
+  const signal=new AbortController().signal
+  const replies=[
+    new Response(null,{status:403}),
+    new Response(null,{status:401}),
+    Response.json({error:'Comix 暫時拒絕提供此頁圖片（403）。'},{status:503,headers:{'Retry-After':'50'}}),
+    new Response(null,{status:503,headers:{'cf-mitigated':'challenge'}}),
+    new Response('<html>login</html>',{headers:{'Content-Type':'text/html'}}),
+    new Response(null,{status:429,headers:{'Retry-After':'30'}}),
+  ]
+  const calls:string[]=[]
+  t.mock.method(globalThis,'fetch',async (url:string)=>{
+    calls.push(url)
+    return replies.shift()
+  })
+  const run=()=>loadCover(urls,signal,async url=>{await readCover(url,signal)})
+  for(let i=0;i<5;i++)await assert.rejects(run(),AccessCheckError)
+  const start=Date.now()
+  await assert.rejects(run(),e=>e instanceof ConnectionError&&Number(e.retryAt)>=start+30_000)
+  await assert.rejects(readCover(small,signal))
+  assert.deepEqual(calls,Array(6).fill(urls[0]))
+})
+
+test('a missing cover uses the other size while a damaged one gets only one verification',async t=>{
+  const urls=coverSources(small,large)
+  const signal=new AbortController().signal
+  const calls:string[]=[]
+  t.mock.method(globalThis,'fetch',async (url:string)=>{
+    calls.push(url)
+    return url===urls[0]?new Response(null,{status:404}):new Response('broken',{headers:{'Content-Type':'image/webp'}})
+  })
+  const img={
+    set src(_src:string){ queueMicrotask(()=>this.onerror?.()) },
+    onerror:null as null|(()=>void),
+    removeAttribute(){},
+  }
+  await assert.rejects(loadCover(urls,signal,async url=>{
+    await drawCover(img as unknown as HTMLImageElement,url,signal)
+  }))
+  assert.equal(calls.length,3)
+  assert.deepEqual(calls.slice(0,2),urls)
+  assert.equal(calls[2].split('&retry=')[0],urls[1])
+  assert.match(calls[2],/&retry=\d+$/)
 })

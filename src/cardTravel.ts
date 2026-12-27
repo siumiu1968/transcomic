@@ -73,7 +73,7 @@ export function useCardTravel(route: Route) {
     start.current = position(cover)
     pending.current = {
       hid: card.dataset.hid, title: card.title, from: hrefFor(route), top: scrollY,
-      url: img?.src && new URL(img.src).searchParams.get('url') || card.dataset.poster,
+      url: img?.dataset.coverUrl && new URL(img.dataset.coverUrl,location.origin).searchParams.get('url') || card.dataset.poster,
       shelf, railTop: rails[shelf]?.getBoundingClientRect().top, rails: rails.map(rail => rail.scrollLeft),
       keyboard: event.detail === 0,
     }

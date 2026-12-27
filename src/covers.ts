@@ -1,4 +1,4 @@
-import { sourceImage, waitForRetry } from './api'
+import { AccessCheckError, ConnectionError, retryDeadline, sourceImage, temporaryResponse, waitForRetry } from './api'
 
 // Leave room on the shared source connection for searches and chapter requests.
 const limit = 6
@@ -33,20 +33,76 @@ export function coverSources(primary?: string, alternate?: string) {
   return [...new Set([sourceImage(primary), sourceImage(alternate)].filter(Boolean))]
 }
 
-// The first retry hits the same, usually cached, file. Only then try another
-// size. Never guess a different work's cover or a URL outside the image API.
+class MissingCover extends Error {}
+
+// A plain img.onerror cannot distinguish an outage from a refused request.
+// Only fetch local proxy URLs produced by coverSources. Never follow a login.
+export async function readCover(url:string,signal:AbortSignal) {
+  if(!url.startsWith('/transcomic/api/source-image?url='))throw new MissingCover()
+  signal.throwIfAborted()
+  const request=new AbortController()
+  const abort=()=>request.abort()
+  const timer=setTimeout(abort,15_000)
+  signal.addEventListener('abort',abort,{once:true})
+  try{
+    const response=await fetch(url,{signal:request.signal,redirect:'manual',credentials:'same-origin'})
+    if(response.type==='opaqueredirect'||response.headers.get('cf-mitigated')==='challenge')throw new AccessCheckError()
+    if(!response.ok){
+      if(response.status===404)throw new MissingCover()
+      const until=retryDeadline(response.headers.get('Retry-After'))
+      if(!temporaryResponse(response.status,until))throw new AccessCheckError()
+      // The proxy can also report upstream denials inside a 503 response.
+      const detail=await response.json().catch(()=>null)
+      if(/403|拒絕|驗證|已暫停|權限/.test(detail?.error??''))throw new AccessCheckError()
+      throw new ConnectionError(undefined,until)
+    }
+    if(!/^image\/(webp|png|jpeg)(;|$)/i.test(response.headers.get('content-type')??''))throw new AccessCheckError()
+    return await response.blob()
+  }catch(e){
+    signal.throwIfAborted()
+    if(request.signal.aborted)throw new ConnectionError(undefined,0)
+    if(e instanceof TypeError)throw new ConnectionError()
+    throw e
+  }finally{
+    clearTimeout(timer)
+    signal.removeEventListener('abort',abort)
+  }
+}
+
+// Only a broken image warrants a cache verification. A network timeout or
+// rate limit must not start a second request for another size.
+export async function drawCover(img:HTMLImageElement,src:string,signal:AbortSignal){
+  for(const suffix of ['', '&retry='+Date.now()]){
+    const blob=await readCover(src+suffix,signal)
+    signal.throwIfAborted()
+    const url=URL.createObjectURL(blob)
+    try{
+      await loadImage(img,url,signal,8000)
+      return url
+    }catch{
+      URL.revokeObjectURL(url)
+      signal.throwIfAborted()
+    }
+  }
+  throw new MissingCover()
+}
+
 export async function loadCover(sources: string[], signal: AbortSignal, draw: (url: string) => Promise<void>) {
   if (!sources.length) throw new Error('未有封面')
-  const delays = [0, 350, 950, 1900, 3800]
-  for (const [index, delay] of delays.entries()) {
-    signal.throwIfAborted()
-    if (delay) await waitForRetry(delay + Math.random() * 120, signal)
-    const url = sources[index > 0 ? (index - 1) % sources.length : 0]
-    try {
-      await queueCover(signal, () => draw(url))
-      return
-    } catch (error) {
-      if (signal.aborted || index === delays.length - 1) throw error
+  for(const [index,url] of sources.entries()){
+    for(let attempt=0;attempt<2;attempt++){
+      if(attempt)await waitForRetry(350+Math.random()*120,signal)
+      try {
+        await queueCover(signal, () => draw(url))
+        return
+      } catch (error) {
+        signal.throwIfAborted()
+        if(error instanceof AccessCheckError || (error instanceof ConnectionError && error.retryAt!==undefined))throw error
+        if(error instanceof MissingCover||attempt){
+          if(index===sources.length-1)throw error
+          break
+        }
+      }
     }
   }
 }
