@@ -115,6 +115,8 @@
 .synopsis-text[data-clamped=true]{grid-template-rows:minmax(3lh,0fr)}
 .synopsis-text>p{min-height:0;overflow:clip}
 .detail-actions{margin-top:24px;gap:10px;flex-wrap:wrap}
+.save-feedback{grid-column:1/-1;scroll-margin-bottom:var(--dock-space,12px);overflow-wrap:anywhere}
+.save-feedback .notice{margin:12px 0 0}
 .chapter-heading{margin:30px 0 18px}
 .count{font-size:15px;color:var(--muted);font-weight:500;margin-left:10px}
 .chapter-heading .head-ops{gap:10px;flex-wrap:wrap;justify-content:flex-end}

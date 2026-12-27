@@ -126,14 +126,14 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
     {!searching && !key && <footer className="credit">漫畫來源 <a href="https://comix.li/" target="_blank" rel="noreferrer">Comix</a></footer>}
   </>
 }
-export function Library({library,go,loading}:{library:Series[];go:Go;loading:boolean}) {
-  const [filter,setFilter]=useState('')
+type LibraryView={filter:string;sort:string}
+export function Library({library,go,loading,view,change}:{library:Series[];go:Go;loading:boolean;view:LibraryView;change:(view:LibraryView)=>void}) {
+  const {filter,sort}=view
   const match=filter.trim().toLowerCase()
   const choices=library.filter(s=>(s.title+' '+(s.originalTitle??'')+' '+s.alt_titles).toLowerCase().includes(match))
-  const [sort,setSort]=useState('saved')
   const items=sort==='alpha'?[...choices].sort((a,b)=>a.title.localeCompare(b.title)):choices
   return <>
-    <div className="title-line"><h1>我的書庫</h1>{library.length>0 && <div className="tools"><label className="filter"><Search/><input type="search" aria-label="搜尋書庫" placeholder="搜尋書庫" value={filter} onChange={e=>setFilter(e.target.value)}/></label><GlassSelect label="書庫排序" value={sort} onChange={setSort}><option value="saved">最近更新</option><option value="alpha">按書名</option></GlassSelect></div>}</div>
+    <div className="title-line"><h1>我的書庫</h1>{library.length>0 && <div className="tools"><label className="filter"><Search/><input type="search" aria-label="搜尋書庫" placeholder="搜尋書庫" value={filter} onChange={e=>change({...view,filter:e.target.value})}/></label><GlassSelect label="書庫排序" value={sort} onChange={sort=>change({...view,sort})}><option value="saved">最近更新</option><option value="alpha">按書名</option></GlassSelect></div>}</div>
     {loading && !library.length ? <Loading/> : !library.length ? <div className="empty"><BookOpen/><h2>書庫還未有漫畫</h2><button className="primary" onClick={()=>go({area:'explore'})}>探索漫畫</button></div> :
       !items.length ? <div className="empty"><h2>書庫沒有符合的漫畫</h2><button className="quiet" onClick={()=>go({area:'explore',q:filter})}>搜尋 Comix</button></div> :
       <div className="book-grid">{items.map(s=><Card item={s} key={s.hid} open={hid=>go({area:'library',book:hid})}/>)}</div>}
