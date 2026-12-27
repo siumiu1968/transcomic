@@ -33,7 +33,7 @@ export function accountReturnPath(){
   return location.pathname+location.search
 }
 function setAccount(value:string,changed:boolean) {
-  if(activeScope===null)throw new Error(changedAccount)
+  if(activeScope===null)throw new AccessCheckError(changedAccount)
   if(!value&&!changed)return
   let expected=activeScope
   if(!expected){
@@ -48,7 +48,7 @@ function setAccount(value:string,changed:boolean) {
   if(changed||expected&&expected!==value||owner&&owner!==value){
     clearAccount()
     location.replace('/transcomic/')
-    throw new Error(changedAccount)
+    throw new AccessCheckError(changedAccount)
   }
   if(entry&&!owner){
     try{entry.replaceState({...entry.state,transcomicScope:value},'')}catch{ /* Inactive document. */ }
@@ -57,15 +57,54 @@ function setAccount(value:string,changed:boolean) {
 }
 
 export class AccessCheckError extends Error {
-  constructor() { super('暫時未能核實漫畫權限，請重試。') }
+  constructor(message='暫時未能核實漫畫權限，請重試。') { super(message) }
 }
 
 export class ConnectionError extends Error {
   constructor(message='暫時連不上漫畫服務，請檢查網絡後再試。') { super(message) }
 }
 
+export class ReaderTimeout extends ConnectionError {}
+
+export class SourceWait extends Error {
+  readonly until:number
+  constructor(message:string,until:number){super(message);this.until=until}
+}
+
+const chapterImage=/^\/source-image\?chapterId=\d+&position=\d+(?:&retry=\d+)?$/
+
+export async function sourcePage(url:string,signal:AbortSignal) {
+  const path=url.slice(base.length)
+  if(!url.startsWith(base)||!chapterImage.test(path))throw Error('無效頁面')
+  const image=await request(path,{signal,headers:{Accept:'image/webp, application/json'}})
+  if(!(image instanceof Blob)||!image.size)throw new ConnectionError()
+  return image
+}
+
 async function request(path:string, init?: RequestInit) {
-  if(activeScope===null)throw new Error(changedAccount)
+  if(activeScope===null)throw new AccessCheckError(changedAccount)
+  const metadata=/^\/chapters\/\d+\/pages$/.test(path)
+  const source=chapterImage.test(path)
+  if(metadata||source) {
+    const controller=new AbortController()
+    const abort=()=>controller.abort()
+    init?.signal?.throwIfAborted()
+    init?.signal?.addEventListener('abort',abort,{once:true})
+    const timer=setTimeout(abort,source?24_000:18_000)
+    try{return await readResponse(path,{...init,signal:controller.signal},true)}
+    catch(e){
+      init?.signal?.throwIfAborted()
+      if(controller.signal.aborted)throw new ReaderTimeout(source?'圖片載入逾時。':'漫畫頁面載入逾時。')
+      throw e
+    }finally{
+      clearTimeout(timer)
+      init?.signal?.removeEventListener('abort',abort)
+    }
+  }
+  return readResponse(path,init,false)
+}
+
+async function readResponse(path:string, init:RequestInit|undefined, reader:boolean) {
   const local=path==='/library'||path==='/translation-status'||path==='/reading'||path.includes('?local=1')
   const timeout=local?12_000:(path==='/jobs'||path.startsWith('/jobs?'))?15_000:0
   const signal=timeout&&typeof AbortSignal.any==='function'
@@ -87,6 +126,24 @@ async function request(path:string, init?: RequestInit) {
     // Only Aulama ID can confirm that the shared session has expired.
     throw new AccessCheckError()
   }
+  if(response.ok&&chapterImage.test(path)&&response.headers.get('content-type')?.split(';')[0]==='image/webp'){
+    init?.signal?.throwIfAborted()
+    setAccount(response.headers.get('X-Transcomic-Scope')??'',false)
+    const blob=await response.blob()
+    init?.signal?.throwIfAborted()
+    setAccount(response.headers.get('X-Transcomic-Scope')??'',false)
+    return blob
+  }
+  const wait=response.headers.get('Retry-After')
+  if(reader&&!response.ok&&wait){
+    const until=/^\d+$/.test(wait)?Date.now()+Number(wait)*1000:Date.parse(wait)
+    if(Number.isFinite(until)){
+      const reason=await response.json().catch(()=>null)
+      init?.signal?.throwIfAborted()
+      setAccount(response.headers.get('X-Transcomic-Scope')??'',response.status===409&&reason?.error===changedAccount)
+      throw new SourceWait(typeof reason?.error==='string'&&reason.error||'來源暫時無法提供圖片。',Math.max(Date.now()+1000,until))
+    }
+  }
   if (!response.headers.get('content-type')?.includes('application/json')) {
     void response.body?.cancel().catch(()=>{})
     const message='未能連接漫畫服務，請稍後再試。'
@@ -103,6 +160,11 @@ async function request(path:string, init?: RequestInit) {
   init?.signal?.throwIfAborted()
   // The gateway returns a scope mismatch before adding its normal scope header.
   setAccount(response.headers.get('X-Transcomic-Scope')??'',response.status===409&&body.error===changedAccount)
+  if(!response.ok&&reader){
+    const message=body.error??'未能載入漫畫。'
+    if(/驗證|已暫停|拒絕|403|存取權限|次數已達上限/.test(message)||response.status<500)throw new SourceWait(message,0)
+    throw new ConnectionError(message)
+  }
   if (!response.ok) throw new Error(body.error ?? '未能完成操作，請再試。')
   if(path==='/library') {
     const list=(body as {marks?:Mark[]}).marks
@@ -126,7 +188,7 @@ export async function api<T>(path:string, init?:RequestInit):Promise<T>{
     init?.signal?.throwIfAborted()
     try{return await request(path,init) as T}
     catch(e){
-      if(!(e instanceof ConnectionError)||(init?.method??'GET')!=='GET'||i>=delays.length)throw e
+      if(!(e instanceof ConnectionError)||e instanceof ReaderTimeout||(init?.method??'GET')!=='GET'||i>=delays.length)throw e
       await waitForRetry(delays[i],init?.signal)
     }
   }

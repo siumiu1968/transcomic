@@ -1,19 +1,28 @@
 import type { ReaderPage } from './types'
-import { waitForRetry } from './api'
+import { AccessCheckError, ConnectionError, ReaderTimeout, sourcePage, SourceWait, waitForRetry } from './api'
 import { loadImage } from './covers'
 
 // Do not hold a reader open on a dead connection or retry off-screen pages.
-export async function loadPageImage(img:HTMLImageElement, url:string, signal:AbortSignal, retry:boolean) {
+export async function loadPageImage(img:HTMLImageElement, url:string, signal:AbortSignal, retry:boolean, foreground=()=>true) {
   const delays=[0,500,1500]
   for(const [attempt,delay] of delays.entries()){
     if(delay)await waitForRetry(delay,signal)
     signal.throwIfAborted()
+    if(attempt&&!foreground())throw new ConnectionError('圖片暫時無法載入。')
     const suffix=retry||attempt?(url.includes('?')?'&':'?')+'retry='+Date.now():''
     try{
-      await loadImage(img,url+suffix,signal,30_000)
+      if(url.startsWith('/transcomic/api/source-image?chapterId=')){
+        const blob=await sourcePage(url+suffix,signal)
+        signal.throwIfAborted()
+        const objectUrl=URL.createObjectURL(blob)
+        try{await loadImage(img,objectUrl,signal,8000)}
+        finally{URL.revokeObjectURL(objectUrl)}
+      }else await loadImage(img,url+suffix,signal,15_000)
       return
     }catch(e){
-      if(signal.aborted||attempt===delays.length-1||navigator.onLine===false)throw e
+      if(signal.aborted||e instanceof SourceWait||e instanceof AccessCheckError)throw e
+      if(!foreground()||attempt===delays.length-1||navigator.onLine===false||e instanceof ReaderTimeout)
+        throw e instanceof ConnectionError?e:new ConnectionError('圖片暫時無法載入。')
     }
   }
 }
@@ -33,8 +42,7 @@ export function androidTapStep(layout:'long'|'single'|'double',rtl:boolean,zoom:
   return (at<1/3)===reverse?1:-1
 }
 
-// A strip can show several short pages at once. Keep one neighbour on each
-// side without loading every intervening page when the reader jumps.
+// Only the viewport is high priority. The download window is separate.
 export function observeStrip(view:HTMLElement,show:(pages:Set<number>)=>void){
   const figures=view.querySelectorAll<HTMLElement>('.page[data-index]')
   const visible=new Set<number>()
@@ -46,16 +54,62 @@ export function observeStrip(view:HTMLElement,show:(pages:Set<number>)=>void){
       if(entry.isIntersecting)visible.add(index)
       else visible.delete(index)
     }
-    const pages=new Set<number>()
-    for(const n of visible){
-      if(n>0)pages.add(n-1)
-      pages.add(n)
-      if(n+1<figures.length)pages.add(n+1)
-    }
-    show(pages)
+    show(new Set(visible))
   },{root:view})
   figures.forEach(page=>observer.observe(page))
   return ()=>{stopped=true;observer.disconnect()}
+}
+
+export type ReaderNetwork={saveData?:boolean;effectiveType?:string;downlink?:number}
+export function readerBudget(network?:ReaderNetwork,fast=false){
+  if(network?.saveData||/2g/.test(network?.effectiveType??''))return {ahead:0,parallel:0}
+  if(network?.effectiveType==='3g'||(network?.downlink??Infinity)<2)return {ahead:2,parallel:1}
+  return {ahead:fast?5:3,parallel:fast?3:2}
+}
+
+export function pageUrl(page:ReaderPage,translated:boolean){
+  return translated&&page.premiumUrl||page.originalUrl
+}
+
+// Retain decoded neighbours, but only start a few new requests at a time.
+// A cold chapter shares one source reader, so never queue a long run there.
+export function downloadWindow(pages:ReaderPage[],layout:'long'|'single'|'double',current:number,
+  viewport:Set<number>,status:Map<string,boolean>,translated:boolean,direction:number,budget:ReturnType<typeof readerBudget>){
+  const spread=readingWindow(pages,current,layout==='double')
+  const visible=new Set<number>()
+  if(layout==='long')for(const index of viewport){
+    if(Number.isInteger(index)&&index>=0&&index<pages.length)visible.add(index)
+  }
+  if(layout!=='long'||!visible.size)for(let n=spread.first;n<spread.after;n++)visible.add(n)
+  const mounted=new Set(visible)
+  if(!budget.ahead||!pages.length)return {visible,mounted}
+  const url=(i:number)=>pageUrl(pages[i],translated)
+  const pending=[...visible].some(i=>!status.has(url(i)))
+  const cold=(i:number)=>url(i).includes('/source-image?')
+  let sourceBusy=[...visible].some(i=>cold(i)&&!status.get(url(i)))
+  let slots=budget.parallel
+  const consider=(i:number)=>{
+    if(i<0||i>=pages.length||mounted.has(i))return
+    if(status.has(url(i))){
+      mounted.add(i)
+      if(cold(i)&&!status.get(url(i)))sourceBusy=true
+    }else if(slots>0&&(!cold(i)||!pending&&!sourceBusy)){
+      mounted.add(i)
+      if(cold(i))sourceBusy=true
+      slots--
+    }
+  }
+  if(layout==='long'){
+    const first=Math.min(...visible),last=Math.max(...visible)
+    const edge=direction>0?last:first
+    for(let n=1;n<=budget.ahead;n++)consider(edge+n*direction)
+    const behind=direction>0?first-1:last+1
+    if(pages[behind]&&status.get(url(behind)))mounted.add(behind)
+  }else if(!pending&&spread.after<pages.length){
+    const next=readingWindow(pages,spread.after,layout==='double')
+    for(let n=next.first;n<next.after;n++)consider(n)
+  }
+  return {visible,mounted}
 }
 
 // Keep the cover, back cover, wide spreads and vertical strips on their own.
