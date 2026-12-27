@@ -13,7 +13,6 @@
   },
   "dependencies": {
     "express": "^5.2.1",
-    "glisse": "1.0.2",
     "lucide-react": "^0.577.0",
     "openai": "^6.27.0",
     "opencc-js": "1.4.2",
