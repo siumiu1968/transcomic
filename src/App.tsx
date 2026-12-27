@@ -1,8 +1,9 @@
-import { Component, lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { BookMarked, Compass, Languages, ListChecks, Moon, Sun } from 'lucide-react'
 import { AccessCheckError, api, ConnectionError, errorText, hrefFor, parseRoute, readLocal, recoveryDelay, resumeReadingSync, writeLocal } from './api'
 import { useAutoRecover } from './useReconnect'
 import { Account } from './Account'
+import AndroidDock from './AndroidDock'
 import { useAccount } from './useAccount'
 import { BookView } from './BookView'
 import { useCardTravel } from './cardTravel'
@@ -18,20 +19,12 @@ const areas = [
   {id:'library', label:'我的書庫',icon:BookMarked},
   {id:'jobs', label:'翻譯進度',icon:ListChecks},
 ] as const
-// Use the same self-contained, versioned module as Anime. Load it only in
-// Android and leave the native navigation links usable while it downloads.
-const animeNavigation='/transcomic/assets/anime-glisse-nav-e3e30a4dffe0.js'
-const AndroidDock=lazy(async()=>{
-  const [dock]=await Promise.all([import('./AndroidDock'),import(/* @vite-ignore */ animeNavigation)])
-  if(typeof window.__aulamaGlisseNavigation!=='function')throw new Error('導覽未能載入')
-  return dock
-})
 const supportsDock=typeof CSS!=='undefined'&&CSS.supports('width','1cqi')&&CSS.supports('color','color-mix(in srgb,black,white)')
 class DockBoundary extends Component<{children:ReactNode;fallback:ReactNode}> {
   state={failed:false}
   static getDerivedStateFromError(){return {failed:true}}
   render(){
-    return this.state.failed?this.props.fallback:<Suspense fallback={this.props.fallback}>{this.props.children}</Suspense>
+    return this.state.failed?this.props.fallback:this.props.children
   }
 }
 
@@ -262,7 +255,7 @@ export default function App({android}: {android:boolean}) {
             <img src="/transcomic/logo-1954c1ff.png" width="46" height="46" alt=""/><span>TransComic</span>
           </a>
           {android&&supportsDock?<DockBoundary fallback={navigation}>
-            <AndroidDock areas={areas} selected={route.area} active={active} go={go} dark={dark} keyboard={keyboard}/>
+            <AndroidDock fallback={navigation} areas={areas} selected={route.area} active={active} go={go} dark={dark} keyboard={keyboard}/>
           </DockBoundary>:navigation}
           <div className="mast-end">
             <a className="translate-link" href="/translate/" aria-label="返回 Aulama Translate"><Languages/><span>Translate</span></a>
