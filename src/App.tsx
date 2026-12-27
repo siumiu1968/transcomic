@@ -81,7 +81,7 @@ export default function App({android}: {android:boolean}) {
     const href=hrefFor(next)
     // Return to the actual list or book when it is already one step behind us.
     // Deep links and readers opened from Continue still need the replacement.
-    if(replace&&!next.read&&history.state?.transcomicParent===href&&history.length>1){
+    if(!next.read&&history.state?.transcomicParent===href&&history.length>1){
       history.back()
       return
     }

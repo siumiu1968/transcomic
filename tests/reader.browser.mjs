@@ -108,10 +108,11 @@ test('Android reader chapter navigation',async t=>{
     if(p==='/transcomic/api/jobs'){jobCalls++;return json({items:[]})}
     if(p==='/transcomic/api/books/demo')return json({book:{series,details:{},chapters,complete:true,refreshed:Date.now()}})
     if(p==='/transcomic/api/reading')return json({})
+    if(p==='/transcomic/api/chapters/42/previews')return json({images:{}})
     const chapter=chapters.find(c=>p==='/transcomic/api/chapters/'+c.id+'/pages')
     if(chapter){
       const pages=Array.from({length:chapter.id===41?5:3},(_,i)=>({
-        position:i+1,width:80,height:120,originalUrl:'/transcomic/api/media/original/'+chapter.id+'/'+(i+1)
+        position:i+1,width:80,height:120,editVersion:'test',originalUrl:'/transcomic/api/media/original/'+chapter.id+'/'+(i+1)
       }))
       return json({series,chapter,pages})
     }
@@ -162,6 +163,51 @@ test('Android reader chapter navigation',async t=>{
       assert.equal(await offset(),0)
     }
     assert.ok(jobCalls>0)
+  })
+  await t.test('missing previews never move a page under a finger',async()=>{
+    await page.goto(home+'?book=demo&read=42&layout=single')
+    await page.locator('.page.ready[data-index="0"]').waitFor()
+    const requested=page.waitForRequest(/\/42\/previews\?/)
+    let release
+    const held=new Promise(resolve=>{release=resolve})
+    await page.route(/\/42\/previews\?/,async route=>{
+      await held
+      await route.fulfill({json:{images:{}},headers:{'X-Transcomic-Scope':'demo'}})
+    },{times:1})
+    await button('頁面目錄').tap()
+    await requested
+    const target=button('第 2 頁')
+    await page.locator('.reader-directory').evaluate(el=>Promise.allSettled(el.getAnimations({subtree:true}).map(a=>a.finished)))
+    const before=await target.boundingBox()
+    const response=page.waitForResponse(/\/42\/previews\?/)
+    release()
+    await (await response).finished()
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))))
+    assert.deepEqual(await target.boundingBox(),before)
+    await page.touchscreen.tap(before.x+before.width/2,before.y+before.height/2)
+    await page.locator('.page.ready[data-index="1"]').waitFor()
+    assert.equal(await page.getByRole('slider').inputValue(),'2')
+  })
+  await t.test('floating controls leave the comic in place and the selection label blocks taps',async()=>{
+    await page.goto(home+'?book=demo&read=42&layout=long')
+    const image=page.locator('.page.ready[data-index="0"] img')
+    await image.waitFor()
+    const frame=await image.boundingBox()
+    for(const area of ['.reader-header','.reader-footer']){
+      assert.equal(await page.locator(area).evaluate(el=>getComputedStyle(el).backgroundColor),'rgba(0, 0, 0, 0)')
+    }
+    await page.touchscreen.tap(195,422)
+    await page.locator('.reader.immersive').waitFor()
+    assert.deepEqual(await image.boundingBox(),frame)
+    await page.touchscreen.tap(195,422)
+    await page.locator('.reader:not(.immersive)').waitFor()
+    assert.deepEqual(await image.boundingBox(),frame)
+    await button('AI 修圖').tap()
+    const select=button('選取第 1 頁修圖')
+    await select.tap()
+    await page.locator('.edit-header>b').tap()
+    assert.equal(await select.getAttribute('aria-pressed'),'true')
+    await button('取消').tap()
   })
   await t.test('the last chapter links to its catalogue even when resumed from home',async()=>{
     await page.goto(home)
