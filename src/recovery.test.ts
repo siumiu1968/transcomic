@@ -2,11 +2,14 @@
 import assert from 'node:assert/strict'
 import test, {type TestContext} from 'node:test'
 import { AccessCheckError, api, ConnectionError, sourcePage, SourceWait } from './api'
-import { loadPageImage } from './reading'
+import { loadPageImage, readerRetryAfter } from './reading'
 
 const flush=()=>new Promise<void>(resolve=>setImmediate(resolve))
 const source='/transcomic/api/source-image?chapterId=42&position=3'
 const metadata='/chapters/42/pages'
+const version='da18e1b3-a55d-405c-86e0-ab6d6273b0a0'
+const cached='/transcomic/api/media/original/42/3'
+const batch='/transcomic/api/premium/batch/42/2?v='+version
 
 function browser(t:TestContext,globals:Record<string,unknown>){
   for(const [key,value] of Object.entries(globals)){
@@ -58,23 +61,22 @@ test('loss of a reply never resubmits a mutation or continues a cancelled read',
 test('an interrupted image retains its version and a departed page cancels further loads',async t=>{
   t.mock.timers.enable({apis:['setTimeout']})
   const urls:string[]=[]
-  const src='/transcomic/api/premium/batch/42/2?v=version'
-  const image={
-    set src(url:string){urls.push(url)},naturalWidth:800,
-    removeAttribute(){},onerror:null,onload:null
-  } as unknown as HTMLImageElement
+  t.mock.method(globalThis,'fetch',async (url:string)=>{
+    urls.push(url)
+    if(urls.length===1)throw new TypeError('Failed to fetch')
+    return new Response('png',{headers:{'Content-Type':'image/png'}})
+  })
+  const image={naturalWidth:800,removeAttribute(){}} as unknown as HTMLImageElement
   const ctrl=new AbortController()
-  const loading=loadPageImage(image,src,ctrl.signal,false)
-  image.onerror!(new Event('error'))
+  const loading=loadPageImage(image,batch,ctrl.signal,false)
   await flush()
   t.mock.timers.tick(500)
   await flush()
-  assert.equal(urls[0],src)
-  assert.ok(urls[1].startsWith(src+'&retry='))
+  assert.equal(urls[0],batch)
+  assert.ok(urls[1].startsWith(batch+'&retry='))
   image.onload!(new Event('load'))
   await loading
-  const next=assert.rejects(loadPageImage(image,src,ctrl.signal,true),{name:'AbortError'})
-  image.onerror!(new Event('error'))
+  const next=assert.rejects(loadPageImage(image,batch,ctrl.signal,true),{name:'AbortError'})
   await flush()
   ctrl.abort()
   await next
@@ -82,31 +84,31 @@ test('an interrupted image retains its version and a departed page cancels furth
   assert.equal(urls.length,3)
 })
 
-test('a hanging image cannot leave the spinner on screen forever',async t=>{
+test('a hung image decode has a deadline and only one cache repair attempt',async t=>{
   t.mock.timers.enable({apis:['setTimeout']})
-  let requests=0
-  const img={set src(_url:string){requests++},removeAttribute(){}} as unknown as HTMLImageElement
-  const stopped=assert.rejects(loadPageImage(img,'/image',new AbortController().signal,false),/圖片/)
-  for(const delay of [15_000,500,15_000,1500,15_000]){
+  const fetch=t.mock.method(globalThis,'fetch',async()=>new Response('webp',{headers:{'Content-Type':'image/webp'}}))
+  const img={removeAttribute(){}} as unknown as HTMLImageElement
+  const stopped=assert.rejects(loadPageImage(img,cached,new AbortController().signal,false),/圖片/)
+  await flush()
+  for(const delay of [8000,500,8000]){
     t.mock.timers.tick(delay)
     await flush()
   }
   await stopped
-  assert.equal(requests,3)
+  assert.equal(fetch.mock.callCount(),2)
 })
 
 test('a visible image that moves off screen during backoff does not make another request',async t=>{
   t.mock.timers.enable({apis:['setTimeout']})
-  let visible=true,requests=0
-  const img={set src(_url:string){requests++},removeAttribute(){}} as unknown as HTMLImageElement
+  let visible=true
+  const fetch=t.mock.method(globalThis,'fetch',async()=>new Response(null,{status:503}))
   const ctrl=new AbortController()
-  const ended=loadPageImage(img,'/image',ctrl.signal,false,()=>visible).catch(error=>error)
-  img.onerror!(new Event('error'))
+  const ended=loadPageImage({} as HTMLImageElement,cached,ctrl.signal,false,()=>visible).catch(error=>error)
   await flush()
   visible=false
   t.mock.timers.tick(500)
   await flush()
-  assert.equal(requests,1)
+  assert.equal(fetch.mock.callCount(),1)
   assert.ok((await ended) instanceof ConnectionError)
 })
 
@@ -243,8 +245,63 @@ test('a page response from another account is rejected before using a WebP body 
 
 test('a source URL outside the exact chapter image route never gets account headers',async t=>{
   const fetch=t.mock.method(globalThis,'fetch',async()=>new Response())
-  for(const url of ['https://example.com'+source,source+'&url=/private',source+'#extra',source+'&retry=x','/transcomic/api/jobs']){
+  for(const url of ['https://example.com'+source,source+'&url=/private',source+'#extra',source+'&retry=x','/transcomic/api/jobs',
+    'https://example.com'+cached,cached+'?url=other',cached+'?retry=1&retry=2',cached+'/../4',batch+'&extra=x',
+    '/transcomic/api/premium/'+version+'/result','/transcomic/api/premium/batch','/transcomic/api/media/private/42/3']){
     await assert.rejects(sourcePage(url,new AbortController().signal),/無效頁面/)
+    await assert.rejects(loadPageImage({} as HTMLImageElement,url,new AbortController().signal,false),/無效頁面/)
   }
   assert.equal(fetch.mock.callCount(),0)
+})
+
+test('only recoverable outages and timed rate limits schedule another read',()=>{
+  assert.equal(readerRetryAfter(new ConnectionError()),0)
+  assert.equal(readerRetryAfter(new SourceWait('Comix 請求次數已達上限，請稍後再試。',123)),123)
+  for(const error of [new AccessCheckError(),new Error('無效圖片'),new SourceWait('找不到章節',0),
+    new SourceWait('Comix 暫時拒絕提供此頁圖片（403）。',123),new SourceWait('Comix 需要人機驗證。',123)]){
+    assert.equal(readerRetryAfter(error),undefined)
+  }
+})
+
+test('cached originals, saved translations and manual edits accept only image bodies',async t=>{
+  let type='image/jpeg',body='jpeg'
+  const fetch=t.mock.method(globalThis,'fetch',async()=>new Response(body,{headers:{'Content-Type':type}}))
+  const signal=new AbortController().signal
+  const lettering=batch.replace('/batch/','/lettering/')
+  for(const url of [cached,cached+'?retry=1',batch,lettering,lettering+'&layout=2',lettering+'&layout=3&retry=2',
+    '/transcomic/api/media/translated/42/3?lang=zh-Hans&retry=3','/transcomic/api/premium/'+version+'/pages/2?retry=4']){
+    assert.equal((await sourcePage(url,signal)).size,4)
+  }
+  for(type of ['text/html','application/json','image/svg+xml']){
+    await assert.rejects(sourcePage(cached,signal),/圖片內容無效/)
+  }
+  type='image/png'
+  body=''
+  await assert.rejects(sourcePage(cached,signal),/圖片內容無效/)
+  assert.equal(fetch.mock.callCount(),12)
+})
+
+test('queued image probes are serial, skip departed pages and stop at a persistent failure',async t=>{
+  const calls:string[]=[]
+  let release!:()=>void
+  const held=new Promise<void>(resolve=>{release=resolve})
+  t.mock.method(globalThis,'fetch',async (url:string)=>{
+    calls.push(url)
+    await held
+    return new Response(null,{status:404})
+  })
+  const ctrl=new AbortController()
+  let visible=true
+  const read=(url:string,here?:()=>boolean)=>loadPageImage({} as HTMLImageElement,url,ctrl.signal,true,here).catch(e=>e)
+  const first=read(cached),second=read(source,()=>visible),third=read(batch)
+  await flush()
+  assert.equal(calls.length,1)
+  visible=false
+  release()
+  const failures=await Promise.all([first,second,third])
+  assert.equal(calls.length,2)
+  assert.ok(calls[0].startsWith(cached+'?retry='))
+  assert.ok(calls[1].startsWith(batch+'&retry='))
+  assert.ok(failures[1] instanceof ConnectionError)
+  for(const i of [0,2])assert.equal(readerRetryAfter(failures[i]),undefined)
 })

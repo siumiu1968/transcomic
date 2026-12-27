@@ -2,7 +2,7 @@ import { editionRows, readingSequence } from './workbench'
 import { existingTranslations } from './translationSources'
 import { ChromeImport } from './ChromeImport'
 import { PageDirectory } from './PageDirectory'
-import { androidTapStep, bindPinch, captureAnchor, downloadWindow, loadPageImage, observeStrip, pageUrl, readerBudget, readingWindow, restoreAnchor, translatedPage, type Anchor, type ReaderNetwork } from './reading'
+import { androidTapStep, bindPinch, captureAnchor, downloadWindow, loadPageImage, observeStrip, pageUrl, readerBudget, readerRetryAfter, readingWindow, restoreAnchor, translatedPage, type Anchor, type ReaderNetwork } from './reading'
 import { useReconnect } from './useReconnect'
 import { GlassSelect } from './GlassSelect'
 import { Fold } from './Fold'
@@ -40,27 +40,32 @@ function rememberStrip(id:number,point?:Anchor){
 
 function useReaderRecovery(error:unknown,active:boolean,retry:()=>void){
   const attempts=useRef(0)
-  const transient=error instanceof ConnectionError||error instanceof SourceWait&&error.until>0
-  const until=error instanceof SourceWait?error.until:0
-  // A real reconnect, or bringing a failed prefetch on screen, gets a fresh try.
-  useReconnect(active&&transient,()=>{
-    attempts.current=0
-    if(Date.now()>=until)retry()
-  },active)
+  const handled=useRef<unknown>(undefined)
+  const until=readerRetryAfter(error)
+  const failed=active&&until!==undefined
+  const restart=useCallback(()=>{
+    // A timer, online and visibilitychange can all fire in the same turn.
+    if(until===undefined||Date.now()<until||handled.current===error)return
+    handled.current=error
+    attempts.current++
+    retry()
+  },[error,until,retry])
+  useReconnect(failed,restart,active)
   useEffect(()=>{
-    if(!active||!transient||attempts.current>=2)return
-    const due=until||Date.now()+(attempts.current?25_000:8_000)
+    if(!failed)return
+    const delay=attempts.current===0?(until?0:8_000):attempts.current===1?25_000:60_000
+    const due=Math.max(until,Date.now()+delay)
     const recover=()=>{
-      if(document.hidden||navigator.onLine===false)return
       if(Date.now()<due){timer=schedule();return}
-      attempts.current++
-      retry()
+      // Android may miss an online event while the app is in the background.
+      if(document.hidden||navigator.onLine===false){timer=setTimeout(recover,8_000);return}
+      restart()
     }
-    const schedule=()=>setTimeout(recover,Math.max(0,Math.min(due-Date.now(),2_147_483_647)))
+    const schedule=()=>setTimeout(recover,Math.min(Math.max(0,due-Date.now()),2_147_483_647))
     let timer=schedule()
     return()=>clearTimeout(timer)
-  },[active,transient,until,error,retry])
-  return ()=>{attempts.current=0;retry()}
+  },[failed,until,restart])
+  return ()=>{if(until&&Date.now()<until)return;attempts.current=0;retry()}
 }
 
 const PageImage=memo(function PageImage({page,translated,enabled,visible,paged,onResult,selected,select}:{selected?:boolean;select?:(p:ReaderPage)=>void;onResult:(url:string,result?:boolean)=>void;page:ReaderPage;translated:boolean;enabled:boolean;visible:boolean;paged:boolean}) {
@@ -78,7 +83,7 @@ const PageImage=memo(function PageImage({page,translated,enabled,visible,paged,o
     const img=image.current
     if(!enabled||!img)return
     const controller=new AbortController()
-    void loadPageImage(img,url,controller.signal,retry>0,()=>foreground.current).then(()=>{
+    void loadPageImage(img,url,controller.signal,retry>0,()=>foreground.current&&!document.hidden&&navigator.onLine!==false).then(()=>{
       if(!controller.signal.aborted){setState('ready');onResult(url,true)}
     }).catch(error=>{
       if(controller.signal.aborted)return

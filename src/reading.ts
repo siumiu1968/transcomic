@@ -1,30 +1,48 @@
 import type { ReaderPage } from './types'
-import { AccessCheckError, ConnectionError, ReaderTimeout, sourcePage, SourceWait, waitForRetry } from './api'
+import { ConnectionError, ReaderTimeout, sourcePage, SourceWait, waitForRetry } from './api'
 import { loadImage } from './covers'
 
-// Do not hold a reader open on a dead connection or retry off-screen pages.
-export async function loadPageImage(img:HTMLImageElement, url:string, signal:AbortSignal, retry:boolean, foreground=()=>true) {
-  const delays=[0,500,1500]
-  for(const [attempt,delay] of delays.entries()){
-    if(delay)await waitForRetry(delay,signal)
-    signal.throwIfAborted()
-    if(attempt&&!foreground())throw new ConnectionError('圖片暫時無法載入。')
-    const suffix=retry||attempt?(url.includes('?')?'&':'?')+'retry='+Date.now():''
-    try{
-      if(url.startsWith('/transcomic/api/source-image?chapterId=')){
+// A timed upstream refusal can still be a 403 or a verification challenge.
+export function readerRetryAfter(error:unknown){
+  if(error instanceof ConnectionError)return 0
+  if(error instanceof SourceWait&&error.until>0&&!/403|拒絕|驗證|已暫停|權限/.test(error.message))return error.until
+}
+
+// A long strip can have several visible failures. Probe just one at a time,
+// and recheck visibility once a queued page actually gets its turn.
+let recovering=Promise.resolve()
+export function loadPageImage(img:HTMLImageElement, url:string, signal:AbortSignal, retry:boolean, foreground=()=>true) {
+  const load=async()=>{
+    const delays=retry?[0]:[0,500,1500]
+    for(const [attempt,delay] of delays.entries()){
+      if(delay)await waitForRetry(delay,signal)
+      signal.throwIfAborted()
+      if((retry||attempt)&&!foreground())throw new ConnectionError('圖片暫時無法載入。')
+      const suffix=retry||attempt?(url.includes('?')?'&':'?')+'retry='+Date.now():''
+      try{
         const blob=await sourcePage(url+suffix,signal)
         signal.throwIfAborted()
         const objectUrl=URL.createObjectURL(blob)
         try{await loadImage(img,objectUrl,signal,8000)}
-        finally{URL.revokeObjectURL(objectUrl)}
-      }else await loadImage(img,url+suffix,signal,15_000)
-      return
-    }catch(e){
-      if(signal.aborted||e instanceof SourceWait||e instanceof AccessCheckError)throw e
-      if(!foreground()||attempt===delays.length-1||navigator.onLine===false||e instanceof ReaderTimeout)
-        throw e instanceof ConnectionError?e:new ConnectionError('圖片暫時無法載入。')
+        catch(e){
+          // A cached file may be truncated. Give the server one chance to
+          // repair it with a cache-busting read, then stop on a bad image.
+          if(!suffix)throw new ConnectionError('圖片暫時無法載入。')
+          throw e
+        }finally{URL.revokeObjectURL(objectUrl)}
+        return
+      }catch(e){
+        signal.throwIfAborted()
+        if(!(e instanceof ConnectionError||e instanceof TypeError))throw e
+        if(!foreground()||attempt===delays.length-1||navigator.onLine===false||e instanceof ReaderTimeout)
+          throw e instanceof ConnectionError?e:new ConnectionError('圖片暫時無法載入。')
+      }
     }
   }
+  if(!retry)return load()
+  const next=recovering.then(load)
+  recovering=next.catch(()=>{})
+  return next
 }
 
 export function translatedPage(page:ReaderPage) {
