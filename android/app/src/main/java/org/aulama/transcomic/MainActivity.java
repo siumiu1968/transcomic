@@ -40,6 +40,9 @@ import static org.aulama.transcomic.AccountFlow.*;
 /** Native entry, protected reader and session boundaries. The server is the authority on access. */
 public final class MainActivity extends ComponentActivity {
     private static final String WORKSPACE = "!!document.querySelector('transcomic-workspace')?.shadowRoot?.querySelector('.tc.android')";
+    private static final String LOGIN = entry(false, false, null).toString();
+    private static final String LIBRARY_LOGIN = LOGIN + Uri.encode("?view=library");
+    private static final String JOBS_LOGIN = LOGIN + Uri.encode("?view=jobs");
     private FrameLayout container;
     private SharedPreferences prefs;
     private UpdateManager updates;
@@ -164,7 +167,7 @@ public final class MainActivity extends ComponentActivity {
     }
 
     static boolean retryEntry(String url) {
-        return HOME.equals(url) || entry(false, false, null).toString().equals(url)
+        return HOME.equals(url) || LOGIN.equals(url) || LIBRARY_LOGIN.equals(url) || JOBS_LOGIN.equals(url)
                 || entry(true, false, null).toString().equals(url);
     }
 
@@ -295,15 +298,14 @@ public final class MainActivity extends ComponentActivity {
     }
 
     static String loginRetry(Uri uri) {
+        // A replacement WebView loses the original account guard in sessionStorage.
+        // Only generic tabs can be restored without carrying a reader's private route.
+        if (LIBRARY_LOGIN.equals(uri.toString()) || JOBS_LOGIN.equals(uri.toString())) return uri.toString();
         Uri.Builder retry = Uri.parse(ORIGIN + uri.getPath()).buildUpon();
         for (String flag : new String[]{"switch", "logout", "idle"}) {
             if ("1".equals(uri.getQueryParameter(flag))) retry.appendQueryParameter(flag, "1");
         }
-        String next = uri.getQueryParameter("next");
-        if (next == null || !(next.equals("/transcomic/") || next.startsWith("/transcomic/?"))) {
-            next = "/transcomic/";
-        }
-        return retry.appendQueryParameter("next", next).build().toString();
+        return retry.appendQueryParameter("next", "/transcomic/").build().toString();
     }
 
     private boolean probing(WebView view, int request, boolean early) {
@@ -355,7 +357,8 @@ public final class MainActivity extends ComponentActivity {
     }
 
     static boolean transientHttp(int status) {
-        return status == 408 || status == 500 || status == 502 || status == 503 || status == 504;
+        return status == 408 || status == 500 || status == 502 || status == 503 || status == 504
+                || status >= 520 && status <= 524;
     }
 
     static boolean transientNetwork(int code) {

@@ -194,15 +194,19 @@ public final class NavigationTest {
 
     @Test public void neverReplaysSubmissionsChallengesOrHandoffs() throws Exception {
         try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
-            for (String kind : new String[]{"submit", "challenge", "handoff", "switch", "denied", "auth"}) {
+            for (String kind : new String[]{"submit", "challenge", "authenticate", "handoff", "switch", "denied", "auth"}) {
                 String url = switch (kind) {
                     case "handoff" -> ORIGIN + "/hermes-auth/mobile-handoff/consume?code=unused";
                     case "switch" -> entry(false, true, null).toString();
+                    case "submit", "challenge", "authenticate" -> ORIGIN + "/login.html?next=%2Ftranscomic%2F%3Fview%3Dlibrary";
                     default -> HOME;
                 };
-                int code = kind.equals("denied") ? 403 : kind.equals("auth") ? 401 : 503;
-                Map<String, String> headers = kind.equals("challenge")
-                        ? Collections.singletonMap("cf-mitigated", "challenge") : Collections.emptyMap();
+                int code = kind.equals("denied") ? 403 : kind.equals("auth") ? 401 : 522;
+                Map<String, String> headers = switch (kind) {
+                    case "challenge" -> Collections.singletonMap("cf-mitigated", "challenge");
+                    case "authenticate" -> Collections.singletonMap("WWW-Authenticate", "Basic");
+                    default -> Collections.emptyMap();
+                };
                 activity.onActivity(a -> {
                     web = a.prepareWeb(url);
                     http(request(url, true, kind.equals("submit") ? "POST" : "GET"), code, headers);
@@ -214,6 +218,59 @@ public final class NavigationTest {
                     assertNotNull(kind, text(root, kind.equals("denied") ? "此帳戶未獲授權" : "暫時無法連線"));
                 });
             }
+        }
+    }
+
+    @Test public void expiredLibrarySessionRecoversOnlyTheLoginGet() throws Exception {
+        String login = ORIGIN + "/login.html?next=%2Ftranscomic%2F%3Fview%3Dlibrary";
+        CountDownLatch recovered = new CountDownLatch(1);
+        try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+            activity.onActivity(a -> {
+                web = a.prepareWeb(HOME);
+                web.loadDataWithBaseURL(HOME, SHELL, "text/html", "utf-8", HOME);
+            });
+            waitFor(activity, () -> web.getAlpha() == 1 && web.isAttachedToWindow());
+            activity.onActivity(a -> {
+                a.loadEntry = (next, url) -> {
+                    assertEquals(login, url);
+                    web = next;
+                    web.loadDataWithBaseURL(url, "<form>Login</form>", "text/html", "utf-8", url);
+                    recovered.countDown();
+                };
+                WebViewClient pages = web.getWebViewClient();
+                assertFalse(pages.shouldOverrideUrlLoading(web, request(login, true)));
+                pages.onPageStarted(web, login, null);
+                http(login, 524, true);
+            });
+            assertTrue(recovered.await(15, TimeUnit.SECONDS));
+            waitFor(activity, () -> web.getAlpha() == 1 && web.isAttachedToWindow());
+            assertEquals("\"Login\"", script(activity, "document.querySelector('form').textContent"));
+            activity.onActivity(a -> assertNull(text(web.getRootView(), "正在重新連線…")));
+        }
+    }
+
+    @Test public void replacementWebViewOnlyRestoresAccountIndependentTabs() {
+        String login = entry(false, false, null).toString();
+        String library = login + "%3Fview%3Dlibrary";
+        for (String tab : new String[]{library, login + "%3Fview%3Djobs"}) {
+            assertTrue(MainActivity.retryEntry(tab));
+            assertEquals(tab, MainActivity.loginRetry(Uri.parse(tab)));
+        }
+        for (String unsafe : new String[]{
+                library.replace("https:", "http:"), library.replace("aulama.org", "aulama.org.example"),
+                library.replace("login.html", "register.html"), library + "#code=unused",
+                library + "&next=%2Ftranscomic%2F", library + "&code=unused",
+                library + "%26book%3Dabc%26read%3D12", login + "%3Fq%3Dprivate",
+                login + "%3Fbook%3Dabc%26read%3D12", login + "%3Fview%3Dshelf"}) {
+            assertFalse(unsafe, MainActivity.retryEntry(unsafe));
+            assertEquals("/transcomic/", Uri.parse(MainActivity.loginRetry(Uri.parse(unsafe))).getQueryParameter("next"));
+        }
+        for (String flag : new String[]{"switch", "logout", "idle"}) {
+            String marked = library.replace("?next=", "?" + flag + "=1&next=");
+            assertFalse(MainActivity.retryEntry(marked));
+            Uri manual = Uri.parse(MainActivity.loginRetry(Uri.parse(marked)));
+            assertEquals("1", manual.getQueryParameter(flag));
+            assertEquals("/transcomic/", manual.getQueryParameter("next"));
         }
     }
 
@@ -321,8 +378,8 @@ public final class NavigationTest {
         assertTrue(MainActivity.transientNetwork(WebViewClient.ERROR_CONNECT));
         assertTrue(MainActivity.transientNetwork(WebViewClient.ERROR_TIMEOUT));
         assertFalse(MainActivity.transientNetwork(WebViewClient.ERROR_FAILED_SSL_HANDSHAKE));
-        assertTrue(MainActivity.transientHttp(503));
-        for (int code : new int[]{401,403,404,429}) assertFalse(MainActivity.transientHttp(code));
+        for (int code : new int[]{503,520,521,522,523,524}) assertTrue(MainActivity.transientHttp(code));
+        for (int code : new int[]{401,403,404,429,519,525,526}) assertFalse(MainActivity.transientHttp(code));
         assertTrue(MainActivity.retryEntry(HOME));
         assertTrue(MainActivity.retryEntry(entry(false, false, null).toString()));
         assertTrue(MainActivity.retryEntry(entry(true, false, null).toString()));
