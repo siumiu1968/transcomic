@@ -94,6 +94,7 @@ test('Android reader chapter navigation',async t=>{
   const chapters=[{id:42,number:2,page_count:3},{id:41,number:1,page_count:2}]
   const mark={...chapters[0],hid:series.hid,title:series.title,total:3,page:1,time:1}
   const home='http://127.0.0.1/transcomic/'
+  let jobCalls=0
   await page.addInitScript(()=>localStorage.setItem('transcomic:layout',JSON.stringify(new URL(location.href).searchParams.get('layout')||'long')))
   await page.route('**/*',route=>{
     const url=new URL(route.request().url()),p=url.pathname
@@ -104,7 +105,7 @@ test('Android reader chapter navigation',async t=>{
     if(p==='/transcomic/api/library')return json({items:[],marks:[mark]})
     if(p==='/transcomic/api/translation-status')return json({premium:{allowed:true,automatic:true}})
     if(p==='/transcomic/api/discover')return json({trending:[],updates:[],newTitles:[]})
-    if(p==='/transcomic/api/jobs')return json({items:[]})
+    if(p==='/transcomic/api/jobs'){jobCalls++;return json({items:[]})}
     if(p==='/transcomic/api/books/demo')return json({book:{series,details:{},chapters,complete:true,refreshed:Date.now()}})
     if(p==='/transcomic/api/reading')return json({})
     const chapter=chapters.find(c=>p==='/transcomic/api/chapters/'+c.id+'/pages')
@@ -130,6 +131,37 @@ test('Android reader chapter navigation',async t=>{
     await page.waitForURL(home+'?book=demo&read=42')
     await page.locator('.page.ready[data-index="0"]').waitFor()
     assert.equal(await page.getByRole('slider').inputValue(),'1')
+  })
+  await t.test('a long strip restores the same panel only for the matching account, chapter and page',async()=>{
+    assert.equal(jobCalls,0)
+    const key='transcomic:demo:reader:strip:demo'
+    const view=page.locator('.reader-body.long')
+    const ready=()=>page.locator('.page.ready[data-index="0"]').waitFor()
+    const offset=()=>view.evaluate(el=>el.scrollTop)
+    await page.goto(home+'?book=demo&read=42&layout=long')
+    await ready()
+    await view.evaluate(el=>{el.scrollTop=243})
+    await page.waitForFunction(key=>JSON.parse(localStorage.getItem(key))?.v>.5,key)
+    await page.reload()
+    await ready()
+    assert.ok(Math.abs(await offset()-243)<=2)
+    await button('頁面目錄').tap()
+    await button('第 1 頁').tap()
+    await page.waitForFunction(()=>document.querySelector('transcomic-workspace').shadowRoot.querySelector('.reader-body').scrollTop===0)
+    await page.reload()
+    await ready()
+    assert.equal(await offset(),0)
+    for(const saved of [{id:41,page:1,v:.8},{id:42,page:2,v:.8},{id:42,page:1,v:7},null]){
+      await page.goto(home)
+      await page.evaluate(({key,saved})=>{
+        localStorage.setItem('transcomic:other:reader:strip:demo',JSON.stringify({id:42,page:1,v:.8}))
+        localStorage.setItem(key,JSON.stringify(saved))
+      },{key,saved})
+      await page.goto(home+'?book=demo&read=42&layout=long')
+      await ready()
+      assert.equal(await offset(),0)
+    }
+    assert.ok(jobCalls>0)
   })
   await t.test('the last chapter links to its catalogue even when resumed from home',async()=>{
     await page.goto(home)

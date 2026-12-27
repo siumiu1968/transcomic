@@ -30,6 +30,14 @@ function preferences(hid?:string) {
   }
 }
 
+// The server owns the chapter and page. Keep just one relative offset per
+// book on this device, in the same account scope as the reading settings.
+function rememberStrip(id:number,point?:Anchor){
+  if(!point||point.v<0||point.v>1)return
+  const mark=readingMarks().find(m=>m.id===id)
+  if(mark?.page===point.index+1)writeLocal('reader:strip:'+mark.hid,{id,page:mark.page,v:point.v})
+}
+
 function useReaderRecovery(error:unknown,active:boolean,retry:()=>void){
   const attempts=useRef(0)
   const transient=error instanceof ConnectionError||error instanceof SourceWait&&error.until>0
@@ -156,9 +164,10 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   const [awake,setAwake]=useState(()=>readLocal('reader:awake',false))
   const [translated,setTranslated]=useState(()=>readLocal('translated',true))
   const [zoom,setZoom]=useState(1)
+  const [resume]=useState(()=>route.imagePage||route.startAtEnd?undefined:readingMarks().find(m=>m.id===chapterId))
   // Clamp this one-time entry position to the manifest, not a possibly stale catalogue count.
   const [current,setCurrent]=useState(()=>route.startAtEnd?Infinity:
-    Math.max(0,(route.imagePage??readingMarks().find(m=>m.id===chapterId)?.page??1)-1))
+    Math.max(0,(route.imagePage??resume?.page??1)-1))
   const [requestedModal,setModal]=useState<Modal>(route.imagePage?'studio':'')
   const modal=!data||(requestedModal==='studio'&&!status?.premium.allowed)?'':requestedModal
   const [fullscreen,setFullscreen]=useState(false)
@@ -201,6 +210,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   const pointer=useRef<{x:number;y:number;left:number;top:number;drag:boolean;second:boolean;time:number;moved?:boolean}|null>(null)
   const tap=useRef<{x:number;y:number;timer:number}|null>(null)
   const anchor=useRef<Anchor|undefined>(undefined)
+  const positioned=useRef(false)
   const forgetTap=useCallback(()=>{if(tap.current)window.clearTimeout(tap.current.timer);tap.current=null},[])
   useEffect(()=>{forgetTap();return forgetTap},[forgetTap,modal,layout,chapterId,selecting])
   const lock=useRef(false)
@@ -304,9 +314,14 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
     jumpFrame.current=requestAnimationFrame(()=>{
       align(pos)
       lock.current=false
-      if(view.current)anchor.current=captureAnchor(view.current,pos)
+      if(view.current){
+        anchor.current=captureAnchor(view.current,pos)
+        // An explicit jump to the same page may not emit a scroll event
+        // after the directory closes. Do not restore the pre-jump offset.
+        if(layout==='long')rememberStrip(chapterId,anchor.current)
+      }
     })
-  },[align,pageCount,forgetTap,layout,setModal])
+  },[align,pageCount,forgetTap,layout,setModal,chapterId])
   const position=useRef(current)
   useLayoutEffect(()=>{position.current=current},[current])
   useLayoutEffect(()=>{
@@ -322,8 +337,15 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   useLayoutEffect(()=>{
     if(!pageCount||!view.current)return
     align(position.current)
+    if(!positioned.current&&layout==='long'&&resume&&resume.page===position.current+1){
+      const saved=readLocal<{id:number;page:number;v:number}|null>('reader:strip:'+resume.hid,null)
+      if(saved?.id===chapterId&&saved.page===resume.page&&Number.isFinite(saved.v)&&saved.v>=0&&saved.v<=1){
+        restoreAnchor(view.current,{index:position.current,x:.5,u:.5,v:saved.v})
+      }
+    }
+    positioned.current=true
     anchor.current=captureAnchor(view.current,position.current)
-  },[pageCount,chapterId,layout,align])
+  },[pageCount,chapterId,layout,align,resume])
   useLayoutEffect(()=>{
     if(!view.current||!data||layout!=='long')return
     const el=view.current
@@ -357,7 +379,14 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
     const viewport=view.current
     // Scroll and focus restoration behind a dialog must not overwrite a saved place.
     if(!viewport||!pageCount||modal)return
-    let frame=0
+    let frame=0,timer=0
+    const persist=()=>{
+      if(!timer)return
+      clearTimeout(timer)
+      timer=0
+      rememberStrip(chapterId,anchor.current)
+    }
+    const onVisibility=()=>{if(document.hidden)persist()}
     const find=()=>{
       frame=0
       if(lock.current||document.hidden||!viewport.clientHeight)return
@@ -376,11 +405,23 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
         setCurrent(n)
       }
       anchor.current=captureAnchor(viewport,n)
+      if(layout==='long'){
+        clearTimeout(timer)
+        timer=window.setTimeout(persist,250)
+      }
     }
     const schedule=()=>{if(!frame)frame=requestAnimationFrame(find)}
     viewport.addEventListener('scroll',schedule,{passive:true})
-    return()=>{cancelAnimationFrame(frame);viewport.removeEventListener('scroll',schedule)}
-  },[layout,pageCount,modal])
+    document.addEventListener('visibilitychange',onVisibility)
+    window.addEventListener('pagehide',persist)
+    return()=>{
+      cancelAnimationFrame(frame)
+      persist()
+      viewport.removeEventListener('scroll',schedule)
+      document.removeEventListener('visibilitychange',onVisibility)
+      window.removeEventListener('pagehide',persist)
+    }
+  },[layout,pageCount,modal,chapterId])
   const translateToggle=useCallback(()=>{
     if(!any&&watch){setNotice('翻譯中，完成後會自動顯示。');setTranslated(true);return}
     if(!any){if(status?.premium.allowed)setModal('translation');return}
