@@ -11,10 +11,10 @@ const items=['冬夜','星光','夏日','遠方','霧雨','海岸'].map((title,i
 const marks=items.slice(0,3).map(({hid,title},i)=>({hid,title,id:41+i,number:1,page:3,total:10,time:Date.now()-i,cover:''}))
 const poster=await readFile(new URL('../src/reading.webp',import.meta.url))
 
-async function open(t,browser,{width=320,height=568,reduced=false,query='',stale=false,responses,cover,admin=false}){
+async function open(t,browser,{width=320,height=568,reduced=false,query='',stale=false,responses,cover,admin=false,android=true}){
   const page=await browser.newPage({viewport:{width,height},isMobile:true,hasTouch:true,
     reducedMotion:reduced?'reduce':'no-preference',colorScheme:reduced?'light':'dark',
-    userAgent:'Mozilla/5.0 (Android) TransComicAndroid/1.0',serviceWorkers:'block'})
+    userAgent:android?'Mozilla/5.0 (Android) TransComicAndroid/1.0':undefined,serviceWorkers:'block'})
   page.setDefaultTimeout(5000)
   const library=Promise.withResolvers(),refresh=Promise.withResolvers(),errors=[],queries=[]
   if(responses){
@@ -99,6 +99,10 @@ test('private verification only checks the connector and reloads the book once o
   await page.locator('.card[data-hid=tc0]').first().tap()
   const button=page.getByRole('button',{name:'顯示驗證視窗'})
   await button.waitFor()
+  const openSource=page.getByRole('link',{name:'開啟 Comix'})
+  assert.equal(await openSource.getAttribute('target'),'_self')
+  assert.equal(await openSource.getAttribute('href'),'https://comix.li/title/tc0')
+  assert.equal(await page.getByRole('button',{name:'改用 Chrome'}).count(),0)
   assert.deepEqual(focus,[false])
   await button.tap()
   await button.waitFor()
@@ -114,6 +118,32 @@ test('private verification only checks the connector and reloads the book once o
   assert.equal(reads,2)
   assert.deepEqual(focus,[false,true,false,false])
   assert.equal(await button.count(),0)
+})
+
+test('switching to Chrome during a pending verification stops polling and keeps the selected title',async t=>{
+  const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})
+  t.after(()=>browser.close())
+  const {page}=await open(t,browser,{responses:[{}],admin:true,android:false,width:1024,height:768})
+  let reads=0,checks=0
+  await page.route('**/api/comix/verification',route=>{
+    checks++
+    return route.fulfill({json:{pending:true}})
+  })
+  await page.route('**/api/books/tc0?*',route=>{
+    if(new URL(route.request().url()).searchParams.has('local'))return route.fulfill({json:{book:null}})
+    reads++
+    return route.fulfill({status:503,json:{error:'Comix 需要人機驗證。'}})
+  })
+  await page.locator('.card[data-hid=tc0]').first().click()
+  const alternative=page.getByRole('button',{name:'改用 Chrome'})
+  await page.getByRole('button',{name:'顯示驗證視窗'}).waitFor()
+  await alternative.click()
+  assert.equal(await page.getByRole('link',{name:'開啟 Comix'}).getAttribute('href'),'https://comix.li/title/tc0')
+  await page.evaluate(()=>document.documentElement.dataset.transcomicChrome='1')
+  const button=page.getByRole('button',{name:'從 Chrome 匯入目錄'})
+  assert.equal(await button.getAttribute('data-comix-hid'),'tc0')
+  await page.clock.fastForward(16_000)
+  assert.deepEqual([reads,checks],[1,1])
 })
 
 test('a refused Android catalogue keeps saved chapters usable and picks up a completed import on return',async t=>{

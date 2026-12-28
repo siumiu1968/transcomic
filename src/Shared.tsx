@@ -33,13 +33,15 @@ export function Message({ children, retry }: { children: ReactNode; retry?: () =
 export const verificationMessage='Comix 需要人機驗證。'
 // Check only our private connector. Never re-request the refused document
 // until the original tab shows the expected source content.
-export function VerifyComix({retry,children}:{retry:()=>void;children:ReactNode}){
+export function VerifyComix({retry,children,alternative}:{retry:()=>void;children:ReactNode;alternative?:'chrome'|{url:string}}){
   const resume=useRef(retry)
   const accepted=useRef(false)
+  const [manual,setManual]=useState(false)
   const [phase,setPhase]=useState<'checking'|'pending'|'closed'>('checking')
   const [focus,setFocus]=useState(0)
   useLayoutEffect(()=>{resume.current=retry},[retry])
   useEffect(()=>{
+    if(manual)return
     let raise=focus>0
     return watchRead(async signal=>{
       const request=api<{pending:boolean;completed?:boolean}>('/comix/verification',{
@@ -54,12 +56,16 @@ export function VerifyComix({retry,children}:{retry:()=>void;children:ReactNode}
         resume.current()
       }else setPhase('closed')
       return false
-    },4000,e=>{if(!(e instanceof ConnectionError))setPhase('closed')})
-  },[focus])
-  if(phase==='closed')return children
+    },4000,()=>setManual(true))
+  },[focus,manual])
+  if(manual||phase==='closed')return children
   return <div role="status" className="notice verify-comix">
-    <span>{phase==='checking'?'正在確認驗證狀態…':'請在私人桌面的 Comix 視窗完成驗證，完成後會自動載入。'}</span>
-    {phase==='pending'&&<button type="button" className="secondary" onClick={()=>{setPhase('checking');setFocus(n=>n+1)}}>顯示驗證視窗</button>}
+    <span>{phase==='checking'?'正在確認驗證狀態…':'私人桌面通過驗證後會自動載入。'}</span>
+    <div className="import-actions">
+      {phase==='pending'&&<button type="button" className="secondary" onClick={()=>{setPhase('checking');setFocus(n=>n+1)}}>顯示驗證視窗</button>}
+      {alternative==='chrome'?<button type="button" className="quiet" onClick={()=>setManual(true)}>改用 Chrome</button>:
+        alternative&&<a className="quiet" href={alternative.url} target="_self" rel="noreferrer">開啟 Comix</a>}
+    </div>
   </div>
 }
 export function Toast({message,dismiss}:{message:string;dismiss?:()=>void}){
