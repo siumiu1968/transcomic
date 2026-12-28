@@ -134,6 +134,7 @@ export function BookView({ android, hid, preview, go, route, status, jobs, refre
     }
     document.addEventListener('visibilitychange',check,{signal})
     window.addEventListener('focus',check,{signal})
+    if(android)window.addEventListener('transcomic:resume',check,{signal})
     return ()=>ctrl.abort()
   },[android,hid,restricted,book])
   useEffect(()=>{

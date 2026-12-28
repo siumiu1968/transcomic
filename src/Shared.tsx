@@ -56,7 +56,7 @@ export function VerifyComix({retry,children,alternative}:{retry:()=>void;childre
         resume.current()
       }else setPhase('closed')
       return false
-    },4000,()=>setManual(true))
+    },4000,e=>{if(!(e instanceof ConnectionError))setManual(true)},true)
   },[focus,manual])
   if(manual||phase==='closed')return children
   return <div role="status" className="notice verify-comix">
