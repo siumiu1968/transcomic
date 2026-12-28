@@ -296,6 +296,118 @@ test('closed verification windows do not leave future requests stuck',async t=>{
     assert.deepEqual(await client.verificationState(true),{pending:false})
   }finally{config.browserHeadless=headless;await client.close()}
 })
+test('a document can finish its own verification without a second goto or a mirror',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2018,9,1)})
+  let navigations=0,waits=0
+  const url='https://comix.li/title/xy56-title'
+  const frame={url:()=>url}
+  const response=(path:string,status:number,headers:Record<string,string>={},isDocument=true)=>({
+    url:()=>path,frame:()=>frame,status:()=>status,ok:()=>status===200,headers:()=>({'content-type':'text/html',...headers}),
+    request:()=>({isNavigationRequest:()=>isDocument}),
+    text:async()=>'<script id="initial-data">'+JSON.stringify({queries:{[JSON.stringify(['manga','detail','xy56'])]:{
+      hid:'xy56',title:'Sample',contentRating:'safe'
+    }}})+'</script>'
+  }) as unknown as Response
+  let next:Response|undefined=response(url,200)
+  let retry=''
+  t.mock.method(chromium,'launch',async()=>{
+    const stub=browserStub({url:()=>url})
+    const ctx=await stub.browser.newContext()
+    const page=await ctx.newPage()
+    const listeners=new Set<(res:Response)=>void>()
+    Object.assign(page,{
+      mainFrame:()=>frame,
+      on:(name:string,cb:(res:Response)=>void)=>{if(name==='response')listeners.add(cb)},
+      off:(name:string,cb:(res:Response)=>void)=>{if(name==='response')listeners.delete(cb)},
+      goto:async()=>{navigations++;return response(url,403,{'cf-mitigated':'challenge','retry-after':retry})},
+      waitForEvent:async(name:string,options:{predicate:(f:unknown)=>boolean})=>{
+        waits++
+        assert.equal(name,'framenavigated')
+        assert.equal(options.predicate({}),false)
+        assert.equal(options.predicate(frame),false)
+        if(!next)throw Object.assign(new Error('Timeout 10000ms exceeded'),{name:'TimeoutError'})
+        for(const send of listeners){send(next);send(response(url,200,{},false))}
+        assert.equal(options.predicate(frame),true)
+        return frame
+      }
+    })
+    return stub.browser
+  })
+  const client=new ComixClient()
+  try{
+    assert.equal((await client.book('xy56')).series.hid,'xy56')
+    assert.equal(getComixStatus().blocked,false)
+    for(next of [undefined,response('https://example.org/title/xy56-title',200),response(url+'-unrelated',200),
+      response(url,403,{'cf-mitigated':'challenge'}),response(url,503)]){
+      await assert.rejects(client.book('xy56'),/驗證/)
+      assert.equal(getComixStatus().blocked,true)
+      t.mock.timers.tick(300_001)
+    }
+    next=response(url,429,{'retry-after':'900'})
+    await assert.rejects(client.book('xy56'),/已達上限/)
+    t.mock.timers.tick(300_001)
+    assert.equal(getComixStatus().blocked,true)
+    t.mock.timers.tick(600_000)
+    retry='900'
+    await assert.rejects(client.book('xy56'),/驗證/)
+    assert.equal(navigations,8)
+    assert.equal(waits,7)
+  }finally{await client.close()}
+})
+test('an interactive document waits for the original human verification tab, including history changes',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2018,11,1)})
+  const target='https://comix.li/title/xy78-title'
+  let url=target,ready=false,focus=0,navigations=0
+  const stub=browserStub({url:()=>url,ready:()=>ready,focus:()=>{focus++}})
+  const ctx=await stub.browser.newContext()
+  const page=await ctx.newPage()
+  Object.assign(page,{
+    goto:async()=>{
+      navigations++
+      return {url:()=>target,status:()=>403,headers:()=>({'cf-mitigated':'challenge','content-type':'text/html'})}
+    },
+    waitForEvent:async()=>null
+  })
+  t.mock.method(chromium,'launch',async()=>stub.browser)
+  const client=new ComixClient()
+  const headless=config.browserHeadless
+  try{
+    config.browserHeadless=false
+    await assert.rejects(client.book('xy78'),{message:verificationMessage})
+    url=target+'?changed=1'
+    assert.deepEqual(await client.verificationState(false),{pending:true})
+    await assert.rejects(client.search('another'),{message:verificationMessage})
+    assert.deepEqual(await client.verificationState(true),{pending:true})
+    assert.equal(focus,1)
+    assert.equal(navigations,1)
+    ready=true
+    assert.deepEqual(await client.verificationState(false),{pending:false,completed:true})
+    ready=false
+    await assert.rejects(client.book('xy78'),{message:verificationMessage})
+    url=target+'-other'
+    ready=true
+    assert.deepEqual(await client.verificationState(true),{pending:false})
+    assert.equal(focus,1)
+    assert.equal(navigations,2)
+  }finally{config.browserHeadless=headless;await client.close()}
+})
+test('a missing desktop falls back only at launch and never offers an invisible tab',async t=>{
+  const headless=config.browserHeadless
+  const stub=browserStub({chapterStatus:403,captcha:true})
+  const client=new ComixClient()
+  const modes:boolean[]=[]
+  t.mock.method(chromium,'launch',async({headless}:{headless:boolean})=>{
+    modes.push(headless)
+    if(!headless)throw new Error('Missing X server or $DISPLAY')
+    return stub.browser
+  })
+  try{
+    config.browserHeadless=false
+    await assert.rejects(client.book('ab12'),{message:verificationMessage})
+    assert.deepEqual(modes,[false,true])
+    assert.deepEqual(await client.verificationState(true),{pending:false})
+  }finally{config.browserHeadless=headless;await client.close()}
+})
 test('verification and rate limits do not fail over and respect retry-after',async t=>{
   t.mock.timers.enable({apis:['Date'],now:Date.UTC(2019,4,1)})
   let calls=0

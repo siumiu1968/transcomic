@@ -6,9 +6,9 @@ import { TranslationDialog } from './TranslationDialog'
 import { useChinese } from './useChinese'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDownUp, BookOpen, Bookmark, BookmarkCheck, Check, ListChecks, ChevronDown, ChevronRight, ExternalLink, Languages, LoaderCircle, RefreshCw, Search, X } from 'lucide-react'
-import { api, errorText, readLocal, resumeMarks, searchParams, writeLocal } from './api'
+import { api, errorText, readLocal, resumeMarks, searchParams, SourceWait, writeLocal } from './api'
 import { useAutoRecover, watchRead } from './useReconnect'
-import { Segments, Back, Cover, IconButton, Loading, Message } from './Shared'
+import { Segments, Back, Cover, IconButton, Loading, Message, VerifyComix, verificationMessage } from './Shared'
 import { batchChapters, editionRows, releaseGroups, eligibleSelection, chapterBatch, chapterList, moreChapters, gptReady, translatedChapter, isBusy, seriesStatusLabel, statusLabel, synopsisText, type ChapterFilter } from './workbench'
 import type { Book, Chapter, Go, Job, Route, SearchSeries, Status } from './types'
 
@@ -18,7 +18,7 @@ type Data = { book: Book | null; preview?: SearchSeries }
 type View = {group?:string;ascending:boolean;filter:ChapterFilter;goal:number;query?:string}
 type FetchOptions = {init?:boolean;refresh?:boolean;number?:string;more?:Book;view?:View}
 type Batch = { whole: boolean; ids: number[] }
-interface Props { hid: string; preview?: { title: string; url?: string }; go: Go; route: Route; status?: Status; jobs: Job[]; refresh:()=>void; notify:(message:string)=>void }
+interface Props { android:boolean; hid: string; preview?: { title: string; url?: string }; go: Go; route: Route; status?: Status; jobs: Job[]; refresh:()=>void; notify:(message:string)=>void }
 function relativeLabel(route:Route) {
   if(route.area==='library')return '我的書庫'
   if(route.area==='jobs')return '翻譯進度'
@@ -28,13 +28,30 @@ function revealSaveError(message:HTMLDivElement|null){
   const actions=message?.previousElementSibling?.getBoundingClientRect()
   if(actions&&actions.top<innerHeight&&actions.bottom>0)message?.scrollIntoView({block:'nearest',behavior:'instant'})
 }
-export function BookView({ hid, preview, go, route, status, jobs, refresh, notify }:Props) {
+export function BookView({ android, hid, preview, go, route, status, jobs, refresh, notify }:Props) {
   const [book,setBook]=useState<Book>()
   const [card,setCard]=useState<SearchSeries>()
   const origin=searchParams(route)
   const [loading,setLoading]=useState(false)
   const [failure,setError]=useState<unknown>()
-  const error=failure?errorText(failure):''
+  const restricted=failure instanceof SourceWait
+  const waiting=restricted&&failure.until>0
+  useEffect(()=>{
+    if(!waiting)return
+    let timer=0
+    const update=()=>{
+      const left=failure.until-Date.now()
+      if(left>0)timer=window.setTimeout(update,Math.min(2_147_483_647,left))
+      else setError((current:unknown)=>current===failure?new SourceWait(failure.message,0):current)
+    }
+    timer=window.setTimeout(update,0)
+    return ()=>clearTimeout(timer)
+  },[waiting,failure])
+  const error=restricted?[
+    /驗證/.test(failure.message)?'Comix 要求驗證。':'Comix 暫時拒絕存取。',
+    book?.chapters.length?'目前顯示已儲存的章節。':'',
+    waiting?new Date(failure.until).toLocaleTimeString('zh-HK',{hour12:false})+' 後可重試。':''
+  ].join(''):failure?errorText(failure):''
   const [query,setQuery]=useState('')
   // A deep link can mount before the first account-scoped response arrives.
   const [preferred,setPreferred]=useState<string>()
@@ -97,6 +114,28 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   },[hid,origin])
   // Only resume catalogue reads automatically.
   useAutoRecover(failure,()=>void fetchBook(retry),loading,!!retry)
+  // The catalogue may have been imported on another device. On return,
+  // consult our own store only, never resubmit a refused source request.
+  useEffect(()=>{
+    if(!restricted)return
+    const ctrl=new AbortController()
+    const {signal}=ctrl
+    let busy=false
+    const check=async()=>{
+      if(document.hidden||busy||!navigator.onLine||(!android&&document.documentElement.dataset.transcomicChrome==='1'))return
+      busy=true
+      try{
+        const {book:b}=await api<Data>('/books/'+hid+'?local=1',{signal})
+        if(signal.aborted||!b||b.series.hid!==hid||book&&b.refreshed<=book.refreshed&&b.loadedPages<=book.loadedPages)return
+        setBook(b)
+        if(b.complete){setError('');setRetry(undefined)}
+      }catch{ /* Keep the current catalogue when offline. */ }
+      finally{busy=false}
+    }
+    document.addEventListener('visibilitychange',check,{signal})
+    window.addEventListener('focus',check,{signal})
+    return ()=>ctrl.abort()
+  },[android,hid,restricted,book])
   useEffect(()=>{
     let mounted=true
     queueMicrotask(()=>{if(mounted)void fetchBook({init:true})})
@@ -122,14 +161,15 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   const barCount=usePresence(showBar?chosen.length:0,bar)
   const primary=book?batchChapters(book,group):[]
   const primaryIds=new Set(primary.map(c=>c.id))
-  const {matching,nextPage}=book?chapterList(book,ascending,filter,query,group):{matching:[],nextPage:null}
+  const {matching,nextPage}=book?chapterList(book,ascending,filter,query,group,restricted):{matching:[],nextPage:null}
   const listed=matching.slice(0,showCount)
   const show=(direction:boolean,status:ChapterFilter,goal:number,term:string,selected=group)=>{
     if(!book)return
     active.current?.abort()
     setLoading(false)
-    setError('')
     setShowCount(goal)
+    if(restricted)return
+    setError('')
     const list=chapterList(book,direction,status,term,selected)
     if(list.nextPage!==null&&list.matching.length<goal){
       void fetchBook({more:book,view:{ascending:direction,filter:status,goal,group:selected}})
@@ -168,22 +208,28 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
   const fallback=primary.at(-1)
   const isLong=(info?.synopsis?.length??0)>180
   const queryNumber=/^\d{1,6}(?:\.\d{1,4})?$/.test(query.trim()) ? query.trim() : ''
-  const fetchNumber=queryNumber && !chapters.some(c=>c.number===Number(queryNumber)) && !book?.complete
+  const fetchNumber=!waiting && queryNumber && !chapters.some(c=>c.number===Number(queryNumber)) && !book?.complete
   const again=()=>void fetchBook(book&&retry?retry:{refresh:true})
-  const canImport=status?.premium.allowed&&(!error||/Comix|未能載入目錄/.test(error)&&!error.includes('次數已達上限'))
-  const importer=canImport?<ChromeImport message={error} hid={hid} query={origin}
+  const canImport=!android&&status?.premium.allowed&&(!error||/Comix|未能載入目錄/.test(error)&&!error.includes('次數已達上限'))
+  const link='https://comix.li/title/'+hid
+  const fallbackNotice=canImport?<ChromeImport message={error} waiting={waiting} hid={hid} query={origin}
     page={book?.imported&&!book.complete?book.nextPage??1:1} retry={again}
     onBook={result=>{
       active.current?.abort();setLoading(false);setBook(result);setError('');setRetry(undefined)
       setShowCount(n=>Math.max(n,chapterBatch))
       notify(result.complete?'目錄已更新':'已匯入 '+result.loadedPages+' / '+result.lastPage+' 頁目錄')
-    }}/>:error?<Message retry={again}>{error}</Message>:null
+    }}/>:restricted?<div className="notice verify-comix" role="status"><span>{error}</span>
+      <div className="import-actions"><a className="secondary" href={link} target={android?'_self':'_blank'} rel="noreferrer">開啟 Comix<ExternalLink/></a>
+        {!waiting&&<button type="button" className="quiet" onClick={again}>重試</button>}</div>
+    </div>:error?<Message retry={again}>{error}</Message>:null
+  const importer=status?.premium.allowed&&failure instanceof Error&&failure.message===verificationMessage
+    ?<VerifyComix retry={again}>{fallbackNotice}</VerifyComix>:fallbackNotice
   const toggle=(c:Chapter)=>{
     if(isBusy(c))return
     setPicked(prev=>{const next=new Set(prev);if(next.has(c.id))next.delete(c.id);else next.add(c.id);return next})
   }
   return <>
-    <div className="detail-back"><Back go={back} label={relativeLabel(route)}/>{(book||error)&&<a className="source-link" href={'https://comix.li/title/'+hid} target="_blank" rel="noreferrer">Comix <ExternalLink/></a>}</div>
+    <div className="detail-back"><Back go={back} label={relativeLabel(route)}/>{(book||error)&&!restricted&&<a className="source-link" href={link} target={android?'_self':'_blank'} rel="noreferrer">Comix <ExternalLink/></a>}</div>
     {title && <div className="detail">
       <Cover backdrop title={title} url={d?.poster?.large??s?.poster_url??d?.poster?.medium??preview?.url}
         alternate={d?.poster?.medium??preview?.url??s?.poster_url} thumbnail={preview?.url} eager/>
@@ -213,7 +259,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
         <h2>章節{book.complete && <span className="count">{group?new Set(chapters.map(c=>c.number)).size:book.chapters.length}</span>}</h2>
         <div className="head-ops">
           {!error&&!loading&&importer}
-          <IconButton label="更新目錄" disabled={loading} onClick={()=>void fetchBook({refresh:true,view:{ascending,filter,goal:showCount,query}})}><RefreshCw className={loading?'spin':''}/></IconButton>
+          <IconButton label="更新目錄" disabled={loading||waiting} onClick={()=>void fetchBook({refresh:true,view:{ascending,filter,goal:showCount,query}})}><RefreshCw className={loading?'spin':''}/></IconButton>
           {status?.premium.allowed&&<button className="secondary" aria-pressed={selecting} disabled={!chapters.length} onClick={()=>{setSelecting(!selecting);setPicked(new Set())}}>{selecting?<X/>:<ListChecks/>}{selecting?'取消選擇':'選話翻譯'}</button>}
         </div>
       </div>
@@ -223,11 +269,11 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
             setPreferred(v);writeLocal('group:'+hid,v);setPicked(new Set())
             show(ascending,filter,chapterBatch,query,v)
           }}><option value="">全部來源</option>{groups.map(name=><option key={name} value={name}>{name}</option>)}</GlassSelect>}
-          <form className="filter" onSubmit={e=>{e.preventDefault();if(queryNumber&&!loading)void fetchBook({number:queryNumber})}}><Search/><input type="search" placeholder="話數或標題" value={query} aria-label="搜尋章節" onChange={e=>{setQuery(e.target.value);show(ascending,filter,showCount,e.target.value)}}/></form>
+          <form className="filter" onSubmit={e=>{e.preventDefault();if(queryNumber&&!loading&&!waiting)void fetchBook({number:queryNumber})}}><Search/><input type="search" placeholder="話數或標題" value={query} aria-label="搜尋章節" onChange={e=>{setQuery(e.target.value);show(ascending,filter,showCount,e.target.value)}}/></form>
           <button className="quiet sort" aria-label="章節排序" aria-pressed={ascending} onClick={sort}><ArrowDownUp/>{ascending?'最早':'最新'}</button>
         </div>
       </div>
-      {error&&!retry?.more && importer}
+      {error&&(restricted||!retry?.more) && importer}
       <Fold open={selecting}><div className="selection-line"><button className="quiet" onClick={()=>setPicked(new Set(matching.filter(c=>!isBusy(c)&&!translatedChapter(c)&&primaryIds.has(c.id)).map(c=>c.id)))}>選取符合條件的未譯章節</button><button className="quiet" onClick={()=>setPicked(new Set())}>清除</button></div></Fold>
       {fetchNumber && <button className="more" disabled={loading} onClick={()=>void fetchBook({number:queryNumber})}>{loading?'搜尋中…':'在 Comix 搜尋第 '+queryNumber+' 話'}</button>}
       {!listed.length&&!fetchNumber&&!loading&&!error&&!nextPage && <div className="empty"><p>{!chapters.length?'目前未有章節。':'沒有符合條件的章節。'}</p></div>}
@@ -243,7 +289,7 @@ export function BookView({ hid, preview, go, route, status, jobs, refresh, notif
           c.status!=='ready' && <span className={'status '+c.status}>{statusLabel(c.status)}</span>}
         {!selecting&&<ChevronRight/>}
       </button>)}</div>
-      {error&&retry?.more ? importer :
+      {error&&!restricted&&retry?.more ? importer :
       (matching.length>showCount||nextPage!==null)&&<button disabled={loading} className="more"
         onClick={loadMore}>
         {loading?'載入目錄中…':'載入更多章節'}

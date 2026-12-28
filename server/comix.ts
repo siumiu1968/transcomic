@@ -49,7 +49,8 @@ function denied(status: number, hid?:string, headers:Record<string,string>={}) {
     return new SourcePause(message,until)
   }
   pauseUntil = Math.max(pauseUntil,until)
-  pauseReason = status === 429 ? 'Comix 請求次數已達上限，請稍後再試。' : 'Comix 暫時拒絕連線（403），請稍後再試或在原站確認存取權限'
+  pauseReason = status === 429 ? 'Comix 請求次數已達上限，請稍後再試。' :
+    headers['cf-mitigated']==='challenge' ? 'Comix 需要在原站完成驗證（403）。' : 'Comix 暫時拒絕連線（403），請稍後再試或在原站確認存取權限'
   return new SourcePause(pauseReason,pauseUntil)
 }
 
@@ -80,6 +81,40 @@ export async function fromComix<T extends EndpointResponse>(path:string,request:
   throw new Error(readError)
 }
 const browsePage=(raw:string)=>comixOrigins.some(origin=>raw.startsWith(origin+'/browse'))
+
+// Some interstitials finish with a normal document navigation. Observe only
+// that tab, without interacting with the challenge or making another request.
+async function openDocument(page:Page,url:string,hold?:(target:URL)=>Error){
+  const first=await page.goto(url,{waitUntil:'commit',timeout:12_000})
+  if(!first||first.status()!==403)return first
+  const headers=first.headers?.()??{}
+  if(headers['cf-mitigated']!=='challenge'||headers['retry-after']||!headers['content-type']?.startsWith('text/html'))return first
+  const target=new URL(first.url())
+  const requested=new URL(url).pathname
+  if(!comixOrigin(target.origin)||!(target.pathname===requested||
+    (/^\/title\/[a-z0-9]+$/.test(requested)&&target.pathname.startsWith(requested+'-')&&!target.pathname.slice(requested.length).includes('/'))))return first
+  const sameDocument=(raw:string)=>{
+    const next=new URL(raw)
+    return next.origin===target.origin&&next.pathname===target.pathname
+  }
+  let document:Response|undefined
+  const observe=(response:Response)=>{
+    if(!response.request().isNavigationRequest()||response.frame()!==page.mainFrame())return
+    document=response
+  }
+  page.on('response',observe)
+  try{
+    // The interstitial may update history in-place; it is still the same
+    // document until a new top-level HTTP response has actually arrived.
+    const frame=await page.waitForEvent('framenavigated',{predicate:f=>!!document&&f===page.mainFrame(),timeout:10_000}).catch(()=>null)
+    if(!document&&hold&&!page.isClosed()&&sameDocument(page.url()))throw hold(target)
+    if(!document||!sameDocument(document.url()))return first
+    const next=document.headers()
+    if(document.status()===429||next['retry-after'])throw denied(document.status()===429?429:403,undefined,next)
+    if(!frame||!sameDocument(frame.url())||!document.ok()||next['cf-mitigated']==='challenge'||!next['content-type']?.startsWith('text/html'))return first
+    return document
+  }finally{page.off('response',observe)}
+}
 
 export function isAllowedSourceUrl(raw: string): boolean {
   if (allowedCover(raw)) return true
@@ -165,6 +200,7 @@ function watchLabels(page:Page,filters:Filters,previous?:TermLabels){
 
 export class ComixClient implements ComicSource {
   private browser?: Browser
+  private interactive=false
   private context?: BrowserContext
   private launch?: Promise<BrowserContext>
   private tabs = new Map<string, Tab>()
@@ -177,15 +213,15 @@ export class ComixClient implements ComicSource {
   // Only a visible, dedicated connector can offer a human handoff. Keep
   // the original tab while Comix handles the challenge and its own reload.
   private verified=false
-  private verification?: {page:Page; url:string; deadline:number; ready:()=>Promise<boolean>}
+  private verification?: {page:Page; matches:(url:URL)=>boolean; deadline:number; ready:()=>Promise<boolean>}
   private async pendingVerification() {
     const v=this.verification
     if(!v)return
-    if(v.deadline<=Date.now()||v.page.isClosed()||new URL(v.page.url()).href.split('#')[0]!==v.url){
+    if(v.deadline<=Date.now()||v.page.isClosed()||!v.matches(new URL(v.page.url()))){
       if(this.verification===v)this.verification=undefined
       return
     }
-    if(await v.ready().catch(()=>false)){
+    if(await v.ready().catch(()=>false)&&!v.page.isClosed()&&v.matches(new URL(v.page.url()))){
       if(this.verification===v){this.verified=true;this.verification=undefined}
       return
     }
@@ -197,10 +233,13 @@ export class ComixClient implements ComicSource {
     if(focus)await v.page.bringToFront()
     return {pending:true}
   }
-  private hold(page:Page,ready:()=>Promise<boolean>) {
-    if(config.browserHeadless)return new Error(verificationMessage)
+  private hold(page:Page,ready:()=>Promise<boolean>,target?:URL) {
     this.verified=false
-    this.verification??={page,url:page.url().split('#')[0],ready,deadline:Date.now()+15*60_000}
+    if(!this.interactive)return new Error(verificationMessage)
+    const original=page.url().split('#')[0]
+    // The provider may replace its own query string during verification.
+    const matches=(url:URL)=>target?url.origin===target.origin&&url.pathname===target.pathname:url.href.split('#')[0]===original
+    this.verification??={page,matches,ready,deadline:Date.now()+15*60_000}
     return new Error(verificationMessage)
   }
 
@@ -237,15 +276,24 @@ export class ComixClient implements ComicSource {
     const generation = this.generation
     if (this.browser) await this.browser.close().catch(() => undefined)
     this.launch = (async () => {
-      const browser = await chromium.launch({
-        headless: config.browserHeadless, executablePath: config.browserExecutablePath,
+      let headless=config.browserHeadless
+      const launch=()=>chromium.launch({
+        headless, executablePath: config.browserExecutablePath,
         proxy: config.comixProxyUrl ? { server: config.comixProxyUrl } : undefined,
         args: ['--disable-dev-shm-usage'],
+      })
+      const browser=await launch().catch(e=>{
+        // The private desktop may still be starting. Only recover a missing
+        // display at launch, before any source request has been made.
+        if(headless||!/Missing X server|cannot open display|without having a XServer/i.test(e.message))throw e
+        headless=true
+        return launch()
       })
       try {
         const context = await browser.newContext({ locale: 'zh-HK', viewport: { width: 1365, height: 900 }, serviceWorkers: 'block' })
         if (generation !== this.generation) throw new Error('Comix 連線已關閉，請重試')
         this.browser = browser
+        this.interactive=!headless
         this.context = context
         this.tabs.clear()
         return context
@@ -332,7 +380,11 @@ export class ComixClient implements ComicSource {
   }
 
   private async navigate(page: Page, path: string) {
-    const response = await fromComix(path,url=>page.goto(url,{waitUntil:'commit',timeout:12_000}))
+    const hold=(target:URL)=>{
+      const selector=validChapter(path)?'.rpage-page[data-page]':'script#initial-data'
+      return this.hold(page,async()=>!!await page.locator(selector).count(),target)
+    }
+    const response = await fromComix(path,url=>openDocument(page,url,this.interactive?hold:undefined))
     if (!response.ok() || !comixOrigin(new URL(page.url()).origin)) throw new Error('Comix 暫時無法提供此內容。')
     await page.waitForSelector('body', { state: 'attached', timeout: 24_000 })
     const text = (await page.locator('body').innerText({ timeout: 4_000 }).catch(() => '')).slice(0, 280)
@@ -599,6 +651,7 @@ export class ComixClient implements ComicSource {
       },titleId(request.chapterUrl),imageKey)
     }
     if (!isAllowedSourceUrl(rawUrl)) throw new Error('圖片來源網域不受信任')
+    if(await this.pendingVerification())throw new Error(verificationMessage)
     return this.readImage(rawUrl).catch(e => { throw sourceError(e) })
   }
 
@@ -618,6 +671,7 @@ export class ComixClient implements ComicSource {
 
   async close() {
     this.generation++
+    this.interactive=false
     this.verified=false
     this.verification=undefined
     const browser = this.browser

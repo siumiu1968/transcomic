@@ -6,7 +6,7 @@ import { Fold } from './Fold'
 import { BookOpen, ChevronRight, ListFilter, Search } from 'lucide-react'
 import { AccessCheckError, api, ConnectionError, errorText, resumeMarks, searchParams } from './api'
 import { useAutoRecover } from './useReconnect'
-import { Back, Card, Cover, Loading, Message, Pager, SearchBox, Shelf } from './Shared'
+import { Back, Card, Cover, Loading, Message, Pager, SearchBox, Shelf, VerifyComix, verificationMessage } from './Shared'
 import type { Feed, Go, Mark, Results, Route, Series } from './types'
 import art from './reading.webp'
 
@@ -50,7 +50,7 @@ class Continue extends Component<ContinueProps,unknown,Anchor|null> {
     </section>
   }
 }
-export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]}) {
+export function Explore({route,go,library,canVerify}:{route:Route;go:Go;library:Series[];canVerify?:boolean}) {
   const splash=useRef<HTMLElement>(null)
   const [feed,setFeed] = useState<Feed | undefined>(lastFeed)
   const {q='',page=1,shelf,filters={}} = route
@@ -146,6 +146,7 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
     return ()=>c.abort()
   },[searching,searchKey,retry])
   const reload = ()=>setRetry({automatic:false})
+  const problem=<Message retry={reload}>{errorText(error)}</Message>
   return <>
     {searching||key ? <div className="search-head"><Back go={()=>go({area:'explore'})} label="探索"/>{searchBox(true)}{filterButton}</div> :
       <section ref={splash} className="splash">
@@ -161,7 +162,8 @@ export function Explore({route,go,library}:{route:Route;go:Go;library:Series[]})
     </Fold>
     {!searching && !key && <Continue marks={resumeMarks(library).slice(0,3)} splash={splash} origin={route} go={go}/>}
     {offline?.cached && (!error||error instanceof ConnectionError) && <div className="saved-note" role="status"><span>只顯示已儲存的{searching?'搜尋結果':'書目'}{cacheDate(offline.updated)?' · '+cacheDate(offline.updated):''}</span><button disabled={loading} onClick={reload}>{loading?'更新中…':'重新連接'}</button></div>}
-    {!!error && !(offline?.cached&&error instanceof ConnectionError) && <Message retry={reload}>{errorText(error)}</Message>}
+    {!!error && !(offline?.cached&&error instanceof ConnectionError) && (canVerify&&errorText(error)===verificationMessage
+      ?<VerifyComix retry={reload}>{problem}</VerifyComix>:problem)}
     {searching && <h1 className="results-title">{q?'「'+q+'」的搜尋結果':'篩選結果'}
       {results?.meta.total!==undefined&&<small>{results.meta.total.toLocaleString('zh-HK')} 套</small>}</h1>}
     {loading && !offline && <><Loading>{searching?'正在搜尋 Comix…':'正在載入漫畫…'}</Loading><div aria-hidden="true" className="book-grid placeholders">{Array.from({length:6},(_,i)=><span key={i}/>)}</div></>}

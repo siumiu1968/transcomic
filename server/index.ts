@@ -213,7 +213,7 @@ app.delete(chromeApi+'/incoming/:token',(req,res)=>{
   res.json({cancelled:true})
 })
 
-// Compatibility with older dedicated connector clients.
+// Only the administrator can focus an existing verification tab.
 app.post('/transcomic/api/comix/verification',asyncRoute(async(request,response)=>{
   if(!isPremiumAdmin(request)||request.get('Sec-Fetch-Site')!=='same-origin'||
     request.get('X-Transcomic-Scope')!==response.locals.accountId){
@@ -225,7 +225,7 @@ app.post('/transcomic/api/comix/verification',asyncRoute(async(request,response)
     response.status(400).json({error:'驗證要求無效。'})
     return
   }
-  const state=await comix.verificationState(false)
+  const state=await comix.verificationState(body.focus)
   response.json(publicVerification(state))
 }))
 

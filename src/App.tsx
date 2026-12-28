@@ -264,10 +264,10 @@ export default function App({android}: {android:boolean}) {
         </header>
         <div ref={main} className="main" role="main" aria-label="漫畫內容" tabIndex={-1}>
           {!!error && <Message retry={refresh}>{errorText(error)}</Message>}
-          {blocked ? null : route.book ? <BookView key={route.book} hid={route.book} preview={preview} route={route} go={go} status={status} jobs={jobs} refresh={refresh} notify={notify}/>:
+          {blocked ? null : route.book ? <BookView key={route.book} android={android} hid={route.book} preview={preview} route={route} go={go} status={status} jobs={jobs} refresh={refresh} notify={notify}/>:
             route.area==='library'?<Library loading={loading} library={library} go={go} view={libraryView} change={setLibraryView}/>:
             route.area==='jobs'?(historyJobs?<Jobs items={historyJobs} stale={!!jobsError} active={active} go={go} status={status} refresh={refresh}/>:<Loading>正在載入翻譯進度…</Loading>):
-            <Explore library={library} key={hrefFor(route)} route={route} go={go}/>}
+            <Explore library={library} canVerify={status?.premium.allowed} key={hrefFor(route)} route={route} go={go}/>}
         </div>
       </div>}
       <Toast message={toast} dismiss={()=>notify('')}/>

@@ -2,7 +2,7 @@ import { useChinese } from './useChinese'
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type ComponentProps } from 'react'
 import { usePresence } from './motion'
 import { ArrowLeft, ArrowRight, ChevronsLeft, ChevronsRight, ChevronLeft, ChevronRight, LoaderCircle, Search, X } from 'lucide-react'
-import { ConnectionError, sourceImage } from './api'
+import { api, ConnectionError, sourceImage } from './api'
 import { watchRead } from './useReconnect'
 import { coverSources, drawCover, loadCover } from './covers'
 import type { SearchSeries, Series } from './types'
@@ -29,6 +29,38 @@ export function Loading({ children = '載入中…' }: { children?: ReactNode })
 }
 export function Message({ children, retry }: { children: ReactNode; retry?: () => void }) {
   return <div className="notice" role="alert"><span>{children}</span>{retry && <button className="quiet" onClick={retry}>重試</button>}</div>
+}
+export const verificationMessage='Comix 需要人機驗證。'
+// Check only our private connector. Never re-request the refused document
+// until the original tab shows the expected source content.
+export function VerifyComix({retry,children}:{retry:()=>void;children:ReactNode}){
+  const resume=useRef(retry)
+  const accepted=useRef(false)
+  const [phase,setPhase]=useState<'checking'|'pending'|'closed'>('checking')
+  const [focus,setFocus]=useState(0)
+  useLayoutEffect(()=>{resume.current=retry},[retry])
+  useEffect(()=>{
+    let raise=focus>0
+    return watchRead(async signal=>{
+      const request=api<{pending:boolean;completed?:boolean}>('/comix/verification',{
+        method:'POST',body:JSON.stringify({focus:raise}),signal,
+      })
+      raise=false
+      const state=await request
+      if(signal.aborted)return false
+      if(state.pending){setPhase('pending');return true}
+      if(state.completed&&!accepted.current){
+        accepted.current=true
+        resume.current()
+      }else setPhase('closed')
+      return false
+    },4000,e=>{if(!(e instanceof ConnectionError))setPhase('closed')})
+  },[focus])
+  if(phase==='closed')return children
+  return <div role="status" className="notice verify-comix">
+    <span>{phase==='checking'?'正在確認驗證狀態…':'請在私人桌面的 Comix 視窗完成驗證，完成後會自動載入。'}</span>
+    {phase==='pending'&&<button type="button" className="secondary" onClick={()=>{setPhase('checking');setFocus(n=>n+1)}}>顯示驗證視窗</button>}
+  </div>
 }
 export function Toast({message,dismiss}:{message:string;dismiss?:()=>void}){
   const ref=useRef<HTMLDivElement>(null)

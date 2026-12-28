@@ -136,7 +136,7 @@ async function request(path:string, init?: RequestInit) {
   const metadata=/^\/chapters\/\d+\/pages$/.test(path)
   const source=chapterImage(path)
   const reader=metadata||source
-  const local=path==='/library'||path==='/translation-status'||path==='/reading'||path.includes('?local=1')
+  const local=path==='/library'||path==='/translation-status'||path==='/reading'||path==='/comix/verification'||path.includes('?local=1')
   const timeout=source?24_000:metadata?18_000:local?12_000:
     path.startsWith('/premium/submissions/')?5000:
     path==='/premium/translate'||path==='/premium/prepare'||path.endsWith('/result')?120_000:
@@ -228,6 +228,8 @@ async function readResponse(path:string, init:RequestInit|undefined, reader:bool
   }
   if (!response.ok) {
     const message=body.error ?? '未能完成操作，請再試。'
+    if(catalogue&&path.startsWith('/books/')&&response.status===503&&/^Comix .*?(?:驗證|拒絕|403|存取權限)/.test(message))
+      throw new SourceWait(message,until)
     if(submission(path)&&transient&&response.status!==429&&!/驗證|已暫停|拒絕|權限|未啟用|額度|次數已達上限/.test(message))
       throw new ConnectionError(message,until)
     if(transient&&(catalogue||path==='/reading')&&!/驗證|已暫停|拒絕|403|存取權限|未獲授權|已處理/.test(message)&&

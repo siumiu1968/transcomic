@@ -58,10 +58,10 @@ export function readingSequence(book:Book,id:number){
 
 // A title can have several releases of one chapter, plus isolated rows from
 // searches and Start reading. Only reveal pages contiguous with the chosen end.
-export function chapterList(book:Book,ascending:boolean,filter:ChapterFilter,query:string,group=''){
+export function chapterList(book:Book,ascending:boolean,filter:ChapterFilter,query:string,group='',localOnly=false){
   let nextPage:number|null=null
   let rows=editionRows(book,group)
-  if(!book.complete&&!query.trim()&&(filter==='all'||filter==='pending')){
+  if(!localOnly&&!book.complete&&!query.trim()&&(filter==='all'||filter==='pending')){
     const included=new Set<number>()
     let page=ascending&&book.lastPage?book.lastPage:1
     while(page>=1&&page<=book.lastPage&&book.chapterPages?.[page]){

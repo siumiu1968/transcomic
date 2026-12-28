@@ -43,6 +43,15 @@ test('GET survives a dropped connection and a broken JSON body within a single r
   assert.equal(calls,3)
 })
 
+test('book verification remembers the source deadline without treating it as a lost login or network error',async t=>{
+  const now=Date.UTC(2026,1,1)
+  t.mock.timers.enable({apis:['Date'],now})
+  const fetch=t.mock.method(globalThis,'fetch',async()=>Response.json({error:'Comix 需要在原站完成驗證（403）。'},
+    {status:503,headers:{'Retry-After':'300'}}))
+  await assert.rejects(api('/books/ab12?page=1'),e=>e instanceof SourceWait&&e.until===now+300_000)
+  assert.equal(fetch.mock.callCount(),1)
+})
+
 test('loss of a reply never resubmits a mutation or continues a cancelled read',async t=>{
   t.mock.timers.enable({apis:['setTimeout']})
   const fetch=t.mock.method(globalThis,'fetch',async()=>{throw new TypeError('Failed to fetch')})
