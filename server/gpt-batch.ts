@@ -87,10 +87,10 @@ function verifyCuts(pages:DirectPage[],rows:Lettering[],sources:Map<number,strin
     }
   }
 }
-type Context={job:Job;hid:string;number:number;terms:[string,string][];sources:Map<number,string>;warnings:Set<number>;
+type Context={job:Job;hid:string;number:number;terms:[string,string][];sources:Map<number,string>;warnings:Set<number>;mac?:boolean;
   revision?:{pages:Map<number,Saved>;scripts:Map<number,Lettering>}}
 type BatchLimits={chapters:number;requests:number;stepMs?:number}
-export type ReaderBinding={current:()=>string|undefined;run:<T>(id:string,fn:()=>T)=>T}
+export type ReaderBinding={current:()=>string|undefined;run:<T>(id:string,fn:()=>T)=>T;connected?:(chapter?:number)=>boolean;paired?:<T>(fn:()=>T)=>T}
 export function batchLimits(env:NodeJS.ProcessEnv=process.env):BatchLimits{
   const bounded=(raw:string|undefined,fallback:number,max:number)=>{
     const n=Number(raw)
@@ -104,6 +104,7 @@ const interrupted='處理中斷，已保留已完成的頁面。'
 export class GptBatch {
   private guides=new Map<string,Promise<Story>>()
   private active=new Map<string,Promise<void>>()
+  private readers=new Set<string>()
   private waiting:Job[]=[]
   private cancelled=new Set<string>()
   private closed=false
@@ -132,7 +133,7 @@ export class GptBatch {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS one_gpt_job ON gpt_jobs(chapter_id) WHERE status IN ('queued','running');
       CREATE TABLE IF NOT EXISTS gpt_job_owners(
-        job_id TEXT PRIMARY KEY REFERENCES gpt_jobs(id) ON DELETE CASCADE,account_id TEXT NOT NULL
+        job_id TEXT PRIMARY KEY REFERENCES gpt_jobs(id) ON DELETE CASCADE,account_id TEXT NOT NULL,mac INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS gpt_pages(
         chapter_id INTEGER NOT NULL,position INTEGER NOT NULL,source TEXT NOT NULL,file TEXT NOT NULL,
@@ -150,6 +151,8 @@ export class GptBatch {
       CREATE TABLE IF NOT EXISTS gpt_pending(
         job_id TEXT,position INTEGER,PRIMARY KEY(job_id,position));
     `)
+    if(!store.db.prepare("SELECT 1 FROM pragma_table_info('gpt_job_owners') WHERE name='mac'").get())
+      store.db.exec('ALTER TABLE gpt_job_owners ADD COLUMN mac INTEGER NOT NULL DEFAULT 0')
     for(const field of ['retranslate','target_page','retry_at','attempts']){
       if(!store.db.prepare("SELECT 1 FROM pragma_table_info('gpt_jobs') WHERE name=?").get(field))
         store.db.exec('ALTER TABLE gpt_jobs ADD COLUMN '+field+' INTEGER NOT NULL DEFAULT 0')
@@ -380,15 +383,8 @@ export class GptBatch {
   private rememberReader(jobs:Job[]){
     if(!this.binding||!jobs.length)return
     const account=this.binding.current()??''
-    const save=this.store.db.prepare('INSERT OR REPLACE INTO gpt_job_owners(job_id,account_id) VALUES(?,?)')
-    for(const job of jobs)save.run(job.id,account)
-  }
-  private runWithReader(job:Job){
-    if(!this.binding)return this.run(job)
-    // A timer or the previous job's finally can start work for another user.
-    // Legacy jobs must not inherit that user's Mac connection.
-    const owner=this.store.db.prepare('SELECT account_id FROM gpt_job_owners WHERE job_id=?').get(job.id)
-    return this.binding.run(String(owner?.account_id??''),()=>this.run(job))
+    const save=this.store.db.prepare('INSERT OR REPLACE INTO gpt_job_owners(job_id,account_id,mac) VALUES(?,?,?)')
+    for(const job of jobs)save.run(job.id,account,Number(!!account&&!!this.binding.connected?.(job.chapter_id)))
   }
   private start(){
     if(this.closed)return
@@ -397,7 +393,21 @@ export class GptBatch {
       if(!this.active.size){clearTimeout(this.ramp);this.ramp=undefined;this.parallel=Math.min(2,this.limits.chapters)}
       return
     }
-    const due=this.waiting.reduce((first,j)=>Math.min(first,j.retry_at),Infinity)
+    // A paired Mac has one source tab. Switching chapters closes the
+    // previous one, including any pending lazy loads. Keep that tab warm
+    // while other accounts and already-started model calls run independently.
+    const owner=this.store.db.prepare('SELECT account_id,mac FROM gpt_job_owners WHERE job_id=?')
+    const owners=new Map<string,{account:string;mac:boolean}>()
+    const reader=(j:Job)=>{
+      if(!owners.has(j.id)){
+        const row=owner.get(j.id)
+        owners.set(j.id,{account:String(row?.account_id??''),mac:!!row?.mac})
+      }
+      return owners.get(j.id)!
+    }
+    const eligible=(j:Job)=>!this.readers.size||!this.readers.has(reader(j).account)
+    const due=this.waiting.reduce((first,j)=>j.retry_at<first&&eligible(j)?j.retry_at:first,Infinity)
+    if(!Number.isFinite(due))return // the active reader will wake its queue
     const delay=Math.max(this.pauseUntil,due)-Date.now()
     if(delay>0){
       this.timer=setTimeout(()=>this.start(),Math.min(delay,2_147_483_647)).unref()
@@ -414,10 +424,22 @@ export class GptBatch {
       },this.limits.stepMs??120_000).unref()
     }
     while(this.active.size<this.parallel&&this.waiting.length){
-      const index=this.waiting.findIndex(j=>j.retry_at<=Date.now())
+      const index=this.waiting.findIndex(j=>j.retry_at<=Date.now()&&eligible(j))
       if(index<0){this.start();break}
       const [j]=this.waiting.splice(index,1)
-      const work=this.runWithReader(j).finally(()=>{
+      const {account,mac:paired}=reader(j)
+      let mac=paired
+      const start=()=>{
+        if(!mac&&account&&this.binding?.connected?.(j.chapter_id)){
+          mac=true
+          this.store.db.prepare('UPDATE gpt_job_owners SET mac=1 WHERE job_id=?').run(j.id)
+        }
+        if(!mac)return this.run(j)
+        this.readers.add(account)
+        return this.binding?.paired?this.binding.paired(()=>this.run(j,true)):this.run(j,true)
+      }
+      const work=(this.binding?this.binding.run(account,start):start()).finally(()=>{
+        if(mac)this.readers.delete(account)
         this.active.delete(j.id);this.cancelled.delete(j.id)
         if(j.status==='queued'&&!this.closed)this.waiting.unshift(j)
         this.start()
@@ -571,7 +593,8 @@ export class GptBatch {
 
   private async createGuide(c:Context){
     const book=this.store.getSeries(c.hid)!
-    const available=await this.source.opening?.(c.hid).catch(()=>{
+    const local=c.mac
+    const available=local?this.store.listChapters(c.hid):await this.source.opening?.(c.hid).catch(()=>{
       this.check(c.job)
       return this.store.listChapters(c.hid)
     })??this.store.listChapters(c.hid)
@@ -580,15 +603,26 @@ export class GptBatch {
     const previews:ChapterPreview[]=[]
     const read=async(chapter:{id:number;number:number})=>{
       this.check(c.job)
-      await this.source.prepare(chapter.id)
-      const pages=this.store.listPages(chapter.id)
+      if(!local)await this.source.prepare(chapter.id)
+      // The interactive source may be reading a completely different page.
+      // Never navigate it to collect optional context, even on a cache miss.
+      const files=new Map<number,string>()
+      const pages=this.store.listPages(chapter.id).filter(p=>{
+        if(!local)return true
+        const file=cachedOriginalPath(this.root,p.original_path)
+        if(!file||!fs.existsSync(file))return false
+        files.set(p.position,file)
+        return true
+      })
       if(!pages.length)return
       // Sample exceptionally long chapters across the entire story rather than
       // sending hundreds of vertical strip fragments to the context model.
-      const positions=pages.length<=36?pages.map(p=>p.position)
-        :Array.from({length:36},(_,i)=>pages[Math.round(i*(pages.length-1)/35)].position)
+      const limit=local?12:36
+      const positions=pages.length<=limit?pages.map(p=>p.position)
+        :Array.from({length:limit},(_,i)=>pages[Math.round(i*(pages.length-1)/(limit-1))].position)
       const preview=await chapterPreview(chapter.number,positions,async p=>{
         this.check(c.job)
+        if(local)return fs.promises.readFile(files.get(p)!)
         return this.source.original(chapter.id,p)
       })
       if(preview.images.length)previews.push(preview)
@@ -599,7 +633,10 @@ export class GptBatch {
       try{await read(chapter)}catch{this.check(c.job)}
     }
     const opening=previews.length>0&&previews[0].number===chapters[0].number&&chapters[0].number<=1
-    if(!previews.length)await read({id:c.job.chapter_id,number:c.number})
+    if(!previews.length&&!local){
+      try{await read({id:c.job.chapter_id,number:c.number})}
+      catch(error){this.check(c.job);throw sourcePause(error)??new RetryLater('暫時讀不到章節。')}
+    }
     if(!previews.length)return {summary:'',terms:[],chapters:[]}
     const guide=await this.call(c.job,c.job.dialogue_model,key=>this.model.readStory(book.title,book.synopsis??'',previews,c.terms,key,fetch,undefined,c.job.dialogue_model))
     this.check(c.job)
@@ -1011,7 +1048,7 @@ export class GptBatch {
     }
   }
 
-  private async run(job:Job){
+  private async run(job:Job,mac=false){
     const running=new Set<Promise<void>>()
     let failure:unknown
     try{
@@ -1033,7 +1070,7 @@ export class GptBatch {
         .filter(t=>t.category!=='voice'&&!!t.translation).slice(0,30).map(t=>[t.source,t.translation])
       for(const {position} of this.problems(job.id))if(cache.has(position))
         this.store.db.prepare('DELETE FROM gpt_problems WHERE job_id=? AND position=?').run(job.id,position)
-      const c:Context={job,hid,number:chapter.number,terms,
+      const c:Context={job,hid,number:chapter.number,terms,mac,
         sources:new Map(rows.map(r=>[r.position,identity(r)])),warnings:new Set(this.problems(job.id).map(p=>p.position)),
         revision:job.retranslate?{pages:new Map(),scripts:new Map()}:undefined}
       job.total_pages=rows.length;job.current_page=cache.size
@@ -1121,10 +1158,17 @@ export class GptBatch {
         check()
         const pages=await this.serialRead(job,async()=>{
           const batch:{position:number;image?:Buffer}[]=[]
-          for(const {position} of todo.slice(i,i+6)){
+          const chunk=todo.slice(i,i+(mac?3:6))
+          // One Chrome snapshot can supply adjacent pages at once. Process
+          // them in reading order, irrespective of the network result order.
+          const burst=mac?await Promise.allSettled(chunk.map(p=>this.source.original(id,p.position))):undefined
+          for(const result of burst??[])if(result.status==='rejected'&&sourcePause(result.reason))throw result.reason
+          for(const [index,{position}] of chunk.entries()){
             check()
             try{
-              const image=await this.source.original(id,position)
+              const fetched=burst?.[index]
+              if(fetched?.status==='rejected')throw fetched.reason
+              const image=fetched?.value??await this.source.original(id,position)
               batch.push(...missing.splice(0),{position,image})
               i++
             }catch(e){
@@ -1208,9 +1252,10 @@ export class GptBatch {
       job.status=this.cancelled.has(job.id)?'cancelled':'failed'
       job.error=job.status==='cancelled'?'':e instanceof PremiumInputError?e.message:'暫時無法處理這一話，已保留完成的頁面。'
       if(job.status!=='cancelled'&&!job.retranslate&&e instanceof RetryLater){
-        const delay=this.closed?0:Math.max(e.delay,Math.min(300_000,5000*2**Math.min(job.attempts,6)))
-        if(!this.closed)job.attempts++
-        if(job.attempts<=8||this.closed||e.shared||e.message==='等候服務恢復。'){
+        const disconnected=mac&&!this.binding?.connected?.(job.chapter_id)&&e.message==='Mac 來源暫時未能連線。'
+        const delay=this.closed?0:disconnected?15_000:Math.max(e.delay,Math.min(300_000,5000*2**Math.min(job.attempts,6)))
+        if(!this.closed&&!disconnected)job.attempts++
+        if(job.attempts<=8||this.closed||disconnected||e.shared||e.message==='等候服務恢復。'){
           job.retry_at=Date.now()+delay
           job.status='queued'
           job.error=this.closed?'':e.message+'稍後自動繼續。'

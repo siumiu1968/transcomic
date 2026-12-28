@@ -83,6 +83,51 @@ async function setup(t:TestContext,options:{provider?:boolean;blank?:boolean;edi
   return {store,batch,images,log,config,sourcePages,model,dir,page,blank}
 }
 
+test('one Mac reads adjacent pages in parallel without switching the tab between chapters',async t=>{
+  const {store,batch,images,config,model,dir,blank,log}=await setup(t,{blank:true})
+  await batch.stop()
+  const calls:number[]=[]
+  let live=0,peak=0
+  for(const id of [101,102])store.upsertPages(id,Array.from({length:6},(_,i)=>source(i+1)))
+  const reader=new GptBatch(store,dir,{
+    prepare:async()=>{},
+    original:async id=>{
+      calls.push(id);peak=Math.max(peak,++live)
+      await new Promise<void>(resolve=>setImmediate(resolve))
+      live--;return blank
+    },
+  },images,config,model,{chapters:3,requests:2},{current:()=>'test',connected:()=>true,run:(_,f)=>f()})
+  try{
+    reader.enqueue([102,101])
+    await reader.idle()
+    assert.equal(peak,3)
+    assert.deepEqual(calls,[101,101,101,101,101,101,102,102,102,102,102,102])
+    assert.equal(log.reads+log.edits+log.guides,0)
+    assert.equal(store.db.prepare("SELECT count(*) n FROM gpt_jobs WHERE status='completed'").get()?.n,2)
+  }finally{await reader.stop()}
+})
+
+test('story context on the Mac only uses saved pages, never navigating to another chapter',async t=>{
+  const {store,batch,images,config,model,dir,page,sourcePages,log}=await setup(t)
+  await batch.stop()
+  for(const id of [101,102,103])for(const n of [1,2]){
+    writeFileSync(path.join(dir,id+'-'+n+'.png'),page)
+    store.updatePage(id,n,{original_path:id+'-'+n+'.png'})
+  }
+  const visited:number[]=[]
+  const reader=new GptBatch(store,dir,{...sourcePages,opening:async()=>{visited.push(-1);return []},
+    prepare:async id=>{visited.push(id)},
+    original:async(id,n)=>{visited.push(id);return sourcePages.original(id,n)},
+  },images,config,model,{chapters:3,requests:2},{current:()=>'test',connected:()=>true,run:(_,f)=>f()})
+  try{
+    reader.enqueue([103]);await reader.idle()
+    assert.deepEqual(visited,[103,103,103,103])
+    assert.equal(log.guides,1)
+    assert.equal(log.reads,1)
+    assert.equal(store.db.prepare("SELECT status FROM gpt_jobs").get()?.status,'completed')
+  }finally{await reader.stop()}
+})
+
 // Outlined ABCD, cut through every glyph. Paths keep the fixture independent
 // of fonts installed on the build host.
 const glyphs='M145 813L155 787L165 813M149 804H161 M175 813V787H185Q199 793 185 800Q199 813 185 813Z '+
