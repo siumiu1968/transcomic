@@ -3,7 +3,7 @@ import { ConnectionError, recoveryDelay } from './api'
 
 // A poll starts its next interval after the previous read has settled.
 // Only call this with reads. Returning false ends the watch.
-export function watchRead(read:(signal:AbortSignal)=>Promise<boolean>,interval:number,failed?:(e:unknown)=>void){
+export function watchRead(read:(signal:AbortSignal)=>Promise<boolean>,interval:number,failed?:(e:unknown)=>void,onResume=false){
   const controller=new AbortController()
   const {signal}=controller
   let loading=false,timer=0,failures=0,deadline=0
@@ -32,6 +32,8 @@ export function watchRead(read:(signal:AbortSignal)=>Promise<boolean>,interval:n
   }
   window.addEventListener('online',run,{signal})
   document.addEventListener('visibilitychange',run,{signal})
+  // Some WebViews remain "visible" while a Custom Tab covers the reader.
+  if(onResume)window.addEventListener('transcomic:resume',run,{signal})
   void run()
   return ()=>{controller.abort();clearTimeout(timer)}
 }
@@ -86,9 +88,11 @@ export function useReconnect(failed:boolean, retry:()=>void, visible=false) {
     if(!failed)return
     const resume=()=>restart.current()
     window.addEventListener('online',resume)
+    window.addEventListener('transcomic:resume',resume)
     document.addEventListener('visibilitychange',resume)
     return()=>{
       window.removeEventListener('online',resume)
+      window.removeEventListener('transcomic:resume',resume)
       document.removeEventListener('visibilitychange',resume)
     }
   },[failed])

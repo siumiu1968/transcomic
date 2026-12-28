@@ -112,7 +112,8 @@ test('private verification only checks the connector and reloads the book once o
   await (await check).finished()
   assert.equal(reads,1)
   completed=true
-  await page.clock.fastForward(4100)
+  // WebView may receive onResume without any change in document visibility.
+  await page.evaluate(()=>{for(let i=0;i<2;i++)window.dispatchEvent(new Event('transcomic:resume'))})
   await page.locator('.chapter-list .chapter').first().waitFor()
   await page.clock.fastForward(20_000)
   assert.equal(reads,2)
@@ -175,6 +176,10 @@ test('a refused Android catalogue keeps saved chapters usable and picks up a com
   await search.fill('2')
   await search.press('Enter')
   await search.clear()
+  const cachedCheck=page.waitForResponse(r=>r.url().includes('/books/tc0?local=1'))
+  await page.evaluate(()=>{for(let i=0;i<2;i++)window.dispatchEvent(new Event('transcomic:resume'))})
+  await (await cachedCheck).finished()
+  assert.deepEqual([local,reads],[2,1])
   await page.clock.fastForward(299_000)
   assert.equal(await notice.getByRole('button',{name:'重試'}).count(),0)
   await page.clock.fastForward(2000)
@@ -184,7 +189,7 @@ test('a refused Android catalogue keeps saved chapters usable and picks up a com
   await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
   await notice.waitFor({state:'hidden'})
   assert.equal(await page.locator('.chapter-list .chapter').count(),3)
-  assert.equal(local,2)
+  assert.equal(local,3)
   assert.equal(reads,1)
 })
 

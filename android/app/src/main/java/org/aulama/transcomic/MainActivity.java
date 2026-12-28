@@ -57,6 +57,7 @@ public final class MainActivity extends ComponentActivity {
     private int pressedVolume;
     private int navigation;
     private int mounted = -1;
+    private int pausedWorkspace = -1;
     private int failedNavigation = -1;
     private int committed = -1, finished = -1;
     @VisibleForTesting BiConsumer<WebView, String> loadEntry = WebView::loadUrl;
@@ -566,11 +567,25 @@ public final class MainActivity extends ComponentActivity {
     @Override protected void onResume() {
         super.onResume();
         if (web != null) web.onResume();
+        // Closing a Custom Tab may resume the activity without a visibility change.
+        // Only wake pending reads in the same document. Never re-open its URL.
+        if (pausedWorkspace == navigation && activeWorkspace()) {
+            web.evaluateJavascript("if (location.origin === '" + ORIGIN
+                    + "' && location.pathname === '/transcomic/' && " + WORKSPACE
+                    + ") window.dispatchEvent(new Event('transcomic:resume'))", null);
+        }
+        pausedWorkspace = -1;
         recovery.resume();
         updates.onResume();
     }
 
+    private boolean activeWorkspace() {
+        return web != null && workspace && !resetHistory && navigation == mounted
+                && failedNavigation != navigation && workspacePage(Uri.parse(String.valueOf(web.getUrl())));
+    }
+
     @Override protected void onPause() {
+        pausedWorkspace = activeWorkspace() ? navigation : -1;
         recovery.pause();
         updates.onPause();
         if (web != null) web.onPause();
