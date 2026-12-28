@@ -16,6 +16,14 @@ function chapter(id: number, status: Chapter['status'], name = '', number = id):
   }
 }
 
+test('a paused source exposes all known chapters across a catalogue gap, without inventing the missing ones',()=>{
+  const book={chapters:[chapter(5,'ready'),chapter(1,'ready')],complete:false,chapterPages:{1:[5]},lastPage:3} as unknown as Book
+  assert.deepEqual(chapterList(book,false,'all','').matching.map(c=>c.number),[5])
+  const local=chapterList(book,true,'all','','',true)
+  assert.deepEqual(local.matching.map(c=>c.number),[1,5])
+  assert.equal(local.nextPage,null)
+})
+
 test('source filtering preserves distinct release IDs for searches, selections and adjacent chapters',()=>{
   const edition=(id:number,number:number,group:string)=>({...chapter(id,id===5?'completed':'ready','',number),group})
   const editions=[edition(8,2,'South'),edition(7,2,'North'),edition(6,1,'South'),edition(5,1,'North'),edition(4,1,'North')]

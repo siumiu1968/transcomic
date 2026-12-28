@@ -228,6 +228,8 @@ async function readResponse(path:string, init:RequestInit|undefined, reader:bool
   }
   if (!response.ok) {
     const message=body.error ?? '未能完成操作，請再試。'
+    if(catalogue&&path.startsWith('/books/')&&response.status===503&&/^Comix .*?(?:驗證|拒絕|403|存取權限)/.test(message))
+      throw new SourceWait(message,until)
     if(submission(path)&&transient&&response.status!==429&&!/驗證|已暫停|拒絕|權限|未啟用|額度|次數已達上限/.test(message))
       throw new ConnectionError(message,until)
     if(transient&&(catalogue||path==='/reading')&&!/驗證|已暫停|拒絕|403|存取權限|未獲授權|已處理/.test(message)&&

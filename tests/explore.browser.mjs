@@ -75,6 +75,49 @@ async function position(card){
   })
 }
 
+test('a refused Android catalogue keeps saved chapters usable and picks up a completed import on return',async t=>{
+  const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})
+  t.after(()=>browser.close())
+  const {page}=await open(t,browser,{responses:[{}]})
+  let local=0,reads=0,complete=false
+  const series={...items[0],poster_url:items[0].poster.medium}
+  await page.route('**/api/translation-status',route=>route.fulfill({json:{premium:{allowed:true}}}))
+  await page.route('**/api/books/tc0?*',route=>{
+    if(!new URL(route.request().url()).searchParams.has('local')){
+      reads++
+      return route.fulfill({status:503,json:{error:'Comix 需要在原站完成驗證（403）。'},headers:{'Retry-After':'300'}})
+    }
+    local++
+    return route.fulfill({json:{book:{series,details:{},complete,refreshed:complete?Date.now():1,loadedPages:complete?3:1,
+      chapterPages:{1:[3]},lastPage:3,chapters:(complete?[3,2,1]:[3,1]).map(number=>({number,id:number,series_hid:series.hid,status:'ready'}))}}})
+  })
+  await page.locator('.card[data-hid=tc0]').first().tap()
+  const notice=page.locator('.verify-comix')
+  await notice.waitFor()
+  assert.match(await notice.innerText(),/驗證.*已儲存.*後可重試/)
+  assert.equal(await page.getByRole('link',{name:/Chrome/}).count(),0)
+  assert.equal(await notice.getByRole('link',{name:'開啟 Comix'}).getAttribute('target'),'_self')
+  assert.equal(await page.getByRole('button',{name:'更新目錄'}).isDisabled(),true)
+  assert.equal(await page.locator('.chapter-list .chapter').count(),2)
+  await page.getByRole('button',{name:'章節排序'}).tap()
+  assert.match(await page.locator('.chapter-list .chapter').first().innerText(),/第 1 話/)
+  const search=page.getByRole('searchbox',{name:'搜尋章節'})
+  await search.fill('2')
+  await search.press('Enter')
+  await search.clear()
+  await page.clock.fastForward(299_000)
+  assert.equal(await notice.getByRole('button',{name:'重試'}).count(),0)
+  await page.clock.fastForward(2000)
+  await notice.getByRole('button',{name:'重試'}).waitFor()
+  assert.equal(reads,1)
+  complete=true
+  await page.evaluate(()=>window.dispatchEvent(new Event('focus')))
+  await notice.waitFor({state:'hidden'})
+  assert.equal(await page.locator('.chapter-list .chapter').count(),3)
+  assert.equal(local,2)
+  assert.equal(reads,1)
+})
+
 test('Android keeps the same comic under the finger when reading progress arrives late',async t=>{
   const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})
   t.after(()=>browser.close())

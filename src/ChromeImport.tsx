@@ -6,6 +6,7 @@ import type { Book } from './types'
 interface Props {
   message:string
   retry:()=>void
+  waiting?:boolean
   chapter?:number
   hid?:string
   page?:number
@@ -15,7 +16,7 @@ interface Props {
 type Source = {hid:string;source:string}
 type Task = {id:string;ctrl:AbortController;token?:string;count?:number;received:number}
 
-export function ChromeImport({message,retry,chapter=0,hid,page=1,query='',onBook}:Props){
+export function ChromeImport({message,retry,waiting,chapter=0,hid,page=1,query='',onBook}:Props){
   const [source,setSource]=useState<Source>()
   const [connected,setConnected]=useState(document.documentElement.dataset.transcomicChrome==='1')
   const [error,setError]=useState('')
@@ -113,7 +114,7 @@ export function ChromeImport({message,retry,chapter=0,hid,page=1,query='',onBook
     window.addEventListener('message',receive)
     return ()=>{window.removeEventListener('message',receive);if(task.current)stop()}
   },[chapter,target,path,page,query,connected])
-  const reason=/驗證/.test(message)?'Comix 要求在原站確認存取權限。':message
+  const reason=chapter&&/驗證/.test(message)?'Comix 要求在原站確認存取權限。':message
   if(!message&&(!connected||!path))return null
   return <div className={message||progress||error?'notice verify-comix':'chrome-entry'} role="status">
     {(progress||error||reason)&&<span>{progress||error||reason}</span>}
@@ -126,7 +127,7 @@ export function ChromeImport({message,retry,chapter=0,hid,page=1,query='',onBook
           <a className="secondary" target="_blank" rel="noreferrer" href={'https://comix.li'+path}>開啟 Comix<ExternalLink/></a>
           <a className="quiet" target="_blank" rel="noreferrer" href="https://github.com/siumiu1968/transcomic#chrome-import">安裝 Chrome 擴充功能</a>
         </>)}
-        {message&&<button type="button" className="quiet" onClick={retry}>重試</button>}
+        {message&&!waiting&&<button type="button" className="quiet" onClick={retry}>重試</button>}
       </>}
     </div>
   </div>

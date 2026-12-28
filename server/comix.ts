@@ -49,7 +49,8 @@ function denied(status: number, hid?:string, headers:Record<string,string>={}) {
     return new SourcePause(message,until)
   }
   pauseUntil = Math.max(pauseUntil,until)
-  pauseReason = status === 429 ? 'Comix 請求次數已達上限，請稍後再試。' : 'Comix 暫時拒絕連線（403），請稍後再試或在原站確認存取權限'
+  pauseReason = status === 429 ? 'Comix 請求次數已達上限，請稍後再試。' :
+    headers['cf-mitigated']==='challenge' ? 'Comix 需要在原站完成驗證（403）。' : 'Comix 暫時拒絕連線（403），請稍後再試或在原站確認存取權限'
   return new SourcePause(pauseReason,pauseUntil)
 }
 
@@ -80,6 +81,37 @@ export async function fromComix<T extends EndpointResponse>(path:string,request:
   throw new Error(readError)
 }
 const browsePage=(raw:string)=>comixOrigins.some(origin=>raw.startsWith(origin+'/browse'))
+
+// Some interstitials finish with a normal document navigation. Observe only
+// that tab, without interacting with the challenge or making another request.
+async function openDocument(page:Page,url:string){
+  const first=await page.goto(url,{waitUntil:'commit',timeout:12_000})
+  if(!first||first.status()!==403)return first
+  const headers=first.headers?.()??{}
+  if(headers['cf-mitigated']!=='challenge'||headers['retry-after']||!headers['content-type']?.startsWith('text/html'))return first
+  const target=new URL(first.url())
+  if(!comixOrigin(target.origin))return first
+  const sameDocument=(raw:string)=>{
+    const next=new URL(raw)
+    return next.origin===target.origin&&next.pathname===target.pathname
+  }
+  let document:Response|undefined
+  const observe=(response:Response)=>{
+    if(!response.request().isNavigationRequest()||response.frame()!==page.mainFrame())return
+    document=response
+  }
+  page.on('response',observe)
+  try{
+    // The interstitial may update history in-place; it is still the same
+    // document until a new top-level HTTP response has actually arrived.
+    const frame=await page.waitForEvent('framenavigated',{predicate:f=>!!document&&f===page.mainFrame(),timeout:10_000}).catch(()=>null)
+    if(!document||!sameDocument(document.url()))return first
+    const next=document.headers()
+    if(document.status()===429||next['retry-after'])throw denied(document.status()===429?429:403,undefined,next)
+    if(!frame||!sameDocument(frame.url())||!document.ok()||next['cf-mitigated']==='challenge'||!next['content-type']?.startsWith('text/html'))return first
+    return document
+  }finally{page.off('response',observe)}
+}
 
 export function isAllowedSourceUrl(raw: string): boolean {
   if (allowedCover(raw)) return true
@@ -332,7 +364,7 @@ export class ComixClient implements ComicSource {
   }
 
   private async navigate(page: Page, path: string) {
-    const response = await fromComix(path,url=>page.goto(url,{waitUntil:'commit',timeout:12_000}))
+    const response = await fromComix(path,url=>openDocument(page,url))
     if (!response.ok() || !comixOrigin(new URL(page.url()).origin)) throw new Error('Comix 暫時無法提供此內容。')
     await page.waitForSelector('body', { state: 'attached', timeout: 24_000 })
     const text = (await page.locator('body').innerText({ timeout: 4_000 }).catch(() => '')).slice(0, 280)
