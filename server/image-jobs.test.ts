@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { mkdtempSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -207,8 +208,8 @@ async function correctionFixture(t:TestContext,cfg=budget){
   const images=new ImageJobs(store,sheets,cfg)
   const batch=new GptBatch(store,dir,{prepare:async()=>{},original},images,cfg)
   t.after(async()=>{await batch.stop()})
-  const reader=(edit:typeof editImage,review?:ConstructorParameters<typeof ReaderCorrections>[8])=>
-    new ReaderCorrections(store,dir,sheets,images,batch,original,cfg,edit,review??approved)
+  const reader=(edit:typeof editImage,review?:ConstructorParameters<typeof ReaderCorrections>[8],binding?:ConstructorParameters<typeof ReaderCorrections>[9])=>
+    new ReaderCorrections(store,dir,sheets,images,batch,original,cfg,edit,review??approved,binding)
   const selection=(r:ReaderCorrections,ns=[1,2])=>ns.map(position=>({position,version:r.versions(101,store.listPages(101)).get(position)!}))
   return {store,sheets,images,batch,reader,selection}
 }
@@ -280,6 +281,25 @@ test('reader rejects invalid selections and shortages atomically and never sends
   assert.equal(images.status(true).remaining,2)
   assert.match(images.history(101)[0].error,/有效改動/)
   assert.equal(images.pageUrls(101,store.listPages(101)).size,0)
+})
+
+test('reader restores the submitting account per unsent correction and forgets it after QA',async t=>{
+  const {store,reader,selection}=await correctionFixture(t)
+  const scope=new AsyncLocalStorage<string>()
+  const binding={current:()=>scope.getStore(),run:<T>(id:string,fn:()=>T)=>scope.run(id,fn)}
+  const ids:(string|undefined)[]=[]
+  const edit:typeof editImage=async(_,input)=>{ids.push(scope.getStore());return stamp(input)}
+  const first=reader(edit,undefined,binding)
+  const jobs=scope.run('reader-A',()=>first.enqueue(101,selection(first,[1,2,3]),'調整字距'))
+  await first.stop()
+  assert.doesNotMatch(JSON.stringify(jobs),/reader-A/)
+  assert.deepEqual(ids,['reader-A'])
+  // Simulate a legacy queued correction with no paired account.
+  store.db.prepare('DELETE FROM reader_correction_owners WHERE id=?').run(jobs[2].id)
+  const next=scope.run('reader-B',()=>reader(edit,undefined,binding))
+  await next.idle()
+  assert.deepEqual(ids,['reader-A','reader-A',''])
+  assert.equal(store.db.prepare('SELECT count(*) n FROM reader_correction_owners').get()?.n,0)
 })
 
 test('reader resumes unsent pages only, rejects stale input during check, and keeps editor instructions private',async t=>{

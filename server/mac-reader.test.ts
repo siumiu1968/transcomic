@@ -140,6 +140,9 @@ test('Mac reader uses only rendered catalogue and page data and stops at verific
     document.querySelector('.rpage-page')!.scrollIntoView=()=>{(window as any).scrolled=true}
   })
   const waiting={...image,position:1}
+  assert.deepEqual(await send(waiting,'peek'),{error:'loading'})
+  assert.equal(!!await tab.evaluate(()=>(window as any).scrolled),false)
+  assert.equal((await send(image,'peek')).data.height,14)
   assert.deepEqual(await send(waiting),{error:'loading'})
   assert.equal(await tab.evaluate(()=>(window as any).scrolled),true)
   await tab.locator('[data-page="1"]').evaluate(el=>el.innerHTML='<canvas width="8" height="12"></canvas>')
