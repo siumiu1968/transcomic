@@ -553,7 +553,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
     <div className="reader-waiting-content">
     <ExistingTranslations items={alternatives} read={readEdition}/>
     {error?readerRetryAfter(failure)?<Message>{error}</Message>:status?.premium.allowed&&error===verificationMessage
-      ?<VerifyComix retry={retrySource}>{sourceError}</VerifyComix>:sourceError
+      ?<VerifyComix retry={retrySource} alternative={android?undefined:'chrome'}>{sourceError}</VerifyComix>:sourceError
       :<Loading>正在載入漫畫頁面…</Loading>}
     </div>
   </div>

@@ -223,7 +223,7 @@ export function BookView({ android, hid, preview, go, route, status, jobs, refre
         {!waiting&&<button type="button" className="quiet" onClick={again}>重試</button>}</div>
     </div>:error?<Message retry={again}>{error}</Message>:null
   const importer=status?.premium.allowed&&failure instanceof Error&&failure.message===verificationMessage
-    ?<VerifyComix retry={again}>{fallbackNotice}</VerifyComix>:fallbackNotice
+    ?<VerifyComix retry={again} alternative={android?{url:link}:'chrome'}>{fallbackNotice}</VerifyComix>:fallbackNotice
   const toggle=(c:Chapter)=>{
     if(isBusy(c))return
     setPicked(prev=>{const next=new Set(prev);if(next.has(c.id))next.delete(c.id);else next.add(c.id);return next})
