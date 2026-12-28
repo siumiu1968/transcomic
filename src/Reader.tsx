@@ -86,37 +86,50 @@ function usePrefetch(direction:number){
   }),[])
 }
 
-const PageImage=memo(function PageImage({page,translated,enabled,visible,paged,onResult,prefetch,selected,select,canVerify}:{selected?:boolean;select?:(p:ReaderPage)=>void;onResult:(url:string,result?:PageResult)=>void;prefetch:ReturnType<typeof usePrefetch>;page:ReaderPage;translated:boolean;enabled:boolean;visible:boolean;paged:boolean;canVerify?:boolean}) {
+const PageImage=memo(function PageImage({page,translated,enabled,visible,paged,onResult,prefetch,retryPrefetch,selected,select,canVerify}:{selected?:boolean;select?:(p:ReaderPage)=>void;onResult:(url:string,result?:PageResult)=>void;prefetch:ReturnType<typeof usePrefetch>;retryPrefetch:boolean;page:ReaderPage;translated:boolean;enabled:boolean;visible:boolean;paged:boolean;canVerify?:boolean}) {
   const image=useRef<HTMLImageElement>(null)
-  const [retry,setRetry]=useState(0)
+  const [retry,setRetry]=useState<number|'prefetch'>(0)
   const [state,setState]=useState<'loading'|'ready'|Error>('loading')
   const show=translated && !!page.translatedUrl
   const url=pageUrl(page,translated)
   const foreground=useRef(visible)
   useLayoutEffect(()=>{foreground.current=visible},[visible])
-  const again=useCallback(()=>{setState('loading');setRetry(n=>n+1)},[])
+  const again=useCallback(()=>{setState('loading');setRetry(n=>n==='prefetch'?1:n+1)},[])
   const failure=state instanceof Error?state:undefined
   const manualRetry=useReaderRecovery(failure,enabled&&visible,again)
   useEffect(()=>{
     const img=image.current
     if(!enabled||!img)return
     const controller=new AbortController()
-    const load=()=>loadPageImage(img,url,controller.signal,retry>0,()=>foreground.current&&!document.hidden&&navigator.onLine!==false)
-    void (foreground.current?load():prefetch(page.position).then(load)).then(()=>{
+    const offscreen=!foreground.current
+    let timer=0
+    const load=()=>loadPageImage(img,url,controller.signal,retry==='prefetch'?retry:retry>0,()=>foreground.current&&!document.hidden&&navigator.onLine!==false)
+    void (offscreen?prefetch(page.position).then(load):load()).then(()=>{
       if(!controller.signal.aborted){setState('ready');onResult(url,true)}
     }).catch(error=>{
       if(controller.signal.aborted)return
       setState(error instanceof Error?error:new ConnectionError())
-      onResult(url,error instanceof ConnectionError&&error.retryAt===undefined?'transient':false)
+      const transient=error instanceof ConnectionError&&error.retryAt===undefined
+      onResult(url,transient?'transient':false)
+      if(transient&&!retry&&offscreen&&!foreground.current){
+        timer=window.setTimeout(()=>{
+          if(!controller.signal.aborted&&!foreground.current&&!document.hidden&&navigator.onLine!==false)onResult(url,'queued')
+        },1200)
+      }
     })
     return()=>{
       controller.abort()
+      clearTimeout(timer)
       onResult(url)
     }
   },[enabled,url,retry,onResult,prefetch,page.position])
   // Keep the observed figure in place when its image leaves the loading window.
   if(!enabled&&state!=='loading')setState('loading')
   if(!enabled&&retry)setRetry(0)
+  if(retryPrefetch&&failure&&!retry){
+    setState('loading')
+    setRetry('prefetch')
+  }
   const ratio=(page.width||2)+' / '+(page.height||3)
   const retryButton=<button className="secondary" onClick={manualRetry}>重試</button>
   return <figure hidden={paged&&!visible} className={enabled&&state!=='loading'?'page '+(failure?'error':'ready'):'page'} data-index={page.position-1} style={{'--ratio':ratio} as CSSProperties}>
@@ -577,7 +590,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
       :<Loading>正在載入漫畫頁面…</Loading>}
     </div>
   </div>
-  const {visible,mounted}=downloadWindow(data.pages,layout,current,stripPages,results,showTranslation,
+  const {visible,mounted,retries}=downloadWindow(data.pages,layout,current,stripPages,results,showTranslation,
     travel.direction,connection.online?budget:{ahead:0,parallel:0})
   const sheets=layout==='long'?pages:[...mounted].map(i=>pages[i])
   const imageFailure=[...visible].some(i=>{
@@ -652,7 +665,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
         key={retryImage+'-'+p.position+'-'+pageUrl(p,showTranslation)}
         page={p} enabled={mounted.has(p.position-1)} visible={visible.has(p.position-1)} paged={layout!=='long'}
         selected={edits.selected?.has(p.position)} select={selecting?edits.toggle:undefined} translated={showTranslation}
-        canVerify={status?.premium.allowed} onResult={onResult} prefetch={prefetch}/>)}</div>
+        canVerify={status?.premium.allowed} onResult={onResult} prefetch={prefetch} retryPrefetch={retries.has(p.position-1)}/>)}</div>
       {layout==='long'&&!selecting&&<div className="end"><span>第 {data.chapter.number} 話完</span>{next?<button className="primary" onClick={()=>openChapter(next.id)}>第 {next.number} 話</button>:<button className="secondary" onClick={openBook}>返回目錄</button>}</div>}
     </div>
     <Fold open={!clean} className="reader-tools">

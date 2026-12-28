@@ -203,6 +203,22 @@ test('cold strips fill a bounded window even with a slow visible and a slow offs
   assert.deepEqual(back.mounted,new Set([3,4,5,6,7,8]))
 })
 
+test('a queued retry only uses a free slot, and leaves the prefetch queue on visibility, a jump or a source pause',()=>{
+  const pages=coldChapter()
+  const status=new Map<string,PageResult>()
+  const at=(index:number,network={})=>downloadWindow(pages,'long',index,new Set([index]),status,false,1,readerBudget(network))
+  status.set(pages[1].originalUrl,'queued')
+  assert.deepEqual(at(0).mounted,new Set([0,1,2,3]))
+  assert.equal(at(0).retries.size,0)
+  for(const i of [3,4,5])status.set(pages[i].originalUrl,true)
+  assert.deepEqual(at(0).retries,new Set([1]))
+  assert.equal(at(0,{saveData:true}).retries.size,0)
+  assert.equal(at(1).retries.size,0)
+  assert.equal(at(9).retries.size,0)
+  status.set(pages[2].originalUrl,false)
+  assert.equal(at(0).retries.size,0)
+})
+
 test('a source pause freezes speculative source reads without hiding saved translations or visible pages',()=>{
   const pages=coldChapter()
   pages[2].premiumUrl='/transcomic/api/premium/42/3?v=2'
