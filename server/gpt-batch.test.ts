@@ -6,6 +6,7 @@ import test, { type TestContext } from 'node:test'
 import sharp from 'sharp'
 import { Store } from './db.js'
 import { PageProblem, RetryLater } from './gpt-errors.js'
+import { SourcePause, verificationMessage } from './comix.js'
 import { batchLimits, GptBatch } from './gpt-batch.js'
 import { reviewSpread, sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
 import { proofread, translatePanels, letteringPrompt, type Lettering } from './gpt-lettering.js'
@@ -104,6 +105,120 @@ test('one Mac reads adjacent pages in parallel without switching the tab between
     assert.deepEqual(calls,[101,101,101,101,101,101,102,102,102,102,102,102])
     assert.equal(log.reads+log.edits+log.guides,0)
     assert.equal(store.db.prepare("SELECT count(*) n FROM gpt_jobs WHERE status='completed'").get()?.n,2)
+  }finally{await reader.stop()}
+})
+
+test('a paired timeout saves the successful prefix, holds its tab, and resumes only unpaid work',async t=>{
+  const {store,batch,images,config,model,dir,page,blank,log}=await setup(t)
+  await batch.stop()
+  const visits:string[]=[]
+  let slow=true
+  const reader=new GptBatch(store,dir,{
+    prepare:async()=>{},
+    original:async(id,n)=>{
+      visits.push(id+'/'+n)
+      if(id===101&&n===3&&slow)throw Error('Comix 在這部 Mac 載入頁面逾時。')
+      return id===101&&n<3?page:blank
+    },
+  },images,config,model,{chapters:3,requests:2},{current:()=>'test',connected:id=>id!==103,run:(_,f)=>f()})
+  try{
+    store.db.exec("UPDATE chapters SET source_url='https://atsu.moe/read/a/3' WHERE id=103")
+    const [job,next,independent]=reader.enqueue([101,102,103]).jobs
+    await reader.idle()
+    assert.equal(job.status,'queued');assert.equal(job.attempts,0);assert.equal(job.current_page,2)
+    assert.match(job.error,/逾時/);assert.equal(next.status,'queued')
+    assert.equal(independent.status,'completed')
+    assert.ok(!visits.some(x=>x.startsWith('102/')))
+    assert.equal(log.edits,1)
+    visits.length=0
+    slow=false
+    const now=job.retry_at+1
+    t.mock.method(Date,'now',()=>now)
+    reader.enqueue([101])
+    await reader.idle()
+    assert.equal(job.status,'completed');assert.equal(next.status,'completed')
+    assert.deepEqual(visits,['101/3','102/1','102/2','102/3'])
+    assert.equal(log.edits,1);assert.equal(log.reads,1)
+  }finally{await reader.stop()}
+})
+
+test('a persistently slow paired page yields after a warm retry without spending the attempt budget',async t=>{
+  const {store,batch,images,config,model,dir,blank}=await setup(t,{blank:true})
+  await batch.stop()
+  let now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const visits:number[]=[]
+  const reader=new GptBatch(store,dir,{
+    prepare:async id=>{visits.push(id)},
+    original:async id=>{
+      if(id===101)throw Error('Comix 在這部 Mac 載入頁面逾時。')
+      return blank
+    },
+  },images,config,model,{chapters:2,requests:2},{current:()=>'test',connected:()=>true,run:(_,f)=>f()})
+  try{
+    const [job,next]=reader.enqueue([101,102]).jobs
+    await reader.idle()
+    assert.deepEqual(visits,[101])
+    now=job.retry_at
+    reader.enqueue([101]);await reader.idle()
+    assert.deepEqual(visits,[101,101])
+    assert.equal(job.retry_at-now,30_000)
+    now+=15_000
+    reader.enqueue([101]);await reader.idle()
+    assert.equal(next.status,'completed')
+    assert.deepEqual(visits,[101,101,102])
+    for(let i=0;i<10;i++){
+      now=job.retry_at
+      reader.enqueue([101]);await reader.idle()
+      assert.equal(job.status,'queued');assert.equal(job.attempts,0)
+      assert.ok(job.retry_at>now&&job.retry_at-now<=300_000)
+    }
+    assert.equal(visits.length,13)
+    assert.equal(store.db.prepare('SELECT count(*) n FROM gpt_requests').get()?.n,0)
+  }finally{await reader.stop()}
+})
+
+test('a restriction on a native source respects its deadline across restarts without blocking another source',async t=>{
+  const {store,batch,sourcePages,model,dir,images,config}=await setup(t,{blank:true})
+  store.db.exec("UPDATE chapters SET source_url='https://atsu.moe/read/a/'||id WHERE id IN (101,102)")
+  store.db.exec("UPDATE chapters SET source_url='https://mangadex.org/chapter/x' WHERE id=103")
+  const until=Date.now()+620_000,visits:number[]=[]
+  sourcePages.prepare=async id=>{
+    visits.push(id)
+    if(id!==103)throw new SourcePause('Atsumaru 請求繁忙。',until)
+  }
+  const [job,second]=batch.enqueue([101,102]).jobs
+  await batch.idle()
+  assert.equal(job.status,'queued');assert.equal(second.status,'queued')
+  assert.equal(job.attempts,0);assert.ok(job.retry_at>=until)
+  assert.deepEqual(visits,[101])
+  await batch.stop()
+  const fresh=new GptBatch(store,dir,sourcePages,images,config,model)
+  try{
+    const [other]=fresh.enqueue([103]).jobs
+    await fresh.idle()
+    assert.equal(other.status,'completed')
+    assert.deepEqual(visits,[101,103])
+  }finally{await fresh.stop()}
+})
+
+test('a refusal in a Mac burst takes precedence over an earlier timeout and never dispatches a model',async t=>{
+  const {store,batch,images,config,model,dir,page}=await setup(t)
+  await batch.stop()
+  const reader=new GptBatch(store,dir,{
+    prepare:async()=>{},
+    original:async(_id,n)=>{
+      if(n===2)throw Error('Comix 在這部 Mac 載入頁面逾時。')
+      if(n===3)throw new SourcePause(verificationMessage,0)
+      return page
+    },
+  },images,config,model,{chapters:2,requests:2},{current:()=>'test',connected:()=>true,run:(_,f)=>f()})
+  try{
+    const [job]=reader.enqueue([101,102]).jobs
+    await reader.idle()
+    assert.match(job.error,/確認原站權限/)
+    assert.ok(job.retry_at>Date.now()+290_000);assert.equal(job.attempts,0)
+    assert.equal(store.db.prepare('SELECT count(*) n FROM gpt_requests').get()?.n,0)
   }finally{await reader.stop()}
 })
 
@@ -1212,6 +1327,58 @@ test('if rechecking a paid fix is interrupted, a restart verifies the saved cand
   assert.equal(log.edits,2);assert.equal(round,4)
   assert.equal(store.db.prepare('SELECT COUNT(*) n FROM gpt_drafts').get()?.n,0)
   await resumed.stop()
+})
+
+test('a restart never buys another edit for a missing published page, lost draft or lost script',async t=>{
+  const {batch,log,model,store,images,config,dir,sourcePages,page}=await setup(t)
+  store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+  sourcePages.original=async()=>page
+  model.review=async pages=>{
+    if(pages.some(p=>p.position===1))throw new PageProblem('校對連線中斷。',true)
+    return {pages:pages.map(p=>({position:p.position,problem:''})),...usage}
+  }
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle();await batch.stop()
+  assert.equal(job.status,'review');assert.equal(log.edits,2)
+  const paid=store.db.prepare('SELECT count(*) n FROM gpt_requests').get()?.n
+  const published=store.db.prepare('SELECT file FROM gpt_pages WHERE chapter_id=101 AND position=3').get()!
+  writeFileSync(path.join(dir,String(published.file)),Buffer.alloc(0))
+  rmSync(path.join(dir,'premium-drafts','101',job.id+'-1.png'))
+  store.db.exec("DELETE FROM gpt_scripts WHERE position=2; UPDATE gpt_jobs SET status='queued'; DELETE FROM gpt_problems")
+  const resumed=new GptBatch(store,dir,sourcePages,images,config,model)
+  try{
+    await resumed.idle()
+    const row=resumed.recent(new Map([[job.id,true]]))[0]
+    assert.equal(row.status,'review');assert.equal(row.current_page,0)
+    assert.deepEqual(row.problems.map(p=>p.position),[1,2,3])
+    assert.equal(store.db.prepare('SELECT count(*) n FROM gpt_requests').get()?.n,paid)
+  }finally{await resumed.stop()}
+})
+
+test('when a Mac read timeout races an uncertain paid edit the edit cannot be rescheduled',async t=>{
+  const {batch,log,model,store,images,config,dir,page,blank}=await setup(t)
+  await batch.stop()
+  store.upsertPages(101,Array.from({length:4},(_,i)=>source(i+1)))
+  let release!:()=>void
+  const gate=new Promise<void>(r=>{release=r})
+  model.edit=async()=>{
+    log.edits++;release()
+    await new Promise<void>(r=>setImmediate(r))
+    throw Error('interrupted edit')
+  }
+  const resumed=new GptBatch(store,dir,{
+    prepare:async()=>{},
+    original:async(_id,n)=>{
+      if(n===4){await gate;throw Error('Comix 在這部 Mac 載入頁面逾時。')}
+      return n===3?blank:page
+    },
+  },images,config,model,{chapters:1,requests:1},{current:()=>'test',connected:()=>true,run:(_,f)=>f()})
+  try{
+    const [job]=resumed.enqueue([101]).jobs
+    await resumed.idle()
+    assert.equal(log.edits,1);assert.equal(job.status,'failed')
+    assert.equal(job.retry_at,0)
+  }finally{await resumed.stop()}
 })
 
 test('a split clause outside the supplied strips requests a focused read and never turns into a blank guess',async()=>{
