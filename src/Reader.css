@@ -117,6 +117,8 @@
 
 .tc[data-keyboard=true] .reader-header .ico:focus-visible{outline-offset:0}
 .reader-title span{max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.chapter-credit span{overflow-wrap:anywhere}
+.chapter-credit .source-link{flex:none}
 .reader .edit-header{gap:8px;justify-content:space-between}
 .edit-header b{font-size:15px;font-variant-numeric:tabular-nums;text-align:center}
 .edit-header .quiet{padding-inline:10px;color:var(--ink)}

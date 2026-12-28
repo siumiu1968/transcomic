@@ -6,7 +6,12 @@ import { ComixClient, getComixStatus, SourcePause } from './comix.js'
 import { LinkedSource, publicVerification } from './bridge.js'
 import { MacRelay } from './mac-relay.js'
 import { accountId, Accounts, type Shelf } from './accounts.js'
-import { Books } from './books.js'
+import type { Books } from './books.js'
+import { Catalogues } from './catalogues.js'
+import { Atsumaru } from './atsumaru.js'
+import { isAtsumaruChapter } from './atsumaru-links.js'
+import { isMangaDexChapter } from './mangadex-links.js'
+import { catalogueTransport } from './catalogue-transport.js'
 import { ChapterImport, checkedCatalogue, ImportError, maxPage } from './chrome-import.js'
 import type { SourceSeries } from './types.js'
 import { ChineseBooks } from './chinese-books.js'
@@ -35,7 +40,11 @@ const comix:MacRelay = new MacRelay(upstream,store,hid=>{
   const detail=books.info(hid)?.details
   return detail?.hid===hid?detail as SourceSeries:undefined
 })
-const books = new Books(store, comix, config.dataDir)
+const transport = catalogueTransport(process.env.TRANSCOMIC_CATALOGUE_PROXY)
+const catalogues = new Catalogues(store, comix, config.dataDir, {
+  atsumaru: new Atsumaru(store, transport.fetch),
+})
+const books = catalogues.comix
 const chinese = new ChineseBooks(store)
 function libraryCard(s:NonNullable<ReturnType<Store['getSeries']>>){
   const progress=batch.progress(s.hid)
@@ -55,12 +64,13 @@ function localBook(book:NonNullable<ReturnType<Books['info']>>,saved:boolean){
   const translated_count=new Set(editions.filter(c=>c.status==='completed').map(c=>c.number)).size
   return {...book,series:chinese.card({...book.series,translated_count},true),saved,chapters,editions}
 }
-const media = new LibraryMedia(config.dataDir, store, comix)
+const media = new LibraryMedia(config.dataDir, store, catalogues)
 const premium = new PremiumStore(config.dataDir)
 const imageJobs = new ImageJobs(store,premium)
 const batch = new GptBatch(store,config.dataDir,{
   prepare:ensurePages,original:(id,n)=>media.original(id,n),
   opening:async hid=>{
+    const books=catalogues.forBook(hid)
     let book=books.info(hid)
     if(!book?.lastPage)book=await books.load(hid)
     if(!book.complete) {
@@ -69,7 +79,12 @@ const batch = new GptBatch(store,config.dataDir,{
     }
     return book.chapters
   },
-},imageJobs,undefined,undefined,undefined,comix)
+},imageJobs,undefined,undefined,undefined,{
+  current:()=>comix.current(),
+  run:(id,fn)=>comix.run(id,fn),
+  paired:fn=>comix.paired(fn),
+  connected:id=>!(id&&(isMangaDexChapter(id)||isAtsumaruChapter(id)))&&comix.connected(),
+})
 const corrections=new ReaderCorrections(store,config.dataDir,premium,imageJobs,batch,
   (id,n)=>media.original(id,n),undefined,undefined,undefined,comix)
 const isPremiumAdmin = (request: Request) => config.authMode === 'proxy' && request.headers['x-aulama-role']==='super_admin' && canUsePremium(request.headers, config.trustedHeader, config.trustedValue)
@@ -117,11 +132,12 @@ function parseId(raw: unknown): number {
 
 async function ensurePages(chapterId: number): Promise<void> {
   const chapter = store.getChapter(chapterId)
-  if (!chapter) throw new Error('找不到章節')
+  if (!chapter || !catalogues.validChapter(chapter)) throw new Error('找不到章節')
   const storedPages = store.listPages(chapterId)
   const saved = store.db.prepare('SELECT page_count FROM chapters WHERE id=?').get(chapterId) as {page_count:number}
-  if (storedPages.length > 0 && saved.page_count === storedPages.length && storedPages.every((page,i) => page.position === i+1 && (page.scramble === 0 || page.scramble === 1))) return
-  const pages = await comix.getChapterPages({ id: chapter.id, url: chapter.source_url })
+  if (storedPages.length > 0 && saved.page_count === storedPages.length && storedPages.every((page,i) =>
+    page.position === i+1 && (page.scramble === 0 || page.scramble === 1) && catalogues.validPage(chapter,page))) return
+  const pages = await catalogues.getChapterPages(chapter)
   if (pages.length === 0) throw new Error('章節未有可用圖片')
   // A Chrome import may have finished while the source was loading.
   const current=store.listPages(chapterId)
@@ -130,6 +146,7 @@ async function ensurePages(chapterId: number): Promise<void> {
 }
 
 app.get('/transcomic/api/discover', asyncRoute(async (request, response) => {
+  const books=catalogues.forSource(request.query.source)
   const refresh = request.query.refresh === '1'
   const saved = !refresh && request.query.snapshot === '1' ? books.snapshot('discover') : undefined
   const lists=saved&&'trending' in saved?saved:await books.discover(refresh)
@@ -143,10 +160,12 @@ app.get('/transcomic/api/search/suggestions', asyncRoute(async (request, respons
     response.status(400).json({error:'請輸入有效的搜尋詞。'})
     return
   }
-  response.json({items:await comix.suggest(type,q)})
+  const books=catalogues.forSource(request.query.source)
+  response.json({items:await books.source.suggest(type,q)})
 }))
 
 app.get('/transcomic/api/search', asyncRoute(async (request, response) => {
+  const books=catalogues.forSource(request.query.source)
   let filters:Filters
   try { filters=parseFilters(request.query) }
   catch(error) {
@@ -162,7 +181,7 @@ app.get('/transcomic/api/search', asyncRoute(async (request, response) => {
   const refresh = request.query.refresh === '1'
   const results=await books.results(query,searchPage,refresh,request.query.snapshot==='1',filters)
   response.json({...results,items:results.items.map(s=>chinese.card(s,false,request.query.recover!=='1'))})
-  if(request.method==='GET'&&request.query.recover!=='1'&&isPremiumAdmin(request)&&!['cross-site','same-site'].includes(request.get('Sec-Fetch-Site')??'')){
+  if(books===catalogues.comix&&request.method==='GET'&&request.query.recover!=='1'&&isPremiumAdmin(request)&&!['cross-site','same-site'].includes(request.get('Sec-Fetch-Site')??'')){
     chinese.pretranslate(query,results,books,filters)
   }
 }))
@@ -197,7 +216,7 @@ app.get(chromeApi+'/chapters/:id',(req,res)=>{
 })
 app.post(chromeApi+'/books/:hid',(req,res)=>{
   const hid=String(req.params.hid)
-  if(!validHid(hid))throw new ImportError('作品編號無效。')
+  if(!validHid(hid)||catalogues.forBook(hid)!==books)throw new ImportError('作品編號無效。')
   const current=books.info(hid)
   let filters:Filters
   try{filters=parseFilters(req.query)}catch{throw new ImportError('篩選條件無效。')}
@@ -256,7 +275,7 @@ app.post('/transcomic/api/premium/chapters/:id/corrections',submissions.submit((
 app.post('/transcomic/api/premium/batch',submissions.submit((request,response,accepted)=>{
   const {chapterIds,wholeSeries,language}=request.body??{}
   if(language!==undefined&&language!=='zh-Hant'){response.status(422).json({error:'GPT 譯圖目前支援繁體中文。'});return}
-  const full=typeof wholeSeries==='string'&&validHid(wholeSeries)?books.info(wholeSeries):undefined
+  const full=typeof wholeSeries==='string'&&validHid(wholeSeries)?catalogues.forBook(wholeSeries).info(wholeSeries):undefined
   if(wholeSeries!==undefined&&(!full?.complete||(chapterIds!==undefined&&(!Array.isArray(chapterIds)||
     chapterIds.length!==full.chapters.length||full.chapters.some((c,i)=>c.id!==chapterIds[i]))))){
     response.status(409).json({error:'請重新載入完整目錄並核對章節。'});return
@@ -372,6 +391,7 @@ app.get('/transcomic/api/books/:hid', asyncRoute(async (request, response) => {
     response.status(400).json({ error:'作品或章節編號無效。' })
     return
   }
+  const books=catalogues.forBook(hid)
   if (request.query.local === '1') {
     const book=books.info(hid)
     if(book){response.json({book:localBook(book,shelf(response).saved(hid))});return}
@@ -394,6 +414,7 @@ app.post('/transcomic/api/library/:hid', asyncRoute(async (request, response) =>
     response.status(400).json({ error: '漫畫識別碼無效' })
     return
   }
+  const books=catalogues.forBook(hid)
   if (!store.getSeries(hid)) await books.load(hid)
   shelf(response).save(hid,true)
   response.status(201).json(localBook(books.info(hid)!,true))
@@ -407,7 +428,8 @@ app.delete('/transcomic/api/library/:hid', (request, response) => {
 })
 
 app.get('/transcomic/api/library/:hid', (request, response) => {
-  const book = books.info(String(request.params.hid))
+  const hid=String(request.params.hid)
+  const book = catalogues.forBook(hid).info(hid)
   if (!book || !shelf(response).saved(book.series.hid)) { response.status(404).json({ error:'書庫未有這套漫畫。' }); return }
   response.json(localBook(book,true))
 })
@@ -421,10 +443,13 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
     return
   }
   const rows = store.listPages(chapterId)
+  const group=catalogues.forBook(chapter.series_hid).withJobDetails([{series_hid:chapter.series_hid,chapter_id:chapter.id}])[0]?.group
   const translated = isPremiumAdmin(request) ? imageJobs.pageUrls(chapterId,rows) : undefined
   const automatic = translated?batch.pages(chapterId,rows):undefined
   const versions=translated&&corrections.versions(chapterId,rows,translated,automatic)
   const pages = rows.map(page => {
+    if(!catalogues.validPage(chapter,page))throw new Error('章節已更新，請重新載入。')
+    const size=page.width&&page.height?page:catalogues.dimensions(page.source_url)??page
     const manual=translated?.get(page.position)
     const auto=automatic?.get(page.position)
     const originalUrl=media.hasOriginal(page.original_path)
@@ -432,8 +457,8 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
       : `/transcomic/api/source-image?chapterId=${chapterId}&position=${page.position}`
     return {
     position: page.position,
-    width: page.width,
-    height: page.height,
+    width: size.width,
+    height: size.height,
     status: auto||manual?'completed':'pending',
     originalUrl,
     translatedUrl: null,
@@ -442,7 +467,7 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
   }})
   const premiumBusy=!!translated&&(batch.busy(chapterId)||imageJobs.correcting(chapterId))
   const count=automatic?.size??0
-  response.json({ chapter:{...chapter,premiumBusy,premiumPages:count,translated_pages:count,
+  response.json({ chapter:{...chapter,group,premiumBusy,premiumPages:count,translated_pages:count,
     status:premiumBusy?'translating':count&&count===rows.length?'completed':count?'needs_retranslation':'ready'}, series: chinese.card(store.getSeries(chapter.series_hid)!), pages })
 }))
 
@@ -479,6 +504,8 @@ app.get('/transcomic/api/media/:kind/:chapterId/:position', asyncRoute(async (re
   const chapterId = parseId(request.params.chapterId)
   const position = parseId(request.params.position)
   const page = store.getPage(chapterId,position)
+  const chapter = store.getChapter(chapterId)
+  if (!page || !chapter || !catalogues.validPage(chapter,page)) { response.status(404).end(); return }
   const stored = request.params.kind === 'translated'
     ? page && hasTranslationOutput(page) ? page.translated_path : ''
     : request.params.kind === 'original' ? page?.original_path : ''
@@ -592,8 +619,10 @@ app.use((error: unknown, _request: Request, response: Response, _next: NextFunct
   if((error as {type?:string})?.type==='entity.too.large'){response.status(413).json({error:'圖片或資料過大。'});return}
   const message = error instanceof Error ? error.message : '伺服器發生錯誤'
   if(error instanceof SourcePause&&error.until>0)response.set('Retry-After',String(Math.max(1,Math.ceil((error.until-Date.now())/1000))))
-  const safe = /^(?:Comix|找不到|已暫停|章節|作品|圖片|識別碼|漫畫)/.test(message) || error instanceof PremiumInputError
-  const status = error instanceof PremiumInputError ? 422 : message.includes('找不到') ? 404 : message.startsWith('Comix') ? 503 : 500
+  const provider=/^(?:Comix|Atsumaru|MangaDex)\b/.test(message)
+  const safe = provider || /^(?:找不到|已暫停|章節|作品|圖片|識別碼|漫畫)/.test(message) || error instanceof PremiumInputError
+  const status = error instanceof PremiumInputError ? 422 : message.includes('找不到') ? 404 :
+    message==='漫畫來源無效。'||provider&&message.includes('不支援這組篩選條件') ? 400 : provider ? 503 : 500
   response.status(status).json({ error: safe ? presentJobError(message) : '漫畫服務暫時未能處理，請稍後再試。' })
 })
 
@@ -612,7 +641,8 @@ function shutdown(): Promise<void> {
     })
     await Promise.all([closeServer, corrections.stop(), imageJobs.stop(), batch.stop(), chinese.stop()])
     await shutdownOcrWorkers()
-    await comix.close()
+    await catalogues.close()
+    transport.close()
     accounts.close()
     store.db.close()
   })()

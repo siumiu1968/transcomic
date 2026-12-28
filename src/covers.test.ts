@@ -12,6 +12,12 @@ test('only distinct same-site image requests are made for a series',()=>{
   assert.deepEqual(coverSources(undefined,small),coverSources(small,small))
   assert.equal(coverSources(small,large).length,2)
   assert.equal(coverSources('https://static.comix.to/1234/i/a/ab/abcdef1234567.jpg')[0]?.startsWith('/transcomic/api/source-image?url='),true)
+  const mdx='https://uploads.mangadex.org/covers/12345678-1234-1234-1234-123456789abc/12345678-1234-1234-1234-123456789def.png.512.jpg'
+  assert.deepEqual(coverSources(mdx),['/transcomic/api/source-image?url='+encodeURIComponent(mdx)])
+  assert.deepEqual(coverSources(mdx+'?redirect=1',mdx.replace('.org/','.org.example.test/')),[])
+  const atsu='https://cdn.atsu.moe/static/posters/yZ9yqlvHZc9JCmbH-large.avif'
+  assert.deepEqual(coverSources(atsu),['/transcomic/api/source-image?url='+encodeURIComponent(atsu)])
+  assert.deepEqual(coverSources(atsu.replace('/posters/','/pages/'),atsu.replace('.moe/','.moe.example.test/')),[])
 })
 
 test('bursts leave capacity for chapters and cancellation skips waiting covers',async()=>{

@@ -4,7 +4,8 @@ import { GlassSelect } from './GlassSelect'
 import { Component, useEffect, useRef, useState, type RefObject } from 'react'
 import { Fold } from './Fold'
 import { BookOpen, ChevronRight, ListFilter, Search } from 'lucide-react'
-import { AccessCheckError, api, ConnectionError, errorText, resumeMarks, searchParams } from './api'
+import { AccessCheckError, api, ConnectionError, errorText, resumeMarks, searchParams, writeLocal } from './api'
+import { bookCatalogue, catalogueFilters, catalogueId, catalogues, defaultSort, titleQuery, type Catalogue } from './catalogue'
 import { useAutoRecover } from './useReconnect'
 import { Back, Card, Cover, Loading, Message, Pager, SearchBox, Shelf, VerifyComix, verificationMessage } from './Shared'
 import type { Feed, Go, Mark, Results, Route, Series } from './types'
@@ -12,8 +13,12 @@ import art from './reading.webp'
 
 const shelves = { trending:'人氣漫畫', updates:'最近更新', newTitles:'新上架' } as const
 const sections = Object.keys(shelves) as (keyof typeof shelves)[]
-let lastFeed: Feed | undefined
-let lastSearch: { key: string; data: Results } | undefined
+const feeds=new Map<Catalogue,Feed>()
+const searches=new Map<Catalogue,{key:string;data:Results}>()
+function cachedSearch(source:Catalogue,key:string) {
+  const last=searches.get(source)
+  return last?.key===key?last.data:undefined
+}
 // Remember the original deadline if a tab is left and reopened during a cooldown.
 const pendingRefresh=new WeakMap<Feed|Results,ConnectionError>()
 function cacheDate(when?:number) {
@@ -43,17 +48,19 @@ class Continue extends Component<ContinueProps,unknown,Anchor|null> {
   render(){
     const {go,origin,marks}=this.props
     if(!marks.length)return null
+    const mixed=origin.area==='library'&&new Set(marks.map(m=>bookCatalogue(m.hid))).size>1
     return <section className="shelf"><header className="section-head"><h2>繼續閱讀</h2></header>
       <div className="resume">{marks.map(m=><button key={m.hid} onClick={()=>go({...origin,book:m.hid,read:m.id})}>
         <Cover title={m.title} url={m.cover}/><span className="resume-info"><b>{m.title}</b>
-        <span>第 {m.number} 話{m.total>0 && ' · '+m.page+' / '+m.total+' 頁'}</span>{m.total>0 && <progress value={m.page} max={m.total}/>} </span><ChevronRight/></button>)}</div>
+        <span>{mixed&&catalogues[bookCatalogue(m.hid)].name+' · '}第 {m.number} 話{m.total>0 && ' · '+m.page+' / '+m.total+' 頁'}</span>{m.total>0 && <progress value={m.page} max={m.total}/>} </span><ChevronRight/></button>)}</div>
     </section>
   }
 }
 export function Explore({route,go,library,canVerify}:{route:Route;go:Go;library:Series[];canVerify?:boolean}) {
   const splash=useRef<HTMLElement>(null)
-  const [feed,setFeed] = useState<Feed | undefined>(lastFeed)
-  const {q='',page=1,shelf,filters={}} = route
+  const {q='',page=1,shelf,source='comix',filters={}} = route
+  const catalogue=catalogues[source]
+  const [feed,setFeed] = useState<Feed | undefined>(()=>feeds.get(source))
   const filterParams=filterKey(filters)
   const searching=!!(q||filterParams)
   const searchKey=searchParams(route)
@@ -61,7 +68,7 @@ export function Explore({route,go,library,canVerify}:{route:Route;go:Go;library:
   const [expanded,setExpanded]=useState(false)
   const [draft,setDraft]=useState<Filters>(filters)
   const [invalid,setInvalid]=useState('')
-  const [results,setResults] = useState<Results | undefined>(()=>lastSearch?.key===searchKey ? lastSearch.data : undefined)
+  const [results,setResults] = useState<Results | undefined>(()=>cachedSearch(source,searchKey))
   const offline=searching?results:feed
   const [error,setError] = useState<unknown>(()=>offline&&pendingRefresh.get(offline))
   const [retry,setRetry] = useState<{automatic:boolean}>()
@@ -70,22 +77,29 @@ export function Explore({route,go,library,canVerify}:{route:Route;go:Go;library:
   useAutoRecover(error,()=>setRetry({automatic:true}),loading)
   const open=(hid:string)=>go({...route,book:hid})
   const submit=(text:string,options:Filters=draft)=>{
-    const match = text.match(/^(?:https?:\/\/)?(?:www\.)?comix\.(?:ws|to|li|st)\/title\/([a-z0-9]{2,24})(?:-|\/|\?|#|$)/i)
+    const match=source==='comix'&&text.match(/^(?:https?:\/\/)?(?:www\.)?comix\.(?:ws|to|li|st)\/title\/([a-z0-9]{2,24})(?:-|\/|\?|#|$)/i)
     if (match) { go({area:'explore',book:match[1].toLowerCase()});return }
     try {
-      const selected=parseFilters(options)
-      if(!text&&!Object.keys(selected).length)selected.sort='chapter_updated_at:desc'
+      const selected=catalogueFilters(source,parseFilters(options))
+      if(!text&&!Object.keys(selected).length)selected.sort=defaultSort(source)
       setExpanded(false)
       setInvalid('')
       setDraft(selected)
-      go({area:'explore', q:text.slice(0,100), filters:selected})
+      go({area:'explore', q:titleQuery(text,source), filters:selected})
     }catch(e){setInvalid(errorText(e));setExpanded(true)}
+  }
+  const changeSource=(value:string)=>{
+    const next=catalogueId(value)
+    if(next===source)return
+    writeLocal('catalogue',next)
+    const term=titleQuery(text,next)
+    go({area:'explore',source:next,q:term,shelf:term?undefined:key,filters:catalogueFilters(next,filters)})
   }
   const reset=()=>{
     setDraft({});setInvalid('')
     if(filterParams){
       setExpanded(false)
-      go({area:'explore',q:text.trim().slice(0,100)})
+      go({area:'explore',q:titleQuery(text,source)})
     }
   }
   const filterCount=new Set(Object.keys(filters).map(k=>k.startsWith('genres_')?'genres':k.includes('chap')?'chapter':k.startsWith('year_')?'year':k)).size
@@ -96,17 +110,25 @@ export function Explore({route,go,library,canVerify}:{route:Route;go:Go;library:
     }}>
     <ListFilter/>篩選{filterCount>0&&<b>{filterCount}</b>}
   </button>
-  const searchBox=(compact=false)=><SearchBox q={text} setQ={setText} compact={compact} submit={submit}
+  const controls=<div className="catalogue-controls">
+    <GlassSelect label="漫畫來源" value={source} onChange={changeSource}>
+      {Object.entries(catalogues).map(([id,entry])=><option key={id} value={id}>{entry.name}</option>)}
+    </GlassSelect>
+    {filterButton}
+  </div>
+  const searchBox=(compact=false)=><SearchBox q={text} setQ={setText} compact={compact} submit={submit} source={source}
     allowEmpty={expanded||searching||Object.keys(draft).length>0}/>
   useEffect(()=>{
-    const saved=searching?(lastSearch?.key===searchKey?lastSearch.data:undefined):lastFeed
+    const saved=searching?cachedSearch(source,searchKey):feeds.get(source)
     if(!retry&&saved&&pendingRefresh.has(saved))return
-    if (!searching && !retry && lastFeed && (!lastFeed.cached && Date.now()-lastFeed.updated<600_000)) return
+    if (!searching && !retry && saved?.updated && !saved.cached && Date.now()-saved.updated<600_000) return
     const c=new AbortController()
     queueMicrotask(()=>{if(!c.signal.aborted){setError('');setLoading(true)}})
-    const url=searching ? '/search?'+searchKey : '/discover?view=explore'
+    const url=searching ? '/search?'+searchKey : '/discover?view=explore'+(source==='comix'?'':'&source='+source)
     const display=(data:Results|Feed)=>{
       if(c.signal.aborted)return
+      const lists='items' in data?[data.items]:sections.map(k=>data[k])
+      if(lists.some(items=>items.some(item=>bookCatalogue(item.hid)!==source)))throw new Error('書目來源不符，請重試。')
       const seconds=data.retryAfter
       if(data.cached&&seconds&&Number.isSafeInteger(seconds)&&seconds>0){
         const failure=new ConnectionError(undefined,Date.now()+seconds*1000)
@@ -114,9 +136,9 @@ export function Explore({route,go,library,canVerify}:{route:Route;go:Go;library:
         setError(failure)
       }
       if ('items' in data) {
-        lastSearch={key:searchKey,data}
+        searches.set(source,{key:searchKey,data})
         setResults(data)
-      } else {lastFeed=data;setFeed(data)}
+      } else {feeds.set(source,data);setFeed(data)}
     }
     const load=async()=>{
       // Automatic retries bypass the stale snapshot but reuse any fresh source pages.
@@ -137,55 +159,57 @@ export function Explore({route,go,library,canVerify}:{route:Route;go:Go;library:
     void load().catch(e=>{
       if(c.signal.aborted)return
       if(e instanceof AccessCheckError){
-        lastFeed=lastSearch=undefined
+        feeds.clear()
+        searches.clear()
         setFeed(undefined)
         setResults(undefined)
       }
       setError(e)
     }).finally(()=>{if(!c.signal.aborted)setLoading(false)})
     return ()=>c.abort()
-  },[searching,searchKey,retry])
+  },[source,searching,searchKey,retry])
   const reload = ()=>setRetry({automatic:false})
   const problem=<Message retry={reload}>{errorText(error)}</Message>
   return <>
-    {searching||key ? <div className="search-head"><Back go={()=>go({area:'explore'})} label="探索"/>{searchBox(true)}{filterButton}</div> :
+    {searching||key ? <div className="search-head"><Back go={()=>go({area:'explore'})} label="探索"/>{searchBox(true)}{controls}</div> :
       <section ref={splash} className="splash">
         <img src={art} className="splash-art" alt="" fetchPriority="high"/>
         <div className="splash-content"><h1>今日想睇咩？</h1>
           {searchBox()}
-          <div className="quick">{filterButton}{['One Piece','葬送的芙莉蓮','Blue Lock'].map(name=><button key={name} onClick={()=>submit(name)}>{name}</button>)}</div>
+          <div className="quick">{controls}{source==='comix'&&<div className="quick-titles">{['One Piece','葬送的芙莉蓮','Blue Lock'].map(name=><button key={name} onClick={()=>submit(name)}>{name}</button>)}</div>}</div>
         </div>
       </section>}
     <Fold open={expanded} className="filter-fold">
-      <SearchFilters value={draft} labels={results?.labels} change={patch=>{setDraft(prev=>({...prev,...patch}));setInvalid('')}}
+      <SearchFilters source={source} value={draft} labels={results?.labels} change={patch=>{setDraft(prev=>({...prev,...patch}));setInvalid('')}}
         keyword={text.trim()} apply={()=>submit(text.trim())} reset={reset} error={invalid}/>
     </Fold>
-    {!searching && !key && <Continue marks={resumeMarks(library).slice(0,3)} splash={splash} origin={route} go={go}/>}
+    {!searching && !key && <Continue marks={resumeMarks(library).filter(m=>bookCatalogue(m.hid)===source).slice(0,3)} splash={splash} origin={route} go={go}/>}
     {offline?.cached && (!error||error instanceof ConnectionError) && <div className="saved-note" role="status"><span>只顯示已儲存的{searching?'搜尋結果':'書目'}{cacheDate(offline.updated)?' · '+cacheDate(offline.updated):''}</span><button disabled={loading} onClick={reload}>{loading?'更新中…':'重新連接'}</button></div>}
-    {!!error && !(offline?.cached&&error instanceof ConnectionError) && (canVerify&&errorText(error)===verificationMessage
+    {!!error && !(offline?.cached&&error instanceof ConnectionError) && (source==='comix'&&canVerify&&errorText(error)===verificationMessage
       ?<VerifyComix retry={reload}>{problem}</VerifyComix>:problem)}
     {searching && <h1 className="results-title">{q?'「'+q+'」的搜尋結果':'篩選結果'}
       {results?.meta.total!==undefined&&<small>{results.meta.total.toLocaleString('zh-HK')} 套</small>}</h1>}
-    {loading && !offline && <><Loading>{searching?'正在搜尋 Comix…':'正在載入漫畫…'}</Loading><div aria-hidden="true" className="book-grid placeholders">{Array.from({length:6},(_,i)=><span key={i}/>)}</div></>}
-    {searching && results && (!results.items.length ? <div className="empty"><Search/><h2>找不到這套漫畫</h2>{filterParams?<button type="button" className="secondary" onClick={reset}>重設篩選</button>:<p>試試原文書名、英文名，或貼上 Comix 作品連結。</p>}</div> :
+    {loading && !offline && <><Loading>{searching?'正在搜尋 '+catalogue.name+'…':'正在載入漫畫…'}</Loading><div aria-hidden="true" className="book-grid placeholders">{Array.from({length:6},(_,i)=><span key={i}/>)}</div></>}
+    {searching && results && (!results.items.length ? <div className="empty"><Search/><h2>找不到這套漫畫</h2>{filterParams?<button type="button" className="secondary" onClick={reset}>重設篩選</button>:<p>試試原文書名、英文名，或貼上 {catalogue.name} 作品連結。</p>}</div> :
       <><div className="book-grid search-results">{results.items.map((s,i)=><Card key={s.hid} item={s} open={open} eager={i<6}/>)}</div>
       <Pager page={page} last={Math.min(results.meta.lastPage||1,1000)} move={n=>go({...route,page:n})}/></>)}
     {!searching && feed && (key ? <><h1 className="results-title">{shelves[key]}</h1><div className="book-grid">{feed[key].map(s=><Card key={s.hid} item={s} open={open}/>)}</div></> :
       sections.filter(k=>feed[k]?.length).map((k,i)=><Shelf key={k} title={shelves[k]} items={feed[k]} first={i===0} open={open} all={()=>go({area:'explore',shelf:k})}/>))}
-    {!searching && !key && <footer className="credit">漫畫來源 <a href="https://comix.li/" target="_blank" rel="noreferrer">Comix</a></footer>}
+    {(!searching&&!key||source!=='comix')&&<footer className="credit">漫畫來源 <a href={catalogue.home} target="_blank" rel="noreferrer">{catalogue.name}</a></footer>}
   </>
 }
 type LibraryView={filter:string;sort:string}
-export function Library({library,go,loading,view,change}:{library:Series[];go:Go;loading:boolean;view:LibraryView;change:(view:LibraryView)=>void}) {
+export function Library({library,go,loading,view,change,source='comix'}:{library:Series[];go:Go;loading:boolean;view:LibraryView;change:(view:LibraryView)=>void;source?:Catalogue}) {
   const {filter,sort}=view
   const match=filter.trim().toLowerCase()
   const choices=library.filter(s=>(s.title+' '+(s.originalTitle??'')+' '+s.alt_titles).toLowerCase().includes(match))
   const items=sort==='alpha'?[...choices].sort((a,b)=>a.title.localeCompare(b.title)):choices
+  const mixed=new Set(library.map(s=>bookCatalogue(s.hid))).size>1
   return <>
     <div className="title-line"><h1>我的書庫</h1>{library.length>0 && <div className="tools"><label className="filter"><Search/><input type="search" aria-label="搜尋書庫" placeholder="搜尋書庫" value={filter} onChange={e=>change({...view,filter:e.target.value})}/></label><GlassSelect label="書庫排序" value={sort} onChange={sort=>change({...view,sort})}><option value="saved">最近更新</option><option value="alpha">按書名</option></GlassSelect></div>}</div>
     {loading && !library.length ? <Loading/> : !library.length ? <div className="empty"><BookOpen/><h2>書庫還未有漫畫</h2><button className="primary" onClick={()=>go({area:'explore'})}>探索漫畫</button></div> :
-      !items.length ? <div className="empty"><h2>書庫沒有符合的漫畫</h2><button className="quiet" onClick={()=>go({area:'explore',q:filter})}>搜尋 Comix</button></div> :
-      <div className="book-grid">{items.map(s=><Card item={s} key={s.hid} open={hid=>go({area:'library',book:hid})}/>)}</div>}
+      !items.length ? <div className="empty"><h2>書庫沒有符合的漫畫</h2><button className="quiet" onClick={()=>go({area:'explore',q:filter})}>搜尋 {catalogues[source].name}</button></div> :
+      <div className="book-grid">{items.map(s=><Card item={s} key={s.hid} showSource={mixed} open={hid=>go({area:'library',book:hid})}/>)}</div>}
     {!filter && <Continue marks={resumeMarks(library).slice(0,3)} origin={{area:'library'}} go={go}/>}
   </>
 }
