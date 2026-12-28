@@ -5,6 +5,7 @@ import path from 'node:path'
 import sharp from 'sharp'
 import { allowedCover, legacyCover } from './catalog.js'
 import type { ComicSource } from './comix.js'
+import type { Catalogues } from './catalogues.js'
 import type { Store } from './db.js'
 import { cachedOriginalPath } from './premium.js'
 
@@ -28,7 +29,7 @@ async function readOriginal(file: string) {
 
 export class LibraryMedia {
   private pending = new Map<string, Promise<Buffer>>()
-  constructor(private root: string, private store: Store, private source: ComicSource) {}
+  constructor(private root: string, private store: Store, private source: ComicSource | Catalogues) {}
 
   private async cached(key: string, relative: string, fetch: () => Promise<Buffer>, verify?: (data:Buffer)=>Promise<boolean>): Promise<Buffer> {
     const filename = path.join(this.root, relative)
@@ -54,15 +55,17 @@ export class LibraryMedia {
     try { return await job } finally { this.pending.delete(key) }
   }
   acceptsCover(url: string) {
+    if ('forBook' in this.source) return this.source.acceptsCover(url)
     if (allowedCover(url)) return true
     return legacyCover(url) && !!this.store.db.prepare('SELECT 1 FROM series WHERE poster_url=? LIMIT 1').get(url)
   }
 
   async cover(url: string, verify=false) {
-    if (!this.acceptsCover(url)) throw new Error('圖片來源網域不受信任')
+    const provider = 'forBook' in this.source ? this.source.coverSource(url) : this.acceptsCover(url) ? this.source : undefined
+    if (!provider) throw new Error('圖片來源網域不受信任')
     const hash = createHash('sha256').update(url).digest('hex')
     return this.cached(hash, path.join('covers', hash + '.webp'), async () => {
-      const source = await this.source.downloadSource(url)
+      const source = await provider.downloadSource(url)
       return sharp(source.body, { limitInputPixels: 20_000_000 }).rotate().resize({ width: 560, withoutEnlargement: true }).webp({ quality: 88 }).toBuffer()
     }, data=>usableOriginal(data,verify))
   }
@@ -82,7 +85,12 @@ export class LibraryMedia {
 
   async preview(chapterId:number,position:number,rows=this.store.listPages(chapterId)) {
     const page=rows.find(p=>p.position===position)
-    const file=page&&cachedOriginalPath(this.root,page.original_path)
+    if (!page) return
+    if ('forBook' in this.source) {
+      const chapter = this.store.getChapter(chapterId)
+      if (!chapter || !this.source.validPage(chapter, page)) return
+    }
+    const file=cachedOriginalPath(this.root,page.original_path)
     if(!file)return
     const stat=await fs.stat(file).catch(()=>undefined)
     if(!stat?.isFile())return
@@ -104,6 +112,11 @@ export class LibraryMedia {
     const page = this.store.getPage(chapterId,position)
     const chapter = this.store.getChapter(chapterId)
     if (!page || !chapter) throw new Error('找不到來源頁面')
+    // Authorise the stored relationship before opening a cached copy as well
+    // as before downloads. A caller cannot choose the image transport.
+    const source = this.source
+    if ('forBook' in source && !source.validPage(chapter, page)) throw new Error('頁面不屬於此章節。')
+    const provider = 'forBook' in source ? source.forBook(chapter.series_hid).source : source
     const existing = cachedOriginalPath(this.root, page.original_path)
     if (existing) {
       const file = await readOriginal(existing)
@@ -112,7 +125,7 @@ export class LibraryMedia {
     const key = chapterId + '-' + position + '-' + createHash('sha256').update(page.source_url).digest('hex').slice(0, 16)
     const relative = path.join('media', String(chapterId), 'original', key + '.webp')
     const download = () => this.cached(key, relative, async () => {
-      const { body, contentType } = await this.source.downloadSource(page.source_url, { chapterUrl: chapter.source_url, pagePosition: position })
+      const { body, contentType } = await provider.downloadSource(page.source_url, { chapterUrl: chapter.source_url, pagePosition: position })
       const image = sharp(body, { limitInputPixels: 80_000_000 })
       const meta = await image.metadata()
       if (!meta.width || !meta.height || (page.width && page.height && Math.abs((meta.width / meta.height)/(page.width/page.height) - 1) > 0.015)) throw new Error('圖片尺寸不符，請重新載入這一話。')
@@ -125,12 +138,14 @@ export class LibraryMedia {
     let failure:unknown
     try{
       const buffer=await download()
+      if ('forBook' in this.source && !this.source.validPage(chapter, page)) throw new Error('章節已更新，請重新載入。')
       const saved=this.store.db.prepare('UPDATE pages SET original_path=? WHERE chapter_id=? AND position=? AND source_url=? AND original_path=?')
         .run(relative, chapterId, position, page.source_url, page.original_path)
       if(saved.changes)return buffer
     }catch(error){failure=error}
     const latest=this.store.getPage(chapterId,position)
-    if(latest?.source_url===page.source_url&&latest.original_path!==page.original_path){
+    if(latest?.source_url===page.source_url&&latest.original_path!==page.original_path &&
+      (!('forBook' in this.source) || this.source.validPage(chapter, latest))){
       const current=cachedOriginalPath(this.root,latest.original_path)
       if(current){
         const file=await fs.readFile(current)
