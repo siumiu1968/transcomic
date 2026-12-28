@@ -1,0 +1,218 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomUUID } from 'node:crypto'
+import express, {type Request} from 'express'
+import sharp from 'sharp'
+import { allowedOperation, publicVerification, type Operation } from './bridge.js'
+import { COMIX, allowedCover, browsePath, parseSeries, type SearchPage } from './catalog.js'
+import { checkedCatalogue, maxPage } from './chrome-import.js'
+import { checkAccess, SourcePause, verificationMessage, type ComicSource, type SourceImageRequest } from './comix.js'
+import { menus, ratingsFor, type Filters, type TermType } from './filters.js'
+import type { Store } from './db.js'
+import type { SourceChapter, SourceSeries } from './types.js'
+
+type Task=Exclude<Operation,{op:'suggest'|'cover'|'discover'}>
+type Work={id:string;task:Task;expires:number;sent:boolean;finish:(value:unknown)=>void;fail:(error:Error)=>void}
+type Reply={data?:unknown;error?:unknown}
+type Link={device:string;timer:NodeJS.Timeout;jobs:Map<string,Work>;wake?:()=>void}
+const offline='Comix 無法連接這部 Mac，請確認 Chrome 已開啟轉接。'
+const invalid=()=>new Error('Comix 頁面未能完整讀取，請在 Mac 確認原站顯示正常。')
+const positive=(v:unknown,max:number):v is number=>Number.isSafeInteger(v)&&Number(v)>0&&Number(v)<=max
+const devicePattern=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
+
+export function searchResult(value:unknown,n:number,filters:Filters):SearchPage{
+  const {items,meta,selectedRatings}=(value??{}) as SearchPage&{selectedRatings?:string[]}
+  const selected=ratingsFor(filters)
+  if(!Array.isArray(selectedRatings)||selectedRatings.length!==selected.length||
+      !selected.every(r=>selectedRatings.includes(r))||!Array.isArray(items)||!meta)throw invalid()
+  const {page,total,lastPage,hasNext}=meta
+  if(page!==n||typeof total!=='number'||!Number.isSafeInteger(total)||total<0||total>10_000_000||
+    lastPage!==Math.max(1,Math.ceil(total/28))||page>lastPage||hasNext!==(page<lastPage)||
+    items.length!==Math.min(28,total-(page-1)*28))throw invalid()
+  const seen=new Set<string>()
+  const series=items.map(item=>{
+    const result=parseSeries({...item,ratedAvg:item?.rating,contentRating:item?.contentRating??selected[0]},selected)
+    if(!result||seen.has(result.hid))throw invalid()
+    if(!item.contentRating&&selected.length>1)delete result.contentRating
+    seen.add(result.hid)
+    return result
+  })
+  return {items:series,meta:{page,total,lastPage,hasNext}}
+}
+
+// A bounded per-account queue. Jobs are delivered at most once. Only a live,
+// authenticated Chrome tab can post the result, and never an arbitrary URL.
+export class MacRelay implements ComicSource {
+  private readonly account=new AsyncLocalStorage<string>()
+  private readonly links=new Map<string,Link>()
+  private readonly pauses=new Map<string,SourcePause>()
+  private readonly previews=new Map<string,SourceSeries>()
+  constructor(private source:ComicSource,private store:Store,private known:(hid:string)=>SourceSeries|undefined){}
+  run<T>(id:string,fn:()=>T){return this.account.run(id,fn)}
+  connected(){return this.links.has(this.account.getStore()??'')}
+  private disconnect(id:string,link:Link){
+    if(this.links.get(id)!==link)return
+    this.links.delete(id)
+    clearTimeout(link.timer)
+    for(const job of link.jobs.values())job.fail(new Error(offline))
+    link.wake?.()
+  }
+  stop(){for(const [id,link] of this.links)this.disconnect(id,link)}
+  async close(){this.stop();await this.source.close()}
+
+  router(admin:(req:Request)=>boolean){
+    const api=express.Router()
+    api.use((req,res,next)=>{
+      const id=res.locals.accountId
+      if(!admin(req)||req.get('Sec-Fetch-Site')!=='same-origin'||!id||id!==this.account.getStore()){
+        res.status(403).end();return
+      }
+      if(req.method==='GET'&&req.path==='/status'){
+        res.json({available:true,connected:this.connected()});return
+      }
+      const device=req.get('X-Transcomic-Device')??''
+      if(req.method!=='POST'||req.get('X-Transcomic-Scope')!==id||!devicePattern.test(device)){
+        res.status(403).end();return
+      }
+      const existing=this.links.get(id)
+      if(existing&&existing.device!==device){res.status(409).end();return}
+      if(!existing&&req.path!=='/poll'){res.status(410).end();return}
+      next()
+    })
+    api.post('/poll',async (req,res)=>{
+      const id=res.locals.accountId
+      let link=this.links.get(id)
+      if(!link){
+        const created:Link={device:req.get('X-Transcomic-Device')!,jobs:new Map(),
+          timer:setTimeout(()=>this.disconnect(id,created),35_000).unref()}
+        this.links.set(id,created)
+        res.json({connected:true});return
+      }
+      link.timer.refresh()
+      const take=()=>{
+        const jobs=[...link.jobs.values()]
+        return jobs.find(j=>!j.sent&&j.task.op==='verification')??
+          (jobs.filter(j=>j.sent).length<4?jobs.find(j=>!j.sent):undefined)
+      }
+      if(link.wake){res.status(409).end();return}
+      if(!take()){
+        await new Promise<void>(resolve=>{
+          const wake=()=>{
+            clearTimeout(timer)
+            if(link.wake===wake)delete link.wake
+            res.off('close',wake)
+            resolve()
+          }
+          const timer=setTimeout(wake,12_000)
+          link.wake=wake
+          res.once('close',wake)
+        })
+      }
+      if(res.destroyed||res.writableEnded)return
+      const work=take()
+      if(!work||this.links.get(id)!==link){res.json({});return}
+      work.sent=true
+      const task=work.task
+      res.json({id:work.id,ttl:work.expires-Date.now(),task:task.op==='search'?
+        {...task,path:browsePath(task.query,task.page,task.filters)}:task})
+    })
+    api.post('/disconnect',(_req,res)=>{
+      const id=res.locals.accountId
+      const link=this.links.get(id)
+      if(link)this.disconnect(id,link)
+      res.status(204).end()
+    })
+    api.post('/reply/:id',express.raw({type:'application/octet-stream',limit:maxPage,inflate:false}),(req,res)=>{
+      const id=res.locals.accountId
+      const link=this.links.get(id),job=link?.jobs.get(String(req.params.id))
+      if(!job?.sent||!link||link.device!==req.get('X-Transcomic-Device')){res.status(410).end();return}
+      const body=req.body as Reply
+      if(body?.error==='verification')job.fail(new SourcePause(verificationMessage,0))
+      else if(body?.error==='denied'||body?.error==='rate'){
+        const error=new SourcePause(body.error==='denied'?'Comix 拒絕存取（403），請在原站確認權限。':
+          'Comix 請求次數已達上限，請稍後再試。',Date.now()+300_000)
+        this.pauses.set(id,error)
+        for(const j of link.jobs.values())j.fail(error)
+      }else if(job.task.op==='page'&&Buffer.isBuffer(body)&&body.length)job.finish(body)
+      else if(job.task.op!=='page'&&body?.data&&typeof body.data==='object'&&!Array.isArray(body.data))job.finish(body.data)
+      else job.fail(invalid())
+      res.status(204).end()
+    })
+    return api
+  }
+
+  private async request(task:Task):Promise<unknown>{
+    const account=this.account.getStore()
+    const link=account&&this.links.get(account)
+    if(!link||!account)throw new Error(offline)
+    if(!allowedOperation(task))throw invalid()
+    if(task.op!=='verification'){
+      checkAccess(task.op==='book'?task.hid:undefined)
+      const pause=this.pauses.get(account)
+      if(pause&&pause.until>Date.now())throw pause
+      this.pauses.delete(account)
+    }
+    if(link.jobs.size>=(task.op==='verification'?28:24))throw new Error('Comix 正在載入其他頁面，請稍後再試。')
+    return new Promise((resolve,reject)=>{
+      const id=randomUUID(),timeout=task.op==='verification'?6000:task.op==='pages'?16_000:21_000
+      const done=()=>{clearTimeout(timer);link.jobs.delete(id);link.wake?.()}
+      const timer=setTimeout(()=>{done();reject(new Error(offline))},timeout).unref()
+      link.jobs.set(id,{id,task,expires:Date.now()+timeout,sent:false,
+        finish:value=>{done();resolve(value)},fail:error=>{done();reject(error)}})
+      link.wake?.()
+    })
+  }
+  async verificationState(focus:boolean){
+    if(!this.connected())return this.source.verificationState?.(focus)??{pending:false}
+    return publicVerification(await this.request({op:'verification',focus}) as {pending:boolean})
+  }
+  discover(){return this.source.discover()}
+  suggest(type:TermType,text:string){return this.source.suggest(type,text)}
+  async search(query:string,page=1,filters:Filters={}){
+    if(!this.connected())return this.source.search(query,page,filters)
+    const result=searchResult(await this.request({op:'search',query,page,filters}),page,filters)
+    for(const item of result.items){
+      this.previews.set(this.account.getStore()+'/'+item.hid,item)
+      if(this.previews.size>112)this.previews.delete(this.previews.keys().next().value!)
+    }
+    return result
+  }
+  async book(hid:string,page=1,query=''){
+    if(!this.connected())return this.source.book(hid,page,query)
+    const value=await this.request({op:'book',hid,page,query}) as Partial<SourceSeries>&{
+      page:number;total:number;links:unknown[];cover?:string}
+    if(value.page!==page)throw invalid()
+    const known=this.known(hid)??this.previews.get(this.account.getStore()+'/'+hid)
+    if(query&&value.total===0&&Array.isArray(value.links)&&!value.links.length)throw new Error('找不到指定章節。')
+    const result=checkedCatalogue(this.store,hid,value,known)
+    if(query&&result.chapters.some(c=>c.number!==Number(query)))throw invalid()
+    const s=result.series
+    if(value.contentRating&&Object.hasOwn(menus.content_rating,value.contentRating))s.contentRating=value.contentRating
+    s.contentRating??='unknown'
+    if(value.type&&Object.hasOwn(menus.types,value.type))s.type=value.type
+    if(value.status&&Object.hasOwn(menus.statuses,value.status))s.status=value.status
+    if(typeof value.originalLanguage==='string'&&/^[a-z]{2}$/.test(value.originalLanguage))s.originalLanguage=value.originalLanguage
+    if(typeof value.synopsis==='string'&&value.synopsis.trim())s.synopsis=value.synopsis.trim().slice(0,3500)
+    if(positive(value.year,3000))s.year=value.year
+    if(value.cover&&typeof value.cover==='string'&&allowedCover(value.cover))s.poster={...s.poster,medium:value.cover}
+    if(!query&&page===1)s.latestChapter=Math.max(s.latestChapter,...result.chapters.map(c=>c.number))
+    return result
+  }
+  async getChapterPages(chapter:Pick<SourceChapter,'id'|'url'>){
+    if(!this.connected())return this.source.getChapterPages(chapter)
+    const {sizes}=await this.request({op:'pages',chapter:{id:chapter.id,url:chapter.url}}) as {sizes:unknown}
+    if(!Array.isArray(sizes)||!positive(sizes.length,1000))throw invalid()
+    return sizes.map((size,i)=>{
+      if(!Array.isArray(size)||size.length!==2||!positive(size[0],8192)||!positive(size[1],32768)||
+        size[0]*size[1]>32_000_000)throw invalid()
+      return {width:size[0],height:size[1],url:COMIX+chapter.url+'#page='+(i+1),scramble:false}
+    })
+  }
+  async downloadSource(url:string,options:SourceImageRequest={}){
+    if(!options.chapterUrl||!this.connected())return this.source.downloadSource(url,options)
+    const body=await this.request({op:'page',chapter:options.chapterUrl,position:options.pagePosition??0}) as Buffer
+    const meta=await sharp(body,{limitInputPixels:32_000_000}).metadata().catch(()=>null)
+    if(!meta?.width||!meta.height||!meta.format||!['webp','png','jpeg','avif','heif'].includes(meta.format)||
+       meta.width>8192||meta.height>32768||meta.width*meta.height>32_000_000||(meta.pages??1)>1)throw invalid()
+    return {body,contentType:'image/'+(meta.format==='heif'?'avif':meta.format)}
+  }
+}

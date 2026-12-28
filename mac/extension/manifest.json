@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "TransComic · Mac 轉接",
+  "description": "將此瀏覽器內顯示的 Comix 搜尋、目錄和所選頁面交給同一帳戶的 TransComic。驗證需在原站親自完成。",
+  "version": "1.0.0",
+  "minimum_chrome_version": "116",
+  "permissions": ["pageCapture", "storage"],
+  "host_permissions": ["https://comix.li/*"],
+  "background": {"service_worker":"worker.js","type":"module"},
+  "icons": {"128":"icon.png"},
+  "action": {"default_title":"開啟 TransComic 轉接"},
+  "content_scripts": [
+    {"matches":["https://aulama.org/transcomic/mac.html"],"js":["control.js"],"run_at":"document_idle"},
+    {"matches":["https://comix.li/title/*"],"js":["reader.js"],"run_at":"document_idle"},
+    {"matches":["https://comix.li/browse*"],"js":["browse.js"],"run_at":"document_idle"}
+  ]
+}

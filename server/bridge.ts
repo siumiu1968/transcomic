@@ -5,7 +5,7 @@ import { checkAccess, imageType, SourcePause, type ComicSource, type Verificatio
 import type { SourcePage, SourceChapter } from './types.js'
 
 type ChapterKey = Pick<SourceChapter,'id'|'url'>
-type Operation = { op:'verification'; focus:boolean } | { op:'discover' } | { op:'search'; query:string; page:number; filters?:Filters } |
+export type Operation = { op:'verification'; focus:boolean } | { op:'discover' } | { op:'search'; query:string; page:number; filters?:Filters } |
   { op:'suggest'; type:TermType; text:string } |
   { op:'book'; hid:string; page:number; query:string } | { op:'pages'; chapter:ChapterKey } |
   { op:'cover'; url:string } | { op:'page'; chapter:string; position:number }
