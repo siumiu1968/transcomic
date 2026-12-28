@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type Comp
 import { usePresence } from './motion'
 import { ArrowLeft, ArrowRight, ChevronsLeft, ChevronsRight, ChevronLeft, ChevronRight, LoaderCircle, Search, X } from 'lucide-react'
 import { api, ConnectionError, sourceImage } from './api'
+import { bookCatalogue, catalogues, type Catalogue } from './catalogue'
 import { watchRead } from './useReconnect'
 import { coverSources, drawCover, loadCover } from './covers'
 import type { SearchSeries, Series } from './types'
@@ -98,13 +99,13 @@ export function Dialog({ title, children, close, className='', busy=false }: { t
     <div className="dialog-in" inert={closing}><header><h2>{title}</h2><IconButton label="關閉" disabled={busy} onClick={dismiss}><X/></IconButton></header>{children}</div>
   </dialog>
 }
-export function SearchBox({ q,setQ,submit,compact=false,allowEmpty=false }: {
-  q:string;setQ:(text:string)=>void;submit:(text:string)=>void;compact?:boolean;allowEmpty?:boolean
+export function SearchBox({ q,setQ,submit,compact=false,allowEmpty=false,source }: {
+  q:string;setQ:(text:string)=>void;submit:(text:string)=>void;compact?:boolean;allowEmpty?:boolean;source:Catalogue
 }) {
   const field = useRef<HTMLInputElement>(null)
   return <form className={compact ? 'searchbox compact' : 'searchbox'} role="search" onSubmit={e=>{e.preventDefault();if (q.trim()||allowEmpty) submit(q.trim());else field.current?.focus()}}>
     <Search/>
-    <input ref={field} aria-label="搜尋漫畫名或貼上 Comix 連結" type="search" placeholder="書名或連結" value={q} maxLength={350} enterKeyHint="search" onChange={e=>setQ(e.target.value)}/>
+    <input ref={field} aria-label={'搜尋漫畫名或貼上 '+catalogues[source].name+' 連結'} type="search" placeholder="書名或連結" value={q} maxLength={350} enterKeyHint="search" onChange={e=>setQ(e.target.value)}/>
     {q && <IconButton label="清除搜尋" onClick={()=>{ setQ('');field.current?.focus() }}><X/></IconButton>}
     <button className="submit" type="submit">搜尋</button>
   </form>
@@ -172,7 +173,7 @@ export function Cover({ url, alternate, title, thumbnail, eager=false, backdrop=
     </span>
   </>
 }
-export function Card({ item:original, open, eager=false }: { item: SearchSeries | Series; open: (id: string) => void; eager?:boolean }) {
+export function Card({ item:original, open, eager=false, showSource=false }: { item: SearchSeries | Series; open: (id: string) => void; eager?:boolean; showSource?:boolean }) {
   const card=useRef<HTMLButtonElement>(null)
   const item=useChinese(original,card)
   const found = 'poster' in item
@@ -181,7 +182,7 @@ export function Card({ item:original, open, eager=false }: { item: SearchSeries 
     item.translated_count ? '已翻譯 ' + item.translated_count + ' 話' : seriesStatusLabel(item.status)
   return <button ref={card} className="card" data-hid={item.hid} data-poster={poster || (found ? item.poster.large : undefined)} onClick={()=>open(item.hid)} title={item.originalTitle&&item.originalTitle!==item.title?item.title+'\n'+item.originalTitle:item.title}>
     <Cover title={item.title} url={poster} alternate={found ? item.poster.large : undefined} eager={eager}/>
-    <span className="card-name">{item.title}</span><span className="card-meta">{meta}</span>
+    <span className="card-name">{item.title}</span><span className="card-meta">{showSource&&catalogues[bookCatalogue(item.hid)].name+(meta?' · ':'')}{meta}</span>
   </button>
 }
 

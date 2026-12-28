@@ -147,7 +147,9 @@
   .tc.android .brand img{width:32px;height:32px}
   .tc.android .splash-art{height:52vw;right:-18%}
   .tc.android .splash-content{background:linear-gradient(0deg,#ffd638 42%,#ffd63800 58%)}
-  .tc.android .quick{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;font-size:12px}
+  .tc.android .quick{gap:6px;font-size:12px}
+  .tc.android .quick :is(.quick-titles,.catalogue-controls){width:100%}
+  .tc.android .quick :is(.quick-titles,.catalogue-controls)>button{flex:1 0 auto;justify-content:center}
   .tc.android .main .quick button{text-align:center}
 }
 @media(min-width:416px) and (max-width:525px){

@@ -1,4 +1,5 @@
 import { filterKey, type Filters } from './filters.js'
+import { atsumaruTitleId } from './atsumaru-links.js'
 import { type Store } from './db.js'
 import { type BookPage, type Discover, type SearchPage, parseChapter, preferredChapters, validChapter, validHid } from './catalog.js'
 import { SourcePause, type ComicSource } from './comix.js'
@@ -8,6 +9,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 interface Progress { imported?:boolean; groups?:Record<number,string>; pages: number[]; chapterPages?: Record<number,number[]>; lastPage: number; sourceCount: number; refreshed: number; official: Record<string, boolean> }
+export type Catalogue = 'comix' | 'mangadex' | 'atsumaru'
+interface BookScope {
+  name: Catalogue
+  titleUrl(hid: string): string | undefined
+  validate(series: SourceSeries[]): void
+  validChapter(url: string, id: number, hid: string): boolean
+}
 type Entry = { saved: number; catalogue: string; details: string }
 type CacheStatus = { cached?: boolean; retryAfter?: number }
 export type Shelf = Discover & CacheStatus & { updated: number }
@@ -28,8 +36,9 @@ function fallback(error:unknown):CacheStatus {
   return temporary?{...saved,retryAfter:5}:saved
 }
 const searchKey = (query: string, page: number, filters?:Filters) => {
+  const term = atsumaruTitleId(query) ? query : query.toLowerCase()
   const key=filterKey(filters)
-  return 'search-' + createHash('sha256').update(query.toLowerCase() + '\n' + page + (key?'\n'+key:'')).digest('hex')
+  return 'search-' + createHash('sha256').update(term + '\n' + page + (key?'\n'+key:'')).digest('hex')
 }
 const fold = (str: string) => str.toLowerCase().normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, '')
 const statusRank = (row: ChapterRow) => Number(row.translated_pages > 0) * 4 + Number(['queued','translating'].includes(row.status)) * 2 + Number(row.page_count > 0)
@@ -47,8 +56,12 @@ function dedupRows(rows: ChapterRow[], priority: Record<string, boolean>) {
 export class Books {
   private active = new Map<string, Promise<unknown>>()
   private readonly cacheRoot: string
-  constructor(readonly store: Store, readonly source: ComicSource, root: string) {
-    this.cacheRoot = path.join(root, 'catalog-v2')
+  readonly catalogue: Catalogue
+  constructor(readonly store: Store, readonly source: ComicSource, root: string, private readonly scope?: BookScope) {
+    this.catalogue = scope?.name ?? 'comix'
+    // Existing Comix snapshots keep their original filenames. No source ever
+    // shares an in-flight promise, cache entry or eviction limit with another.
+    this.cacheRoot = path.join(root, 'catalog-v2', this.catalogue === 'comix' ? '' : this.catalogue)
     fs.mkdirSync(this.cacheRoot, { recursive: true, mode: 0o700 })
   }
 
@@ -60,10 +73,21 @@ export class Books {
     try { return await task } finally { this.active.delete(key) }
   }
 
-  private read<T>(key: string): T | undefined {
-    try { return JSON.parse(fs.readFileSync(path.join(this.cacheRoot, key + '.json'), 'utf8')) as T } catch { return }
+  private owns(hid: string) {
+    return validHid(hid) && (!this.scope || !!this.scope.titleUrl(hid))
   }
-  private save(key: string, data: unknown) {
+  private validate(data: Shelf | Search) {
+    this.scope?.validate('items' in data ? data.items : [...data.trending, ...data.updates, ...data.newTitles])
+  }
+  private read<T extends Shelf | Search>(key: string): T | undefined {
+    try {
+      const data = JSON.parse(fs.readFileSync(path.join(this.cacheRoot, key + '.json'), 'utf8')) as T
+      this.validate(data)
+      return data
+    } catch { return }
+  }
+  private save(key: string, data: Shelf | Search) {
+    this.validate(data)
     const file = path.join(this.cacheRoot, key + '.json')
     fs.writeFileSync(file + '.tmp', JSON.stringify(data), { mode: 0o600 })
     fs.renameSync(file + '.tmp', file)
@@ -98,7 +122,7 @@ export class Books {
   // Reuse only the two source pages behind the requested result grid. A
   // search card is not a recorded book and must never invent a chapter.
   preview(hid:string,query:string,page:number,filters:Filters) {
-    if(!validHid(hid)||!Number.isInteger(page)||page<1||page>1000)return
+    if(!this.owns(hid)||!Number.isInteger(page)||page<1||page>1000)return
     if(!query&&!filterKey(filters)){
       const shelf=this.read<Shelf>('discover')
       return shelf&&[...shelf.trending,...shelf.updates,...shelf.newTitles].find(b=>b.hid===hid)
@@ -113,7 +137,7 @@ export class Books {
     }
   }
 
-  // A Comix search page holds 28 titles. Preserve absolute offsets, including
+  // A source search page holds 28 titles. Preserve absolute offsets, including
   // direct links, without fetching every page between the first and the target.
   async results(query:string, page:number, fresh=false, snapshot=false, filters:Filters={}) {
     const offset=(page-1)*24, first=Math.floor(offset/28)+1, start=offset%28
@@ -182,9 +206,9 @@ export class Books {
         const catalogue = this.store.db.prepare(`SELECT s.* FROM series s LEFT JOIN book_state b ON b.hid=s.hid
           WHERE COALESCE(json_extract(b.details,'$.contentRating'),'safe') IN ('safe','suggestive')
           ORDER BY s.updated_at DESC`).all() as unknown as ReturnType<Store['listSeries']>
-        const library: SourceSeries[] = catalogue.map(s => ({
+        const library: SourceSeries[] = catalogue.filter(s => this.owns(s.hid)).map(s => ({
           hid: s.hid, title:s.title, altTitles:JSON.parse(s.alt_titles), originalLanguage:s.source_language, poster:{medium:s.poster_url},
-          url:'/title/'+s.hid, status:s.status, type:'', synopsis:s.synopsis, latestChapter:this.store.listChapters(s.hid)[0]?.number ?? 0,
+          url:this.scope?.titleUrl(s.hid) ?? '/title/'+s.hid, status:s.status, type:'', synopsis:s.synopsis, latestChapter:this.store.listChapters(s.hid)[0]?.number ?? 0,
         }))
         const choices = [...library, ...(shelf ? [...shelf.trending, ...shelf.updates, ...shelf.newTitles] : [])]
         const needle = fold(query)
@@ -224,11 +248,14 @@ export class Books {
   }
 
   info(hid: string) {
+    if (!this.owns(hid)) return
     const row = this.store.getSeries(hid)
     if (!row) return
     const { progress, details, saved } = this.state(hid)
     // Keep all releases addressable. Existing readers and whole-book jobs still get one per number.
-    const editions = this.store.listChapters(hid).map(c=>({...c,group:progress.groups?.[c.id]}))
+    const editions = this.store.listChapters(hid)
+      .filter(c => !this.scope || this.scope.validChapter(c.source_url, c.id, hid))
+      .map(c=>({...c,group:progress.groups?.[c.id]}))
     const chapters = dedupRows(editions, progress.official)
     const series = { ...row, chapter_count: chapters.length, translated_count: chapters.filter(c => c.status === 'completed').length }
     const { pages, lastPage, refreshed } = progress
@@ -240,7 +267,11 @@ export class Books {
   record(data: BookPage, query = '', imported = false) {
     const { series, page, lastPage, sourceCount } = data
     const hid = series.hid
-    if (!validHid(hid) || data.chapters.some(c => !validChapter(c.url, c.id, hid))) throw new Error('章節連結不屬於此作品。')
+    const accepts = (url: string, id: number) => this.scope ? this.scope.validChapter(url, id, hid) : validChapter(url, id, hid)
+    if (!this.owns(hid) || (imported && this.catalogue !== 'comix') || data.chapters.some(c => !accepts(c.url, c.id))) {
+      throw new Error('章節連結不屬於此作品。')
+    }
+    this.scope?.validate([series])
     const { saved, progress } = this.state(hid)
     const chapters = preferredChapters(data.chapters)
     if (!query) {
@@ -261,9 +292,9 @@ export class Books {
         progress.refreshed = Date.now()
         // Keep the Start reading shortcut available without claiming the
         // source's first chapter was part of the newest page.
-        for(const href of [series.firstChapterUrl,series.latestChapterUrl]){
+        if (this.catalogue === 'comix') for(const href of [series.firstChapterUrl,series.latestChapterUrl]){
           const edge=href&&parseChapter(hid,{href})
-          if(edge&&!chapters.some(c=>c.number===edge.number))chapters.push(edge)
+          if(edge&&accepts(edge.url,edge.id)&&!chapters.some(c=>c.number===edge.number))chapters.push(edge)
         }
       }
     }
@@ -283,12 +314,12 @@ export class Books {
   }
 
   async load(hid: string, page = 1, query = '', refresh = false) {
-    if (!validHid(hid)) throw new Error('作品編號無效')
+    if (!this.owns(hid)) throw new Error('作品編號無效')
     const existing = this.info(hid)
     if (!query && !refresh && existing?.refreshed && Date.now()-existing.refreshed<MAX_WAIT &&
         (existing.complete&&page<=existing.lastPage || existing.chapterPages?.[page])) return existing
     const result = await this.once('book-' + hid + '-' + page + '-' + query, () => this.source.book(hid, page, query))
-    if (result.series.hid !== hid || result.page !== page) throw new Error('Comix 傳回不同作品或目錄頁。')
+    if (result.series.hid !== hid || result.page !== page) throw new Error('漫畫來源傳回不同作品或目錄頁。')
     if (query && !result.chapters.length) throw new Error('找不到指定章節。')
     return this.record(result, query)
   }
