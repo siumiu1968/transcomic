@@ -15,7 +15,9 @@ type Work={id:string;task:Task;expires:number;sent:boolean;finish:(value:unknown
 type Reply={data?:unknown;error?:unknown}
 type Link={device:string;timer:NodeJS.Timeout;jobs:Map<string,Work>;wake?:(superseded?:boolean)=>void}
 const offline='Comix 無法連接這部 Mac，請確認 Chrome 已開啟轉接。'
-class PageTimeout extends Error {}
+class PageTimeout extends Error {
+  constructor(){super('Comix 在這部 Mac 載入頁面逾時。');this.name='TimeoutError'}
+}
 const invalid=()=>new Error('Comix 頁面未能完整讀取，請在 Mac 確認原站顯示正常。')
 const positive=(v:unknown,max:number):v is number=>Number.isSafeInteger(v)&&Number(v)>0&&Number(v)<=max
 const devicePattern=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
@@ -178,13 +180,16 @@ export class MacRelay implements ComicSource {
       const link=this.links.get(id),job=link?.jobs.get(String(req.params.id))
       if(!job?.sent||!link||link.device!==req.get('X-Transcomic-Device')){res.status(410).end();return}
       const body=req.body as Reply
-      if(body?.error==='verification')job.fail(new SourcePause(verificationMessage,0))
+      if(body?.error==='verification'){
+        const error=new SourcePause(verificationMessage,0)
+        for(const j of link.jobs.values())if(j.task.op!=='verification'||j===job)j.fail(error)
+      }
       else if(body?.error==='denied'||body?.error==='rate'){
         const error=new SourcePause(body.error==='denied'?'Comix 拒絕存取（403），請在原站確認權限。':
           'Comix 請求次數已達上限，請稍後再試。',Date.now()+300_000)
         this.pauses.set(id,error)
         for(const j of link.jobs.values())j.fail(error)
-      }else if(job.task.op==='page'&&body?.error==='timeout')job.fail(new PageTimeout(offline))
+      }else if(body?.error==='timeout')job.fail(new PageTimeout())
       else if(job.task.op==='page'&&Buffer.isBuffer(body)&&body.length)job.finish(body)
       else if(job.task.op!=='page'&&body?.data&&typeof body.data==='object'&&!Array.isArray(body.data))job.finish(body.data)
       else job.fail(invalid())
@@ -205,7 +210,7 @@ export class MacRelay implements ComicSource {
     return new Promise((resolve,reject)=>{
       const id=randomUUID(),timeout=task.op==='verification'?6000:task.op==='pages'?16_000:remaining
       const done=()=>{clearTimeout(timer);link.jobs.delete(id);link.wake?.()}
-      const timer=setTimeout(()=>{done();reject(new Error(offline))},timeout).unref()
+      const timer=setTimeout(()=>{done();reject(new PageTimeout())},timeout).unref()
       link.jobs.set(id,{id,task,expires:Date.now()+timeout,sent:false,
         finish:value=>{done();resolve(value)},fail:error=>{done();reject(error)}})
       link.wake?.()
