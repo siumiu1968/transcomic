@@ -136,6 +136,52 @@ public final class NavigationTest {
         return result.get();
     }
 
+    @Test public void returningFromBrowserWakesSameWorkspaceWithoutReloadingOrResubmitting() throws Exception {
+        try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+            String reader = HOME + "?book=abc&read=12";
+            activity.onActivity(a -> {
+                web = a.prepareWeb(reader);
+                web.loadDataWithBaseURL(reader, SHELL, "text/html", "utf-8", reader);
+                a.loadEntry = (v, url) -> fail("Unexpected navigation on resume");
+            });
+            waitFor(activity, () -> web.getAlpha() == 1 && web.isAttachedToWindow());
+            script(activity, """
+                    window.checks = 0;
+                    window.addEventListener('transcomic:resume', () => ++window.checks);
+                    history.replaceState({page:17}, '', location.href);
+                    """);
+            // A Custom Tab can leave the activity visible. Returning from a
+            // separate browser can instead restart it from the stopped state.
+            int count = 0;
+            for (Lifecycle.State background : new Lifecycle.State[]{Lifecycle.State.STARTED, Lifecycle.State.CREATED}) {
+                activity.moveToState(background);
+                activity.moveToState(Lifecycle.State.RESUMED);
+                assertEquals(String.valueOf(++count), script(activity, "window.checks"));
+                assertEquals("17", script(activity, "history.state.page"));
+                assertEquals("true", script(activity, "location.href === '" + reader + "'"));
+            }
+            script(activity, "history.replaceState({}, '', '/login.html')");
+            activity.moveToState(Lifecycle.State.STARTED);
+            activity.moveToState(Lifecycle.State.RESUMED);
+            assertEquals("2", script(activity, "window.checks"));
+        }
+    }
+
+    @Test public void resumeDoesNotWakeAnUncommittedNavigation() throws Exception {
+        try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
+            activity.onActivity(a -> {
+                web = a.prepareWeb(HOME);
+                web.loadDataWithBaseURL(HOME, SHELL, "text/html", "utf-8", HOME);
+            });
+            waitFor(activity, () -> web.getAlpha() == 1 && web.isAttachedToWindow());
+            script(activity, "window.checks = 0; window.addEventListener('transcomic:resume', () => ++window.checks)");
+            activity.moveToState(Lifecycle.State.STARTED);
+            activity.onActivity(a -> web.getWebViewClient().onPageStarted(web, HOME, null));
+            activity.moveToState(Lifecycle.State.RESUMED);
+            assertEquals("0", script(activity, "window.checks"));
+        }
+    }
+
     @Test public void sameDocumentServerErrorsKeepWorkingTabsButNotDeniedPages() throws Exception {
         try (ActivityScenario<MainActivity> activity = ActivityScenario.launch(MainActivity.class)) {
             activity.onActivity(a -> {
