@@ -19,7 +19,8 @@
     "playwright-core": "1.63.0",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
-    "sharp": "^0.35.5"
+    "sharp": "^0.35.5",
+    "socks-proxy-agent": "8.0.5"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
