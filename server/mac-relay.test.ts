@@ -187,8 +187,31 @@ test('a stalled page yields to its neighbour and gets one remaining-budget attem
   await post('reply/'+retry.id,{error:'timeout'})
   const image=await sharp({create:{width:12,height:8,channels:3,background:'white'}}).png().toBuffer()
   await post('reply/'+b.id,image)
-  assert.deepEqual((await reads).map(r=>r.status),['rejected','fulfilled'])
+  const results=await reads
+  assert.deepEqual(results.map(r=>r.status),['rejected','fulfilled'])
+  assert.ok(results[0].status==='rejected'&&results[0].reason.name==='TimeoutError')
+  assert.match(results[0].reason.message,/逾時/)
   assert.equal((await post('reply/'+a.id,image)).status,410)
+})
+
+test('verification stops all outstanding pages without a timeout retry or a fallback',async t=>{
+  const {relay,post,run,poll,calls}=fixture(t)
+  await poll()
+  const reads=run(()=>Promise.allSettled([4,5].map(pagePosition=>relay.downloadSource('',{chapterUrl:chapter.url,pagePosition}))))
+  const a=await poll(),b=await poll()
+  await post('reply/'+a.id,{error:'verification'})
+  assert.equal((await post('reply/'+b.id,{error:'timeout'})).status,410)
+  for(const r of await reads)assert.ok(r.status==='rejected'&&r.reason.message===verificationMessage)
+  assert.equal(calls(),0)
+})
+
+test('a slow table of contents is distinguished from malformed data or a disconnected Mac',async t=>{
+  const {relay,post,run,poll}=fixture(t)
+  await poll()
+  const read=assert.rejects(run(()=>relay.getChapterPages(chapter)),{name:'TimeoutError'})
+  await post('reply/'+(await poll()).id,{error:'timeout'})
+  await read
+  assert.equal(run(()=>relay.connected()),true)
 })
 
 test('paired reads wait for the same Mac after a disconnect without switching the data source',async t=>{

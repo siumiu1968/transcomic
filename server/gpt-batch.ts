@@ -10,7 +10,7 @@ import { dialogueModel, translationModel, type DialogueModel, editImage, imageMo
 import { chapterPreview, readStory, type ChapterPreview, type Story } from './gpt-story.js'
 import { letteringPrompt, translatePanels, proofread, type Lettering } from './gpt-lettering.js'
 import { sceneContext, inspectPage, prepareSpread, splitSpread, reviewSpread, fits, type DirectPage, type StoryContext } from './gpt-direct.js'
-import { PageProblem, RetryLater, sourcePause } from './gpt-errors.js'
+import { PageProblem, RetryLater, SourceWait, sourcePause } from './gpt-errors.js'
 import { solidPage } from './page-plan.js'
 import { bestLayout } from './image-layout.js'
 import { mergeRepair, repairBox, type PageReport } from './gpt-repair.js'
@@ -113,6 +113,8 @@ export class GptBatch {
   private timer?:NodeJS.Timeout
   private ramp?:NodeJS.Timeout
   private pauseUntil=0
+  private sourceHolds=new Map<string,{until:number;wait:SourceWait}>()
+  private timeouts=new WeakMap<Job,number>()
   private unavailable=new Map<string,number>()
   private writing=new Map<number,Promise<void>>()
   private listeners=new Set<(id:string)=>void>()
@@ -186,7 +188,14 @@ export class GptBatch {
     this.waiting=store.db.prepare(`SELECT j.* FROM gpt_jobs j JOIN chapters c ON j.chapter_id=c.id
       WHERE j.status='queued' ORDER BY (j.target_page>0) DESC,(j.current_page>0) DESC,
         min(j.rowid) OVER (PARTITION BY c.series_hid),c.number,j.rowid`).all() as unknown as Job[]
-    for(const j of this.waiting)if(/限流|暫停存取|來源連線|服務中斷/.test(j.error))this.pauseUntil=Math.max(this.pauseUntil,j.retry_at)
+    for(const j of this.waiting){
+      if(j.retry_at<=Date.now())continue
+      if(/^(來源|Mac )/.test(j.error)){
+        const key=this.reader(j).key
+        const wait=new SourceWait(j.error.replace('稍後自動繼續。',''),j.retry_at-Date.now())
+        if((this.sourceHolds.get(key)?.until??0)<j.retry_at)this.sourceHolds.set(key,{until:j.retry_at,wait})
+      }else if(/限流|服務中斷/.test(j.error))this.pauseUntil=Math.max(this.pauseUntil,j.retry_at)
+    }
     this.start()
   }
 
@@ -251,7 +260,7 @@ export class GptBatch {
     return new Map(saved.filter(r=>{
       const p=current.get(r.position)
       return p&&identity(p)===r.source&&(!r.file||(r.file==='premium-books/'+id+'/'+r.job_id+'-'+r.position+'.png'&&
-        /^[a-f0-9-]{36}$/.test(r.job_id)&&fs.existsSync(path.join(this.root,r.file))))
+        /^[a-f0-9-]{36}$/.test(r.job_id)&&fs.statSync(path.join(this.root,r.file),{throwIfNoEntry:false})?.size))
     }).map(x=>[x.position,x]))
   }
 
@@ -386,6 +395,14 @@ export class GptBatch {
     const save=this.store.db.prepare('INSERT OR REPLACE INTO gpt_job_owners(job_id,account_id,mac) VALUES(?,?,?)')
     for(const job of jobs)save.run(job.id,account,Number(!!account&&!!this.binding.connected?.(job.chapter_id)))
   }
+  private reader(j:Job){
+    const row=this.store.db.prepare(`SELECT account_id,mac,source_url FROM chapters c
+      LEFT JOIN gpt_job_owners o ON o.job_id=? WHERE c.id=?`).get(j.id,j.chapter_id)
+    const account=String(row?.account_id??'')
+    const mac=!!row?.mac||!!(account&&this.binding?.run(account,()=>this.binding?.connected?.(j.chapter_id)))
+    const origin=String(row?.source_url??'').match(/^https:\/\/[^/]+/)?.[0]??'comix'
+    return {account,mac,key:mac?'mac:'+account:origin,paired:!!row?.mac}
+  }
   private start(){
     if(this.closed)return
     clearTimeout(this.timer)
@@ -396,17 +413,19 @@ export class GptBatch {
     // A paired Mac has one source tab. Switching chapters closes the
     // previous one, including any pending lazy loads. Keep that tab warm
     // while other accounts and already-started model calls run independently.
-    const owner=this.store.db.prepare('SELECT account_id,mac FROM gpt_job_owners WHERE job_id=?')
-    const owners=new Map<string,{account:string;mac:boolean}>()
+    for(const [key,hold] of this.sourceHolds)if(hold.until<=Date.now())this.sourceHolds.delete(key)
+    const owners=new Map<string,ReturnType<GptBatch['reader']>>()
     const reader=(j:Job)=>{
-      if(!owners.has(j.id)){
-        const row=owner.get(j.id)
-        owners.set(j.id,{account:String(row?.account_id??''),mac:!!row?.mac})
-      }
+      if(!owners.has(j.id))owners.set(j.id,this.reader(j))
       return owners.get(j.id)!
     }
-    const eligible=(j:Job)=>!this.readers.size||!this.readers.has(reader(j).account)
-    const due=this.waiting.reduce((first,j)=>j.retry_at<first&&eligible(j)?j.retry_at:first,Infinity)
+    const readyAt=(j:Job)=>{
+      if(!this.readers.size&&!this.sourceHolds.size)return j.retry_at
+      const key=reader(j).key
+      if(this.readers.has(key))return Infinity
+      return Math.max(j.retry_at,this.sourceHolds.get(key)?.until??0)
+    }
+    const due=this.waiting.reduce((first,j)=>j.retry_at<first?Math.min(first,readyAt(j)):first,Infinity)
     if(!Number.isFinite(due))return // the active reader will wake its queue
     const delay=Math.max(this.pauseUntil,due)-Date.now()
     if(delay>0){
@@ -424,24 +443,23 @@ export class GptBatch {
       },this.limits.stepMs??120_000).unref()
     }
     while(this.active.size<this.parallel&&this.waiting.length){
-      const index=this.waiting.findIndex(j=>j.retry_at<=Date.now()&&eligible(j))
+      const index=this.waiting.findIndex(j=>readyAt(j)<=Date.now())
       if(index<0){this.start();break}
       const [j]=this.waiting.splice(index,1)
-      const {account,mac:paired}=reader(j)
-      let mac=paired
+      const {account,mac,key,paired}=reader(j)
       const start=()=>{
-        if(!mac&&account&&this.binding?.connected?.(j.chapter_id)){
-          mac=true
-          this.store.db.prepare('UPDATE gpt_job_owners SET mac=1 WHERE job_id=?').run(j.id)
-        }
-        if(!mac)return this.run(j)
-        this.readers.add(account)
-        return this.binding?.paired?this.binding.paired(()=>this.run(j,true)):this.run(j,true)
+        if(!mac)return this.run(j,key)
+        if(!paired)this.store.db.prepare('UPDATE gpt_job_owners SET mac=1 WHERE job_id=?').run(j.id)
+        this.readers.add(key)
+        return this.binding?.paired?this.binding.paired(()=>this.run(j,key,true)):this.run(j,key,true)
       }
       const work=(this.binding?this.binding.run(account,start):start()).finally(()=>{
-        if(mac)this.readers.delete(account)
+        if(mac)this.readers.delete(key)
         this.active.delete(j.id);this.cancelled.delete(j.id)
-        if(j.status==='queued'&&!this.closed)this.waiting.unshift(j)
+        if(j.status==='queued'&&!this.closed){
+          if((this.timeouts.get(j)??0)>=2)this.waiting.push(j)
+          else this.waiting.unshift(j)
+        }
         this.start()
       })
       this.active.set(j.id,work)
@@ -531,7 +549,7 @@ export class GptBatch {
       if(j.target_page&&n!==j.target_page)
         this.store.db.prepare('DELETE FROM gpt_problems WHERE job_id=? AND position=?').run(j.id,n)
     }
-    j.attempts=0
+    j.attempts=0;this.timeouts.delete(j)
     j.current_page++;if(p.blank)j.skipped_pages++
     if(generated)j.generated++
     else if(printed)j.printed++
@@ -594,8 +612,10 @@ export class GptBatch {
   private async createGuide(c:Context){
     const book=this.store.getSeries(c.hid)!
     const local=c.mac
-    const available=local?this.store.listChapters(c.hid):await this.source.opening?.(c.hid).catch(()=>{
+    const available=local?this.store.listChapters(c.hid):await this.source.opening?.(c.hid).catch(error=>{
       this.check(c.job)
+      const wait=sourcePause(error)
+      if(wait)throw wait
       return this.store.listChapters(c.hid)
     })??this.store.listChapters(c.hid)
     const ordered=[...new Map(available.map(ch=>[ch.number,ch])).values()].sort((a,b)=>a.number-b.number)
@@ -630,7 +650,11 @@ export class GptBatch {
     // A missing opening chapter must not block a cached chapter. A later
     // chapter's local context never becomes the book's permanent opening.
     for(const chapter of chapters){
-      try{await read(chapter)}catch{this.check(c.job)}
+      try{await read(chapter)}catch(error){
+        this.check(c.job)
+        const wait=sourcePause(error)
+        if(wait)throw wait
+      }
     }
     const opening=previews.length>0&&previews[0].number===chapters[0].number&&chapters[0].number<=1
     if(!previews.length&&!local){
@@ -845,6 +869,24 @@ export class GptBatch {
   private async group(c:Context,panels:DirectPage[]){
     const {job}=c,id=job.chapter_id
     this.check(job)
+    // A paid image with a lost file or script is not a new page. A reader
+    // can explicitly retry it, but an automatic resume must not pay twice.
+    const recovered=new Map<number,string>()
+    if(!c.revision){
+      const saved=this.store.db.prepare(`SELECT d.job_id,s.content FROM gpt_drafts d LEFT JOIN gpt_scripts s
+        ON s.chapter_id=d.chapter_id AND s.position=d.position AND s.source=d.source
+        WHERE d.chapter_id=? AND d.position=? AND d.source=?`)
+      panels=panels.filter(p=>{
+        const row=saved.get(id,p.position,c.sources.get(p.position)!)
+        if(!row)return true
+        const file=this.draftFile(id,p.position,String(row.job_id))
+        if(file&&row.content){recovered.set(p.position,file);return true}
+        if(job.target_page===p.position)return true
+        this.flag(c,p.position,'已儲存的譯圖或譯稿遺失，請核對後再試。')
+        return false
+      })
+      if(!panels.length)return
+    }
     // Serialize the language decisions, not the expensive image rendering.
     const last=this.writing.get(id)
     const draft=(async()=>{
@@ -869,12 +911,7 @@ export class GptBatch {
     if(!edit.length)return
     const drafts=path.join(this.root,'premium-drafts',String(id))
     const file=(key:string,n:number)=>path.join(drafts,key+'-'+n+'.png')
-    const saved=this.store.db.prepare('SELECT job_id FROM gpt_drafts WHERE chapter_id=? AND position=? AND source=?')
-    const staged=edit.map(p=>{
-      if(c.revision)return ''
-      const key=(saved.get(id,p.position,c.sources.get(p.position)!) as {job_id:string}|undefined)?.job_id
-      return key&&this.draftFile(id,p.position,key)||''
-    })
+    const staged=edit.map(p=>recovered.get(p.position)??'')
     const edited:Buffer[]=[], paths:string[]=[]
     const fresh=edit.filter((_,i)=>!staged[i])
     if(fresh.length){
@@ -1001,28 +1038,36 @@ export class GptBatch {
 
   // Keep adjacent reads together on the shared reader. Never queue a whole
   // book on the source connector, even with ten chapters translating.
-  private reading=Promise.resolve()
-  private serialRead<T>(job:Job,read:()=>Promise<T>){
+  private reading=new Map<string,Promise<void>>()
+  private holdSource(key:string,wait:SourceWait){
+    const until=Date.now()+wait.delay
+    if((this.sourceHolds.get(key)?.until??0)<until)this.sourceHolds.set(key,{until,wait})
+    return this.sourceHolds.get(key)?.until??until
+  }
+  private serialRead<T>(job:Job,key:string,read:()=>Promise<T>){
     this.readerPhase.set(job.id,'waiting_source')
     this.notify(job)
-    const result=this.reading.then(async()=>{
+    const result=(this.reading.get(key)??Promise.resolve()).then(async()=>{
       this.check(job)
       if(this.closed||this.pauseUntil>Date.now())
         throw new RetryLater('等候服務恢復。',Math.max(0,this.pauseUntil-Date.now()))
+      const hold=this.sourceHolds.get(key)
+      if(hold&&hold.until>Date.now())throw new SourceWait(hold.wait.message,hold.until-Date.now(),hold.wait.shared)
       this.readerPhase.set(job.id,'loading_source')
       this.notify(job)
       try{return await read()}catch(error){
         const pause=sourcePause(error)
         if(!pause)throw error
-        // A single Mac reconnect does not stall other accounts' readers.
-        if(pause.shared)this.pauseUntil=Math.max(this.pauseUntil,Date.now()+Math.max(5000,pause.delay))
+        this.holdSource(key,pause)
         throw pause
       }
     }).finally(()=>{
       this.readerPhase.delete(job.id)
       this.notify(job)
     })
-    this.reading=result.then(()=>{},()=>{})
+    const done=result.then(()=>{},()=>{})
+    this.reading.set(key,done)
+    void done.then(()=>{if(this.reading.get(key)===done)this.reading.delete(key)})
     return result
   }
 
@@ -1048,7 +1093,7 @@ export class GptBatch {
     }
   }
 
-  private async run(job:Job,mac=false){
+  private async run(job:Job,key:string,mac=false){
     const running=new Set<Promise<void>>()
     let failure:unknown
     try{
@@ -1058,7 +1103,7 @@ export class GptBatch {
       const status=this.images.status(true)
       if(!status.automatic||status.editsRemaining===0&&!this.store.db.prepare('SELECT 1 FROM gpt_drafts WHERE chapter_id=?').get(id))
         throw new PremiumInputError('GPT 本期圖片額度已用完或尚未啟用。')
-      try{await this.serialRead(job,()=>this.source.prepare(id))}
+      try{await this.serialRead(job,key,()=>this.source.prepare(id))}
       catch(e){throw e instanceof RetryLater?e:new RetryLater('暫時讀不到章節。')}
       const chapter=this.store.getChapter(id)!
       const rows=this.store.listPages(id)
@@ -1107,6 +1152,11 @@ export class GptBatch {
       // Retrying a genuinely unreadable split requires both original halves.
       // A completed edit, source change or manual override vetoes expansion.
       const target=job.target_page,link=pendingCuts.get(target),other=link?.other
+      if(!job.retranslate)for(const row of this.store.db.prepare("SELECT position,source FROM gpt_pages WHERE chapter_id=? AND file<>''").all(id)){
+        const n=Number(row.position)
+        if(!cache.has(n)&&!c.warnings.has(n)&&!target&&c.sources.get(n)===row.source)
+          this.flag(c,n,'已儲存的譯圖遺失，請核對後再試。')
+      }
       const reciprocal=other&&pendingCuts.get(other)
       const retryPair=other&&link&&reciprocal&&reciprocal.other===target&&Math.abs(other-target)===1&&
         c.sources.get(other)===link.source&&c.sources.get(target)===reciprocal.source&&
@@ -1149,20 +1199,28 @@ export class GptBatch {
           return true
         })
         if(pending.length){
-          const task=this.processGroup(c,pending).catch(e=>{failure??=e}).finally(()=>running.delete(task))
+          const task=this.processGroup(c,pending).catch(e=>{
+            if(e instanceof SourceWait)this.holdSource(key,e)
+            if(!failure||failure instanceof RetryLater&&!(e instanceof RetryLater))failure=e
+          }).finally(()=>running.delete(task))
           running.add(task)
         }
       }
       const missing:{position:number}[]=[]
       for(let i=0;i<todo.length;){
         check()
-        const pages=await this.serialRead(job,async()=>{
+        let deferred:SourceWait|undefined
+        const pages=await this.serialRead(job,key,async()=>{
           const batch:{position:number;image?:Buffer}[]=[]
           const chunk=todo.slice(i,i+(mac?3:6))
           // One Chrome snapshot can supply adjacent pages at once. Process
           // them in reading order, irrespective of the network result order.
           const burst=mac?await Promise.allSettled(chunk.map(p=>this.source.original(id,p.position))):undefined
-          for(const result of burst??[])if(result.status==='rejected'&&sourcePause(result.reason))throw result.reason
+          // Refusals take priority over an earlier timeout in the same burst.
+          for(const result of burst??[])if(result.status==='rejected'){
+            const wait=sourcePause(result.reason)
+            if(wait?.shared)throw wait
+          }
           for(const [index,{position}] of chunk.entries()){
             check()
             try{
@@ -1172,7 +1230,12 @@ export class GptBatch {
               batch.push(...missing.splice(0),{position,image})
               i++
             }catch(e){
-              if(sourcePause(e))throw e
+              const wait=sourcePause(e)
+              if(wait){
+                if(!wait.pageTimeout||!batch.length)throw wait
+                deferred=wait
+                break
+              }
               missing.push({position})
               if(missing.length>=3&&job.attempts<3)throw new RetryLater('連續多頁未能載入。')
               i++
@@ -1191,7 +1254,7 @@ export class GptBatch {
           if(!image){
             // Give another reader a turn, then retry this missing source once.
             // No model call has been made. Shared access pauses still apply.
-            image=await this.serialRead(job,async()=>{
+            image=await this.serialRead(job,key,async()=>{
               try{return await this.source.original(id,position)}
               catch(error){if(sourcePause(error))throw error}
             })
@@ -1238,6 +1301,7 @@ export class GptBatch {
           const next=rows[position]
           if(group.length===2&&p.height<=p.width*1.65&&next?.height&&next.width&&next.height<=next.width*1.65)await flush()
         }
+        if(deferred)throw deferred
       }
       await flush()
       await Promise.all(running)
@@ -1247,15 +1311,28 @@ export class GptBatch {
       job.status=c.warnings.size||!this.complete(id)?'review':'completed'
       job.error=c.warnings.size?c.warnings.size+' 頁待核對。':''
       job.target_page=0;job.attempts=0
-    }catch(e){
+    }catch(error){
       await Promise.all(running)
+      // A paid operation may have failed while a later source read timed out.
+      // An uncertain edit must never become eligible for automatic resubmission.
+      const e=error instanceof RetryLater&&failure&&!(failure instanceof RetryLater)?failure:error
       job.status=this.cancelled.has(job.id)?'cancelled':'failed'
       job.error=job.status==='cancelled'?'':e instanceof PremiumInputError?e.message:'暫時無法處理這一話，已保留完成的頁面。'
-      if(job.status!=='cancelled'&&!job.retranslate&&e instanceof RetryLater){
-        const disconnected=mac&&!this.binding?.connected?.(job.chapter_id)&&e.message==='Mac 來源暫時未能連線。'
-        const delay=this.closed?0:disconnected?15_000:Math.max(e.delay,Math.min(300_000,5000*2**Math.min(job.attempts,6)))
-        if(!this.closed&&!disconnected)job.attempts++
-        if(job.attempts<=8||this.closed||disconnected||e.shared||e.message==='等候服務恢復。'){
+      if(job.status!=='cancelled'&&!job.retranslate&&e instanceof SourceWait){
+        job.retry_at=this.holdSource(key,e)
+        if(e.pageTimeout){
+          // Keep the first retry on this tab. A persistently bad page yields
+          // to other chapters while its own delay grows, capped at five minutes.
+          const count=(this.timeouts.get(job)??0)+1
+          this.timeouts.set(job,count)
+          job.retry_at=Math.max(job.retry_at,Date.now()+Math.min(300_000,e.delay*2**Math.min(count-1,5)))
+        }
+        job.status='queued'
+        job.error=e.message+'稍後自動繼續。'
+      }else if(job.status!=='cancelled'&&!job.retranslate&&e instanceof RetryLater){
+        const delay=this.closed?0:Math.max(e.delay,Math.min(300_000,5000*2**Math.min(job.attempts,6)))
+        if(!this.closed)job.attempts++
+        if(job.attempts<=8||this.closed||e.shared||e.message==='等候服務恢復。'){
           job.retry_at=Date.now()+delay
           job.status='queued'
           job.error=this.closed?'':e.message+'稍後自動繼續。'

@@ -11,7 +11,7 @@ import { imageSettings } from './image-api.js'
 import { ImageJobs } from './image-jobs.js'
 import { PremiumStore } from './premium.js'
 
-function setup(t:TestContext){
+function setup(t:TestContext,paired=false){
   const root=mkdtempSync(path.join(tmpdir(),'tc-owner-'))
   const store=new Store(root)
   const settings=imageSettings({TRANSCOMIC_IMAGE_API_KEY:'fixture',TRANSCOMIC_IMAGE_SECONDARY_KEY:'image',
@@ -26,16 +26,42 @@ function setup(t:TestContext){
     },
     original:async()=>assert.fail('no image expected'),
   }
-  const start=()=>new GptBatch(store,root,source,images,settings,undefined,{chapters:1,requests:1},
-    {current:()=>scope.getStore(),run:(account,fn)=>scope.run(account,fn)})
+  const start=()=>new GptBatch(store,root,source,images,settings,undefined,{chapters:paired?2:1,requests:1},
+    {current:()=>scope.getStore(),run:(account,fn)=>scope.run(account,fn),connected:()=>paired})
   store.upsertSeries({hid:'test',title:'Test',altTitles:[],url:'/title/test',type:'manga',originalLanguage:'en',
     status:'releasing',poster:{},latestChapter:3})
   store.upsertChapters('test',[1,2,3].map(n=>({id:n,number:n,mangaId:10,volume:1,name:'',language:'en',url:'/test/'+n})))
   for(const n of [1,2,3])store.upsertPages(n,[{url:'https://example.org/1.webp',width:680,height:920}])
   const batch=start()
   t.after(async()=>{await batch.stop();store.db.close();rmSync(root,{recursive:true,force:true})})
-  return {batch,start,store,scope,seen}
+  return {batch,start,store,scope,seen,source}
 }
+
+test('a slow or disconnected Mac holds only its own queued chapters, even at the attempt limit',async t=>{
+  const {batch,scope,seen,source}=setup(t,true)
+  let release!:()=>void
+  const gate=new Promise<void>(r=>{release=r})
+  source.prepare=async id=>{
+    seen.push([id,scope.getStore()])
+    if(id===1)await gate
+    throw Error('Comix 無法連接這部 Mac，請確認 Chrome 已開啟轉接。')
+  }
+  const [first,next]=scope.run('owner-A',()=>batch.enqueue([1,2])).jobs
+  first.attempts=8
+  const [other]=scope.run('owner-B',()=>batch.enqueue([3])).jobs
+  try{
+    await new Promise<void>(r=>setImmediate(r))
+    assert.deepEqual(seen,[[1,'owner-A'],[3,'owner-B']])
+    assert.equal(other.status,'queued')
+    assert.equal(next.status,'queued')
+  }finally{release()}
+  await batch.idle()
+  assert.equal(first.status,'queued')
+  assert.equal(first.attempts,8)
+  assert.equal(other.attempts,0)
+  assert.ok(first.retry_at>Date.now())
+  assert.equal(seen.length,2)
+})
 
 test('temporary Mac disconnects delay only the owner’s unsent source work',()=>{
   const pause=sourcePause(Error('Comix 無法連接這部 Mac，請確認 Chrome 已開啟轉接。'))
