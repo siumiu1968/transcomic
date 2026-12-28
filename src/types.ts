@@ -1,4 +1,5 @@
 import type { Filters, TermLabels } from '../server/filters'
+import type { Catalogue } from './catalogue'
 import type { Localizable } from './useChinese'
 
 export interface Series extends Localizable {
@@ -17,6 +18,7 @@ export interface Series extends Localizable {
 
 export interface SearchSeries extends Localizable {
   hid: string
+  url?: string
   title: string
   altTitles: string[]
   poster: { medium?: string; large?: string }
@@ -33,6 +35,7 @@ export interface SearchSeries extends Localizable {
 
 export interface Chapter {
   group?: string
+  source_url?: string
   id: number
   series_hid: string
   number: number
@@ -121,5 +124,5 @@ export interface Status {
 interface CacheStatus { cached?: boolean; retryAfter?: number }
 export interface Feed extends CacheStatus { trending: SearchSeries[]; updates: SearchSeries[]; newTitles: SearchSeries[]; updated: number }
 export interface Results extends CacheStatus { labels?: TermLabels; items: SearchSeries[]; meta: { page: number; total?: number; lastPage: number; hasNext: boolean }; updated?: number }
-export type Route = { area: 'explore' | 'library' | 'jobs'; q?: string; page?: number; filters?: Filters; book?: string; read?: number; shelf?: string; imagePage?: number; startAtEnd?: boolean }
+export type Route = { area: 'explore' | 'library' | 'jobs'; source?: Catalogue; q?: string; page?: number; filters?: Filters; book?: string; read?: number; shelf?: string; imagePage?: number; startAtEnd?: boolean }
 export type Go = (to: Route, replace?: boolean) => void

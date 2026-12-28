@@ -1,12 +1,13 @@
-import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BookMarked, Compass, Languages, ListChecks, Moon, Sun } from 'lucide-react'
-import { AccessCheckError, api, ConnectionError, errorText, hrefFor, parseRoute, readLocal, recoveryDelay, resumeReadingSync, writeLocal } from './api'
+import { AccessCheckError, api, ConnectionError, errorText, hasAccountScope, hrefFor, parseRoute, readLocal, recoveryDelay, resumeReadingSync, writeLocal } from './api'
 import { useAutoRecover } from './useReconnect'
 import { Account } from './Account'
 import AndroidDock from './AndroidDock'
 import { useAccount } from './useAccount'
 import { BookView } from './BookView'
 import { useCardTravel } from './cardTravel'
+import { catalogueId } from './catalogue'
 import { useMotion } from './motion'
 import { Explore, Library } from './Explore'
 import { Jobs } from './Jobs'
@@ -58,17 +59,21 @@ function useResource<T>(path:string, version:number, visible:boolean) {
 
 export default function App({android}: {android:boolean}) {
   const user = useAccount()
-  const [route,setRoute]=useState(parseRoute)
-  const { root, remember, beforeRoute, preview }=useCardTravel(route)
-  useMotion(root)
+  const [requestedRoute,setRoute]=useState(parseRoute)
   const [version,setVersion]=useState(0)
-  const onShelf=route.area==='library'&&!route.book
-  const onJobs=route.area==='jobs'&&!route.book
-  const reading=!!route.read
+  const onShelf=requestedRoute.area==='library'&&!requestedRoute.book
+  const onJobs=requestedRoute.area==='jobs'&&!requestedRoute.book
+  const reading=!!requestedRoute.read
   const shelf=useResource<{items:Series[]}>('/library',version,!onJobs||reading)
   // Keep the shelf's controls across book/reader unmounts, only in this document.
   const [libraryView,setLibraryView]=useState({filter:'',sort:'saved'})
-  const permissions=useResource<Status>('/translation-status',version,onJobs||!!route.book||!!route.read)
+  const permissions=useResource<Status>('/translation-status',version,onJobs||!!requestedRoute.book||reading)
+  // A bare launch has no origin. Wait for the account scope before reading its preference.
+  const checked=hasAccountScope()||!!(permissions.value||shelf.value||permissions.error||shelf.error)
+  const route=useMemo(()=>requestedRoute.source||!checked?requestedRoute:
+    {...requestedRoute,source:catalogueId(readLocal('catalogue','comix'))},[requestedRoute,checked])
+  const { root, remember, beforeRoute, preview }=useCardTravel(route)
+  useMotion(root)
   const library=shelf.value?.items??[]
   const status=permissions.value
   const loading=!shelf.value&&!shelf.error
@@ -90,7 +95,11 @@ export default function App({android}: {android:boolean}) {
   const main=useRef<HTMLDivElement>(null)
   const dark=theme==='auto'?systemDark:theme==='dark'
   const refresh=useCallback(()=>setVersion(i=>i+1),[])
+  useEffect(()=>{
+    if(!requestedRoute.source&&route.source&&route.source!=='comix')history.replaceState(history.state,'',hrefFor(route))
+  },[requestedRoute.source,route])
   const go:Go=useCallback((next,replace=false)=>{
+    next={...next,source:next.source??route.source}
     const href=hrefFor(next)
     // Return to the actual list or book when it is already one step behind us.
     // Deep links and readers opened from Continue still need the replacement.
@@ -106,15 +115,19 @@ export default function App({android}: {android:boolean}) {
     setRoute(next)
     if(!next.read)window.scrollTo({top:0,behavior:'instant'})
     if(keyboard)requestAnimationFrame(()=>{
+      if(next.source!==route.source){
+        const picker=main.current?.querySelector<HTMLButtonElement>('.catalogue-controls [role=combobox]')
+        if(picker){picker.focus({preventScroll:true});return}
+      }
       if (!document.activeElement?.closest('.tc-dock')&&!main.current?.querySelector('.card:focus')) main.current?.focus({preventScroll:true})
     })
-  },[keyboard,beforeRoute])
+  },[keyboard,beforeRoute,route.source])
   useEffect(()=>{
     const failed=()=>notify('閱讀進度未能同步。')
     window.addEventListener('transcomic:progress-failed',failed)
     const themeQuery=matchMedia('(prefers-color-scheme: dark)')
     const update=()=>setSystemDark(themeQuery.matches)
-    const pop=()=>{const next=parseRoute();beforeRoute(next);setRoute(next)}
+    const pop=()=>{const next=parseRoute();next.source??='comix';beforeRoute(next);setRoute(next)}
     const key=(event:KeyboardEvent)=>{if(['Tab','Home','End','Enter','Escape',' '].includes(event.key)||event.key.startsWith('Arrow'))setKeyboard(true)}
     const pointer=()=>setKeyboard(false)
     window.addEventListener('popstate',pop)
@@ -240,7 +253,7 @@ export default function App({android}: {android:boolean}) {
       if(android)return <button key={id} type="button" aria-current={current} onClick={()=>go({area:id})}>
         <span><Icon/>{count>0&&<b aria-label={count+' 話處理中'}>{count>99?'99+':count}</b>}</span>{label}
       </button>
-      return <a key={id} href={hrefFor({area:id})} aria-current={current}
+      return <a key={id} href={hrefFor({area:id,source:route.source})} aria-current={current}
         onClick={e=>{if(!e.metaKey&&!e.ctrlKey){e.preventDefault();go({area:id})}}}>
         <Icon/>{label}{count>0&&<b>{count}</b>}
       </a>
@@ -251,7 +264,7 @@ export default function App({android}: {android:boolean}) {
     {route.read&&!access?<Reader ready={!!readerReady} waitingError={error} android={android} key={route.read} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:
       <div className="inner">
         <header className="mast">
-          <a className="brand" aria-label="TransComic" href={hrefFor({area:'explore'})} onClick={e=>{if(!e.metaKey&&!e.ctrlKey){e.preventDefault();go({area:'explore'})}}}>
+          <a className="brand" aria-label="TransComic" href={hrefFor({area:'explore',source:route.source})} onClick={e=>{if(!e.metaKey&&!e.ctrlKey){e.preventDefault();go({area:'explore'})}}}>
             <img src="/transcomic/logo-1954c1ff.png" width="46" height="46" alt=""/><span>TransComic</span>
           </a>
           {android&&supportsDock?<DockBoundary fallback={navigation}>
@@ -265,9 +278,9 @@ export default function App({android}: {android:boolean}) {
         <div ref={main} className="main" role="main" aria-label="漫畫內容" tabIndex={-1}>
           {!!error && <Message retry={refresh}>{errorText(error)}</Message>}
           {blocked ? null : route.book ? <BookView key={route.book} android={android} hid={route.book} preview={preview} route={route} go={go} status={status} jobs={jobs} refresh={refresh} notify={notify}/>:
-            route.area==='library'?<Library loading={loading} library={library} go={go} view={libraryView} change={setLibraryView}/>:
+            route.area==='library'?<Library loading={loading} library={library} source={route.source} go={go} view={libraryView} change={setLibraryView}/>:
             route.area==='jobs'?(historyJobs?<Jobs items={historyJobs} stale={!!jobsError} active={active} go={go} status={status} refresh={refresh}/>:<Loading>正在載入翻譯進度…</Loading>):
-            <Explore library={library} canVerify={status?.premium.allowed} key={hrefFor(route)} route={route} go={go}/>}
+            route.source?<Explore library={library} canVerify={status?.premium.allowed} key={hrefFor(route)} route={route} go={go}/>:<Loading/>}
         </div>
       </div>}
       <Toast message={toast} dismiss={()=>notify('')}/>

@@ -5,6 +5,7 @@ import { GlassSelect } from './GlassSelect'
 import { useMenuPosition } from './useMenuPosition'
 import { Segments } from './Shared'
 import { baseRatings, formats, genres, menus, sorts, split, type Filters, type Term, type TermLabels, type TermType } from '../server/filters'
+import { catalogues, defaultSort, type Catalogue } from './catalogue'
 
 const categories={...genres,...formats}
 const termLabel={author:'作者',artist:'畫師',tag:'標籤'}
@@ -163,12 +164,14 @@ function Range({year,value,change}:Editor&{year?:boolean}){
     {input(to,year?'結束年份':'最多話數',year?'至':'最多')}
   </div></Field>
 }
-export function SearchFilters({value,change,keyword,apply,reset,error,labels}:Editor&{
+export function SearchFilters({value,change,keyword,apply,reset,error,labels,source}:Editor&{
+  source:Catalogue
   labels?:TermLabels
   keyword:string;apply:()=>void;reset:()=>void;error:string
 }){
   const multi=(key:keyof typeof menus,title:string)=>{
-    const labels:Record<string,string>=menus[key]
+    const labels:Record<string,string>=source!=='comix'&&key==='content_rating'?
+      {safe:menus.content_rating.safe,suggestive:menus.content_rating.suggestive}:menus[key]
     const selected=split(value[key]??(key==='content_rating'?baseRatings:''))
     return <Menu title={title} value={summary(selected.map(id=>labels[id]))}>
       {Object.entries(labels).map(([id,label])=><Choice label={label} key={id} state={selected.includes(id)}
@@ -176,17 +179,20 @@ export function SearchFilters({value,change,keyword,apply,reset,error,labels}:Ed
         onClick={()=>change({[key]:toggle(selected,id).join(',')})}/>)}
     </Menu>
   }
-  return <SelectedNames value={labels??{}}><form id="search-filters" className="search-filters" aria-label="進階篩選" onSubmit={e=>{e.preventDefault();apply()}}>
+  return <SelectedNames value={labels??{}}><form id="search-filters" className="search-filters" data-source={source} aria-label="進階篩選" onSubmit={e=>{e.preventDefault();apply()}}>
     <Field title="排序方式">
-      <GlassSelect label="排序方式" value={value.sort||(keyword?'relevance:desc':'chapter_updated_at:desc')} onChange={sort=>change({sort})}>
-        {Object.entries(sorts).map(([key,label])=><option value={key} key={key}>{label}</option>)}
+      <GlassSelect label="排序方式" value={value.sort||defaultSort(source,keyword)} onChange={sort=>change({sort})}>
+        {Object.entries(sorts).filter(([key])=>catalogues[source].sorts.some(sort=>key===sort)).map(([key,label])=><option value={key} key={key}>{label}</option>)}
       </GlassSelect>
     </Field>
-    {multi('content_rating','內容分級')}{multi('types','漫畫類型')}<Topics value={value} change={change}/>
-    {multi('demos','讀者群')}{multi('statuses','連載狀態')}
-    <Range value={value} change={change}/><Range year value={value} change={change}/>
-    <Creator type="author" value={value.authors} change={authors=>change({authors})}/>
-    <Creator type="artist" value={value.artists} change={artists=>change({artists})}/>
+    {multi('content_rating','內容分級')}
+    {source==='comix'&&<>
+      {multi('types','漫畫類型')}<Topics value={value} change={change}/>
+      {multi('demos','讀者群')}{multi('statuses','連載狀態')}
+      <Range value={value} change={change}/><Range year value={value} change={change}/>
+      <Creator type="author" value={value.authors} change={authors=>change({authors})}/>
+      <Creator type="artist" value={value.artists} change={artists=>change({artists})}/>
+    </>}
     <div className="search-actions">
       <button className="secondary" type="button" onClick={reset}><RotateCcw/>重設篩選</button>
       <button className="primary" type="submit">套用篩選</button>

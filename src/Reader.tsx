@@ -1,6 +1,7 @@
 import { editionRows, readingSequence } from './workbench'
 import { existingTranslations } from './translationSources'
 import { ChromeImport } from './ChromeImport'
+import { catalogues, chapterCatalogue } from './catalogue'
 import { PageDirectory } from './PageDirectory'
 import { androidTapStep, bindPinch, captureAnchor, downloadWindow, loadPageImage, observeStrip, pageUrl, readerBudget, readerRetryAfter, readingWindow, restoreAnchor, translatedPage, type Anchor, type PageResult, type ReaderNetwork } from './reading'
 import { useReconnect } from './useReconnect'
@@ -277,7 +278,10 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   }
   const sequence=book?readingSequence(book,chapterId):[]
   const idx=sequence.findIndex(c=>c.id===chapterId)
-  const group=sequence[idx]?.group
+  const group=sequence[idx]?.group??data?.chapter.group
+  const provider=chapterCatalogue(chapterId)
+  const credit=provider!=='comix'?catalogues[provider]:undefined
+  const canVerify=provider==='comix'&&status?.premium.allowed
   // A partial catalogue may contain only the first and latest chapters.
   const adjacent=(offset:number)=>{
     if(!book||idx<0)return
@@ -566,13 +570,13 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   }
   const pages=useMemo(()=>data?.pages.map(translatedPage)??[],[data?.pages])
   const alternatives=!data&&book&&status?.premium.allowed?existingTranslations(book,editionRows(book).filter(c=>c.id===chapterId)):[]
-  const sourceError=!android&&status?.premium.allowed&&/Comix|章節未有可用圖片/.test(error)&&!error.includes('次數已達上限')
+  const sourceError=!android&&canVerify&&/Comix|章節未有可用圖片/.test(error)&&!error.includes('次數已達上限')
     ?<ChromeImport message={error} chapter={chapterId} retry={retrySource}/>
     :<Message retry={retrySource}>{error}</Message>
   if(!data)return <div className="reader waiting"><Back go={exit} label="返回"/>
     <div className="reader-waiting-content">
     <ExistingTranslations items={alternatives} read={readEdition}/>
-    {error?readerRetryAfter(failure)?<Message>{error}</Message>:status?.premium.allowed&&error===verificationMessage
+    {error?readerRetryAfter(failure)?<Message>{error}</Message>:canVerify&&error===verificationMessage
       ?<VerifyComix retry={retrySource} alternative={android?undefined:'chrome'}>{sourceError}</VerifyComix>:sourceError
       :<Loading>正在載入漫畫頁面…</Loading>}
     </div>
@@ -596,7 +600,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
       <button className="primary" disabled={!edits.selected.size||watch} onClick={()=>setModal('correction')}>下一步</button>
     </header>}
     {!selecting&&<header className="reader-header">
-      <div className="reader-title"><IconButton label="返回" onClick={exit}><ArrowLeft/></IconButton><button onClick={openBook}><b>{name}</b><span>第 {data.chapter.number} 話{group&&' · '+group}</span></button></div>
+      <div className="reader-title"><IconButton label="返回" onClick={exit}><ArrowLeft/></IconButton><button onClick={openBook}><b>{name}</b><span>第 {data.chapter.number} 話{credit&&' · '+credit.name}{group&&' · '+group}</span></button></div>
       <div className="wide-tools">{switcher}{zoomer}</div>
       <div className="read-actions">{status?.premium.allowed&&<button className="language" aria-pressed={showTranslation} onClick={translateToggle} title={showTranslation?'關閉譯文':any?'顯示譯文':'翻譯這一話'}><Languages/>{translationLabel}</button>}
         {canEdit&&<IconButton label={edits.pending?'修圖中':'AI 修圖'} disabled={watch||edits.pending} onClick={()=>{
@@ -652,7 +656,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
         key={retryImage+'-'+p.position+'-'+pageUrl(p,showTranslation)}
         page={p} enabled={mounted.has(p.position-1)} visible={visible.has(p.position-1)} paged={layout!=='long'}
         selected={edits.selected?.has(p.position)} select={selecting?edits.toggle:undefined} translated={showTranslation}
-        canVerify={status?.premium.allowed} onResult={onResult} prefetch={prefetch}/>)}</div>
+        canVerify={canVerify} onResult={onResult} prefetch={prefetch}/>)}</div>
       {layout==='long'&&!selecting&&<div className="end"><span>第 {data.chapter.number} 話完</span>{next?<button className="primary" onClick={()=>openChapter(next.id)}>第 {next.number} 話</button>:<button className="secondary" onClick={openBook}>返回目錄</button>}</div>}
     </div>
     <Fold open={!clean} className="reader-tools">
@@ -675,7 +679,11 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
         <button type="button" className="form-row reader-switch" role="switch" aria-checked={volume} onClick={()=>{setVolume(!volume);writeLocal('reader:volume',!volume)}}>音量鍵翻頁<span/></button>
         <button type="button" className="form-row reader-switch" role="switch" aria-checked={awake} onClick={()=>{setAwake(!awake);writeLocal('reader:awake',!awake)}}>閱讀時保持亮屏<span/></button>
       </>}
-      {!android&&status?.premium.allowed&&<ChromeImport chapter={chapterId} retry={()=>{setModal('');retrySource()}} message={imageFailure?'如能在原站閱讀，可從 Chrome 匯入這一話。':''}/>}
+      {credit&&data.chapter.source_url&&credit.chapterLink.test(data.chapter.source_url)&&<div className="form-row chapter-credit">
+        <span>{group?'翻譯組 · '+group:'章節來源'}</span>
+        <a className="source-link" href={data.chapter.source_url} target={android?'_self':'_blank'} rel="noreferrer">{credit.name}</a>
+      </div>}
+      {!android&&canVerify&&<ChromeImport chapter={chapterId} retry={()=>{setModal('');retrySource()}} message={imageFailure?'如能在原站閱讀，可從 Chrome 匯入這一話。':''}/>}
       <div className="sheet-actions"><button className="secondary" data-dismiss onClick={()=>setReload(v=>v+1)}>更新譯文</button>
         {status?.premium.allowed&&<button className="secondary" onClick={imageDialog}>圖片翻譯</button>}
         <button className="secondary" data-dismiss onClick={()=>setClean(true)}>隱藏工具列</button></div>

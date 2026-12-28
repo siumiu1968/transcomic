@@ -1,4 +1,5 @@
 import { filterKey, readFilters } from '../server/filters'
+import { bookCatalogue, catalogueCover, catalogueFilters, catalogueId, chapterCatalogue, type Catalogue } from './catalogue'
 import type { Mark, Route, Series } from './types'
 const base = '/transcomic/api'
 
@@ -15,6 +16,7 @@ const changedAccount='帳戶已變更，請重新載入。'
 const returnScope='transcomic:return-scope'
 // An empty scope is still loading. A detached page must never accept a late response.
 let activeScope:string|null=''
+export const hasAccountScope=()=>!!activeScope
 let marks:Mark[]=[]
 const unsynced=new Map<string,{mark:Mark;retryAt:number}>()
 export function clearAccount(){
@@ -238,6 +240,9 @@ async function readResponse(path:string, init:RequestInit|undefined, reader:bool
   }
   if(catalogue){
     const data=body as Record<string,unknown>
+    const book=data.book as {series?:{hid?:string}}|undefined
+    if(path.startsWith('/books/')&&book&&book.series?.hid!==path.slice(7).split('?')[0])
+      throw new Error('作品識別碼不符，請重試。')
     if((path==='/library'||path.startsWith('/jobs')||path.startsWith('/search'))&&!Array.isArray(data.items)
         ||path==='/translation-status'&&typeof (data.premium as {allowed?:unknown}|null)?.allowed!=='boolean'
         ||path.startsWith('/premium/chapters/')&&!Array.isArray(data.jobs)
@@ -306,32 +311,45 @@ export async function api<T>(path:string, init?:RequestInit):Promise<T>{
   }
 }
 
-export const sourceImage = (url?: string) => url && (/^https:\/\/comix\.(?:li|st|ws)\/images\/covers\//.test(url) || url.startsWith('https://static.comix.to/')) ? base + '/source-image?url=' + encodeURIComponent(url) : ''
+export const sourceImage = (url?: string) => url&&catalogueCover(url) ? base + '/source-image?url=' + encodeURIComponent(url) : ''
 export function parseRoute(): Route {
   const p = new URL(location.href).searchParams
   const area = p.get('view')
+  const book = /^[a-z0-9]{2,24}$/.test(p.get('book') || '') ? p.get('book')! : undefined
+  const read = /^\d{1,14}$/.test(p.get('read') || '') ? Number(p.get('read')) : undefined
+  const filters=readFilters(p)
+  // Old search and shelf links belong to Comix. A fresh launch may restore a saved choice.
+  let source:Catalogue|undefined
+  if(p.has('source'))source=catalogueId(p.get('source'))
+  else if(book)source=bookCatalogue(book)
+  else if(read)source=chapterCatalogue(read)
+  else if(p.has('q')||p.has('shelf')||Object.keys(filters).length)source='comix'
   return {
     area: area === 'library' || area === 'jobs' ? area : 'explore',
+    source,
     q: p.get('q')?.slice(0, 100).trim() || undefined,
-    filters: readFilters(p),
+    filters: catalogueFilters(source??'comix',filters),
     page: Math.max(1, Math.min(1000, Math.trunc(Number(p.get('page'))) || 1)),
-    book: /^[a-z0-9]{2,24}$/.test(p.get('book') || '') ? p.get('book')! : undefined,
-    read: /^\d{1,14}$/.test(p.get('read') || '') ? Number(p.get('read')) : undefined,
+    book,
+    read,
     shelf: p.get('shelf') || undefined,
     imagePage: p.has('read') && /^\d{1,5}$/.test(p.get('image') || '') ? Number(p.get('image')) : undefined,
   }
 }
-export function searchParams({q='',page=1,filters}:Route) {
-  const options=filterKey(filters)
-  return new URLSearchParams({q,page:String(page)}).toString()+(options?'&'+options:'')
+export function searchParams({q='',page=1,source='comix',filters={}}:Route) {
+  const params=new URLSearchParams({q,page:String(page)})
+  if(source!=='comix')params.set('source',source)
+  const options=filterKey(catalogueFilters(source,filters))
+  return params.toString()+(options?'&'+options:'')
 }
 export function hrefFor(route: Route) {
   const url = new URL(location.href)
   url.search = ''
   const p = url.searchParams
   if (route.area !== 'explore') p.set('view',route.area)
+  if (route.source && (route.source!=='comix'||bookCatalogue(route.book)!=='comix')) p.set('source',route.source)
   if (route.q) p.set('q',route.q)
-  if (route.filters) new URLSearchParams(filterKey(route.filters)).forEach((v,k)=>p.set(k,v))
+  if (route.filters) new URLSearchParams(filterKey(catalogueFilters(route.source??'comix',route.filters))).forEach((v,k)=>p.set(k,v))
   if (route.page && route.page > 1) p.set('page',String(route.page))
   if (route.book) p.set('book',route.book)
   if (route.read) p.set('read',String(route.read))
@@ -341,7 +359,7 @@ export function hrefFor(route: Route) {
 }
 export const errorText = (error: unknown) => error instanceof Error && !/fetch failed|Failed to fetch|networkerror|Load failed/i.test(error.message) ? error.message : '暫時連不上漫畫服務，請檢查網絡後再試。'
 function localKey(key:string){
-  if(!key.startsWith('group:')&&!key.startsWith('reader:'))return 'transcomic:'+key
+  if(key!=='catalogue'&&!key.startsWith('group:')&&!key.startsWith('reader:'))return 'transcomic:'+key
   if(activeScope)return 'transcomic:'+activeScope+':'+key
 }
 export function readLocal<T>(key: string, fallback: T): T {

@@ -14,7 +14,7 @@ class TransComicWorkspace extends HTMLElement {
     if (this.hasAttribute('embedded')) {
       // Cached Translate tabs from the transition release still request this tag.
       const destination=new URL('/transcomic/',location.origin)
-      for (const key of ['view','book','read','q','page','shelf']) {
+      for (const key of ['view','source','book','read','q','page','shelf']) {
         const value = new URLSearchParams(location.search).get(key)
         if(value) destination.searchParams.set(key,value.slice(0,100))
       }

@@ -2,6 +2,7 @@ import { GlassSelect } from './GlassSelect'
 import { Fold } from './Fold'
 import { usePresence } from './motion'
 import { ChromeImport } from './ChromeImport'
+import { bookCatalogue, catalogues, titleLink } from './catalogue'
 import { TranslationDialog } from './TranslationDialog'
 import { useChinese } from './useChinese'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -31,10 +32,12 @@ function revealSaveError(message:HTMLDivElement|null){
 export function BookView({ android, hid, preview, go, route, status, jobs, refresh, notify }:Props) {
   const [book,setBook]=useState<Book>()
   const [card,setCard]=useState<SearchSeries>()
-  const origin=searchParams(route)
+  const provider=bookCatalogue(hid)
+  const catalogue=catalogues[provider]
+  const origin=searchParams({...route,source:provider})
   const [loading,setLoading]=useState(false)
   const [failure,setError]=useState<unknown>()
-  const restricted=failure instanceof SourceWait
+  const restricted=provider==='comix'&&failure instanceof SourceWait
   const waiting=restricted&&failure.until>0
   useEffect(()=>{
     if(!waiting)return
@@ -211,8 +214,8 @@ export function BookView({ android, hid, preview, go, route, status, jobs, refre
   const queryNumber=/^\d{1,6}(?:\.\d{1,4})?$/.test(query.trim()) ? query.trim() : ''
   const fetchNumber=!waiting && queryNumber && !chapters.some(c=>c.number===Number(queryNumber)) && !book?.complete
   const again=()=>void fetchBook(book&&retry?retry:{refresh:true})
-  const canImport=!android&&status?.premium.allowed&&(!error||/Comix|未能載入目錄/.test(error)&&!error.includes('次數已達上限'))
-  const link='https://comix.li/title/'+hid
+  const canImport=provider==='comix'&&!android&&status?.premium.allowed&&(!error||/Comix|未能載入目錄/.test(error)&&!error.includes('次數已達上限'))
+  const link=titleLink(hid,d?.url)
   const fallbackNotice=canImport?<ChromeImport message={error} waiting={waiting} hid={hid} query={origin}
     page={book?.imported&&!book.complete?book.nextPage??1:1} retry={again}
     onBook={result=>{
@@ -223,14 +226,14 @@ export function BookView({ android, hid, preview, go, route, status, jobs, refre
       <div className="import-actions"><a className="secondary" href={link} target={android?'_self':'_blank'} rel="noreferrer">開啟 Comix<ExternalLink/></a>
         {!waiting&&<button type="button" className="quiet" onClick={again}>重試</button>}</div>
     </div>:error?<Message retry={again}>{error}</Message>:null
-  const importer=status?.premium.allowed&&failure instanceof Error&&failure.message===verificationMessage
+  const importer=provider==='comix'&&status?.premium.allowed&&failure instanceof Error&&failure.message===verificationMessage
     ?<VerifyComix retry={again} alternative={android?{url:link}:'chrome'}>{fallbackNotice}</VerifyComix>:fallbackNotice
   const toggle=(c:Chapter)=>{
     if(isBusy(c))return
     setPicked(prev=>{const next=new Set(prev);if(next.has(c.id))next.delete(c.id);else next.add(c.id);return next})
   }
   return <>
-    <div className="detail-back"><Back go={back} label={relativeLabel(route)}/>{(book||error)&&!restricted&&<a className="source-link" href={link} target={android?'_self':'_blank'} rel="noreferrer">Comix <ExternalLink/></a>}</div>
+    <div className="detail-back"><Back go={back} label={relativeLabel(route)}/>{(book||error)&&!restricted&&<a className="source-link" href={link} target={android?'_self':'_blank'} rel="noreferrer">{catalogue.name} <ExternalLink/></a>}</div>
     {title && <div className="detail">
       <Cover backdrop title={title} url={d?.poster?.large??s?.poster_url??d?.poster?.medium??preview?.url}
         alternate={d?.poster?.medium??preview?.url??s?.poster_url} thumbnail={preview?.url} eager/>
@@ -246,7 +249,7 @@ export function BookView({ android, hid, preview, go, route, status, jobs, refre
         {book&&<div className="detail-actions">
             <button className="primary" disabled={!fallback&&!mark} onClick={()=>read(mark?.id??fallback!.id)}><BookOpen/>{mark?'繼續第 '+mark.number+' 話':'開始閱讀'}</button>
             <button className="secondary" aria-pressed={book.saved} disabled={saving} onClick={()=>void changeSaved(!book.saved)}>{saving?<LoaderCircle className="spin"/>:book.saved?<BookmarkCheck/>:<Bookmark/>}{book.saved?'已加入書庫':'加入書庫'}</button>
-            {status?.premium.allowed&&<button className="ink" disabled={!chapters.length} onClick={()=>setBatch({whole:true,ids:[]})}><Languages/>{group?'翻譯此來源':'翻譯全套'}</button>}
+            {status?.premium.allowed&&<button className="ink" disabled={!chapters.length} onClick={()=>setBatch({whole:true,ids:[]})}><Languages/>{group?'翻譯此版本':'翻譯全套'}</button>}
         </div>}
         {saveError&&<div className="save-feedback" ref={revealSaveError}>
           <Message retry={()=>void changeSaved(saveError.saved)}>{saveError.saved?'未能加入書庫。':'未能移出書庫。'}{saveError.message}</Message>
@@ -266,17 +269,17 @@ export function BookView({ android, hid, preview, go, route, status, jobs, refre
       </div>
       <div className="chapter-toolbar"><Segments label="章節狀態">{filters.map(([value,label])=><button key={value} aria-pressed={value===filter} onClick={()=>{setFilter(value);show(ascending,value,showCount,query)}}>{label}</button>)}</Segments>
         <div className="tools">
-          {groups.length>0&&<GlassSelect label="章節來源" maxHeight={408} value={group} onChange={v=>{
+          {groups.length>0&&<GlassSelect label="翻譯組" maxHeight={408} value={group} onChange={v=>{
             setPreferred(v);writeLocal('group:'+hid,v);setPicked(new Set())
             show(ascending,filter,chapterBatch,query,v)
-          }}><option value="">全部來源</option>{groups.map(name=><option key={name} value={name}>{name}</option>)}</GlassSelect>}
+          }}><option value="">全部翻譯組</option>{groups.map(name=><option key={name} value={name}>{name}</option>)}</GlassSelect>}
           <form className="filter" onSubmit={e=>{e.preventDefault();if(queryNumber&&!loading&&!waiting)void fetchBook({number:queryNumber})}}><Search/><input type="search" placeholder="話數或標題" value={query} aria-label="搜尋章節" onChange={e=>{setQuery(e.target.value);show(ascending,filter,showCount,e.target.value)}}/></form>
           <button className="quiet sort" aria-label="章節排序" aria-pressed={ascending} onClick={sort}><ArrowDownUp/>{ascending?'最早':'最新'}</button>
         </div>
       </div>
       {error&&(restricted||!retry?.more) && importer}
       <Fold open={selecting}><div className="selection-line"><button className="quiet" onClick={()=>setPicked(new Set(matching.filter(c=>!isBusy(c)&&!translatedChapter(c)&&primaryIds.has(c.id)).map(c=>c.id)))}>選取符合條件的未譯章節</button><button className="quiet" onClick={()=>setPicked(new Set())}>清除</button></div></Fold>
-      {fetchNumber && <button className="more" disabled={loading} onClick={()=>void fetchBook({number:queryNumber})}>{loading?'搜尋中…':'在 Comix 搜尋第 '+queryNumber+' 話'}</button>}
+      {fetchNumber && <button className="more" disabled={loading} onClick={()=>void fetchBook({number:queryNumber})}>{loading?'搜尋中…':'在 '+catalogue.name+' 搜尋第 '+queryNumber+' 話'}</button>}
       {!listed.length&&!fetchNumber&&!loading&&!error&&!nextPage && <div className="empty"><p>{!chapters.length?'目前未有章節。':'沒有符合條件的章節。'}</p></div>}
       <div className="chapter-list">{listed.map(c=><button className="chapter" key={c.id} aria-pressed={selecting?picked.has(c.id):undefined} disabled={selecting&&isBusy(c)} onClick={()=>selecting?toggle(c):read(c.id)}>
         {selecting && <span className="check">{picked.has(c.id)&&<Check/>}</span>}
@@ -296,7 +299,7 @@ export function BookView({ android, hid, preview, go, route, status, jobs, refre
         {loading?'載入目錄中…':'載入更多章節'}
       </button>}
       {!!barCount && <div ref={bar} inert={!showBar} className="selection-bar"><span>已選 {barCount} 話</span><button className="primary" aria-label="翻譯所選章節" onClick={()=>setBatch({whole:false,ids:chosen.map(c=>c.id)})}>翻譯<span>所選章節</span></button><IconButton label="取消選擇" onClick={()=>{setSelecting(false);setPicked(new Set())}}><X/></IconButton></div>}
-      {batch&&status?.premium.allowed&&<TranslationDialog title={batch.whole?(group?'翻譯此來源':'翻譯全套'):'翻譯所選章節'} name={info?.title??s.title}
+      {batch&&status?.premium.allowed&&<TranslationDialog title={batch.whole?(group?'翻譯此版本':'翻譯全套'):'翻譯所選章節'} name={info?.title??s.title}
         chapters={batch.whole?book.chapters:chapters.filter(c=>batch.ids.includes(c.id))} book={book} whole={batch.whole} group={group}
         read={c=>{writeLocal('translated',true);if(c.group)writeLocal('group:'+hid,c.group);go({...route,read:c.id,imagePage:undefined})}}
         openImages={id=>go({...route,read:id,imagePage:1})}
