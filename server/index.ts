@@ -69,8 +69,9 @@ const batch = new GptBatch(store,config.dataDir,{
     }
     return book.chapters
   },
-},imageJobs)
-const corrections=new ReaderCorrections(store,config.dataDir,premium,imageJobs,batch,(id,n)=>media.original(id,n))
+},imageJobs,undefined,undefined,undefined,comix)
+const corrections=new ReaderCorrections(store,config.dataDir,premium,imageJobs,batch,
+  (id,n)=>media.original(id,n),undefined,undefined,undefined,comix)
 const isPremiumAdmin = (request: Request) => config.authMode === 'proxy' && request.headers['x-aulama-role']==='super_admin' && canUsePremium(request.headers, config.trustedHeader, config.trustedValue)
 
 app.disable('x-powered-by')

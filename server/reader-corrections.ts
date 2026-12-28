@@ -6,7 +6,7 @@ import { identity, type ImageJobs } from './image-jobs.js'
 import { editImage, InvalidEdit, imageModel, imageSettings, translationModel, type DialogueModel } from './image-api.js'
 import { cachedOriginalPath, PremiumInputError, type PremiumStore } from './premium.js'
 import { inlineLettering } from './inline-lettering.js'
-import type { GptBatch } from './gpt-batch.js'
+import type { GptBatch, ReaderBinding } from './gpt-batch.js'
 import { sceneContext } from './gpt-direct.js'
 import { writtenChinese, hasDialect } from './gpt-continuity.js'
 import { inputImage, vision } from './gpt-story.js'
@@ -42,8 +42,9 @@ export class ReaderCorrections {
 
   constructor(private store:Store,private root:string,private sheets:PremiumStore,private images:ImageJobs,
     private batch:GptBatch,private original:(chapter:number,n:number)=>Promise<Buffer>,
-    private settings=imageSettings(),private edit=editImage,private review=inspect){
+    private settings=imageSettings(),private edit=editImage,private review=inspect,private binding?:ReaderBinding){
     store.db.exec("CREATE TABLE IF NOT EXISTS reader_corrections(id TEXT PRIMARY KEY,chapter INTEGER NOT NULL,position INTEGER NOT NULL,version TEXT NOT NULL,instruction TEXT NOT NULL,model TEXT NOT NULL,reservation INTEGER NOT NULL)")
+    store.db.exec('CREATE TABLE IF NOT EXISTS reader_correction_owners(id TEXT PRIMARY KEY REFERENCES reader_corrections(id) ON DELETE CASCADE,account_id TEXT NOT NULL)')
     // ImageJobs marks interrupted paid calls failed. Only genuinely unsent work resumes.
     store.db.exec("DELETE FROM reader_corrections WHERE NOT EXISTS(SELECT 1 FROM premium_edits e WHERE e.id=reader_corrections.id AND e.status='queued')")
     this.start()
@@ -82,6 +83,8 @@ export class ReaderCorrections {
         const reservation=Number(db.prepare('INSERT INTO gpt_requests(job_id,model,budget_until) VALUES (?,?,?)').run(id,model,cfg.until).lastInsertRowid)
         db.prepare('INSERT INTO reader_corrections VALUES(?,?,?,?,?,?,?)')
           .run(id,chapter,position,version,feedback.trim(),model,reservation)
+        if(this.binding)db.prepare('INSERT INTO reader_correction_owners(id,account_id) VALUES(?,?)')
+          .run(id,this.binding.current()??'')
         tasks.push({id,position})
       }
       db.exec('COMMIT')
@@ -95,7 +98,9 @@ export class ReaderCorrections {
     const next=()=>this.store.db.prepare("SELECT r.* FROM reader_corrections r JOIN premium_edits e ON e.id=r.id WHERE e.status='queued' ORDER BY e.rowid LIMIT 1").get() as unknown as Task|undefined
     const task=next()
     if(!task)return
-    this.working=this.run(task).finally(()=>{this.working=undefined;this.start()})
+    const owner=this.store.db.prepare('SELECT account_id FROM reader_correction_owners WHERE id=?').get(task.id)
+    const work=this.binding?this.binding.run(String(owner?.account_id??''),()=>this.run(task)):this.run(task)
+    this.working=work.finally(()=>{this.working=undefined;this.start()})
   }
 
   private current(t:Task){

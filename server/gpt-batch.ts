@@ -90,6 +90,7 @@ function verifyCuts(pages:DirectPage[],rows:Lettering[],sources:Map<number,strin
 type Context={job:Job;hid:string;number:number;terms:[string,string][];sources:Map<number,string>;warnings:Set<number>;
   revision?:{pages:Map<number,Saved>;scripts:Map<number,Lettering>}}
 type BatchLimits={chapters:number;requests:number;stepMs?:number}
+export type ReaderBinding={current:()=>string|undefined;run:<T>(id:string,fn:()=>T)=>T}
 export function batchLimits(env:NodeJS.ProcessEnv=process.env):BatchLimits{
   const bounded=(raw:string|undefined,fallback:number,max:number)=>{
     const n=Number(raw)
@@ -117,7 +118,8 @@ export class GptBatch {
   private readerPhase=new Map<string,'waiting_source'|'loading_source'>()
   private next:(()=>void)[]=[]
   constructor(private store:Store,private root:string,private source:PageSource,private images:ImageJobs,
-    private settings=imageSettings(),private model=providers,private limits:BatchLimits=batchLimits()) {
+    private settings=imageSettings(),private model=providers,private limits:BatchLimits=batchLimits(),
+    private binding?:ReaderBinding) {
     this.slots=limits.requests
     this.parallel=Math.min(limits.chapters,2)
     store.db.exec(`
@@ -129,6 +131,9 @@ export class GptBatch {
         created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
       CREATE UNIQUE INDEX IF NOT EXISTS one_gpt_job ON gpt_jobs(chapter_id) WHERE status IN ('queued','running');
+      CREATE TABLE IF NOT EXISTS gpt_job_owners(
+        job_id TEXT PRIMARY KEY REFERENCES gpt_jobs(id) ON DELETE CASCADE,account_id TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS gpt_pages(
         chapter_id INTEGER NOT NULL,position INTEGER NOT NULL,source TEXT NOT NULL,file TEXT NOT NULL,
         notes TEXT NOT NULL,job_id TEXT NOT NULL,PRIMARY KEY(chapter_id,position)
@@ -330,6 +335,7 @@ export class GptBatch {
     this.store.db.exec('BEGIN IMMEDIATE')
     try{
       for(const j of fresh)insert.run(j.id,j.chapter_id,j.retranslate,j.total_pages,j.created_at,j.dialogue_model)
+      this.rememberReader(fresh)
       this.store.db.exec('COMMIT')
     }catch(e){this.store.db.exec('ROLLBACK');throw e}
     fresh.sort((a,b)=>this.store.getChapter(a.chapter_id)!.number-this.store.getChapter(b.chapter_id)!.number)
@@ -351,6 +357,7 @@ export class GptBatch {
     this.store.db.exec('BEGIN IMMEDIATE')
     try{
       j.status='queued';j.target_page=position;j.attempts=j.retry_at=0;j.error=''
+      this.rememberReader([j])
       this.store.db.prepare('DELETE FROM gpt_problems WHERE job_id=? AND position=?').run(id,position)
       this.update(j)
       this.store.db.exec('COMMIT')
@@ -367,6 +374,21 @@ export class GptBatch {
   }
   private notify(job:Job){
     for(const notify of this.listeners)notify(job.id)
+  }
+  // Only newly accepted work (including an authorised page retry) binds a
+  // reader. Joined jobs keep their submitter. Public job rows never contain it.
+  private rememberReader(jobs:Job[]){
+    if(!this.binding||!jobs.length)return
+    const account=this.binding.current()??''
+    const save=this.store.db.prepare('INSERT OR REPLACE INTO gpt_job_owners(job_id,account_id) VALUES(?,?)')
+    for(const job of jobs)save.run(job.id,account)
+  }
+  private runWithReader(job:Job){
+    if(!this.binding)return this.run(job)
+    // A timer or the previous job's finally can start work for another user.
+    // Legacy jobs must not inherit that user's Mac connection.
+    const owner=this.store.db.prepare('SELECT account_id FROM gpt_job_owners WHERE job_id=?').get(job.id)
+    return this.binding.run(String(owner?.account_id??''),()=>this.run(job))
   }
   private start(){
     if(this.closed)return
@@ -395,7 +417,7 @@ export class GptBatch {
       const index=this.waiting.findIndex(j=>j.retry_at<=Date.now())
       if(index<0){this.start();break}
       const [j]=this.waiting.splice(index,1)
-      const work=this.run(j).finally(()=>{
+      const work=this.runWithReader(j).finally(()=>{
         this.active.delete(j.id);this.cancelled.delete(j.id)
         if(j.status==='queued'&&!this.closed)this.waiting.unshift(j)
         this.start()
@@ -955,8 +977,8 @@ export class GptBatch {
       try{return await read()}catch(error){
         const pause=sourcePause(error)
         if(!pause)throw error
-        // Stop queued readers before handing the shared connection to the next one.
-        this.pauseUntil=Math.max(this.pauseUntil,Date.now()+Math.max(5000,pause.delay))
+        // A single Mac reconnect does not stall other accounts' readers.
+        if(pause.shared)this.pauseUntil=Math.max(this.pauseUntil,Date.now()+Math.max(5000,pause.delay))
         throw pause
       }
     }).finally(()=>{

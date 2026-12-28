@@ -48,6 +48,7 @@ export class MacRelay implements ComicSource {
   private readonly previews=new Map<string,SourceSeries>()
   constructor(private source:ComicSource,private store:Store,private known:(hid:string)=>SourceSeries|undefined){}
   run<T>(id:string,fn:()=>T){return this.account.run(id,fn)}
+  current(){return this.account.getStore()}
   connected(){return this.links.has(this.account.getStore()??'')}
   private disconnect(id:string,link:Link){
     if(this.links.get(id)!==link)return
