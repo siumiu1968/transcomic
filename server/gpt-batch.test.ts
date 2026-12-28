@@ -15,7 +15,7 @@ import { changedMargins, repairBox, mergeRepair, type PageReport } from './gpt-r
 import { editImage, InvalidEdit, ImageContentDeclined, imageModel, imageSettings } from './image-api.js'
 import { ImageJobs } from './image-jobs.js'
 import { PremiumStore } from './premium.js'
-import { addSeams, alignSeam, clippedDialogue, inspectSeam } from './strip-seam.js'
+import { addSeams, alignSeam, clippedDialogue, inspectSeam, repeatedMargin } from './strip-seam.js'
 import { pagePixels } from './balloons.js'
 
 const source=(n:number)=>({url:'https://example.org/'+n+'.webp',width:680,height:920})
@@ -322,6 +322,75 @@ test('a cut word is moved intact to one side, without changing page geometry or 
   }
 })
 
+test('a balloon outline and irregular hatching across an edge cannot lock unrelated dialogue',async()=>{
+  const strokes=[40,48,55,63,75,85,98,109,114].map(x=>
+    `<path d="M${x-15} 711L${x+15} 889" stroke="black" stroke-width="3"/>`)
+  const [a,b]=await cutWord(1,`<rect width="400" height="1600" fill="white"/>
+    <ellipse cx="245" cy="867" rx="110" ry="109" fill="white" stroke="black" stroke-width="3"/>
+    <text x="245" y="868" text-anchor="middle" font-size="20">WAIT!</text>${strokes.join('')}`)
+  assert.equal(await inspectSeam(a,b),undefined)
+})
+
+test('a paragraph split between lines can move within its own lobe, preserving the other speech and border',async()=>{
+  const [a,b]=await cutWord(1,`<rect width="400" height="1600" fill="#8ca"/>
+    <ellipse cx="238" cy="650" rx="82" ry="74" fill="black"/>
+    <ellipse cx="200" cy="795" rx="106" ry="104" fill="black"/>
+    <ellipse cx="238" cy="650" rx="78" ry="70" fill="white"/>
+    <ellipse cx="200" cy="795" rx="102" ry="100" fill="white"/>
+    <g text-anchor="middle" font-size="16">
+      <text x="238" y="660">HELLO</text>
+      <text x="200" y="758">HERE IS</text>
+      <text x="200" y="785">OUR NEW</text>
+      <text x="200" y="813">HOME</text>
+    </g>`)
+  const seam=await inspectSeam(a,b)
+  assert.ok(seam?.target?.linked)
+  assert.equal(seam.ref.cut,undefined)
+  const original=await pagePixels(a.image)
+  assert.ok(await alignSeam(a,b,seam))
+  const moved=await pagePixels(a.image)
+  assert.ok(moved.subarray(0,725*400*4).equals(original.subarray(0,725*400*4)))
+  assert.equal(seam.ref.owner,1)
+  for(const p of [a,b])assert.equal(await clippedDialogue({...p,seams:[seam.ref]},p.image),false)
+})
+
+test('a clipped white margin credit needs a matching earlier local imprint and explicit decoration on retry',async t=>{
+  const margin=`<rect width="400" height="1600" fill="#1f2f3f"/>
+    <rect y="756" width="112" height="88" fill="#de5906"/>
+    <path d="${glyphs}" transform="translate(-96 200) scale(.75)" stroke="white" stroke-width="4" fill="none"/>`
+  const [a,b]=await cutWord(2,margin)
+  const seam=await inspectSeam(a,b)
+  assert.ok(seam?.ref.inverse)
+  const [other]=await cutWord(1,`<g transform="translate(0 -450)">${margin}</g>`)
+  assert.equal(await repeatedMargin(seam,a.width,async n=>n===1?other:undefined),true)
+  const [different]=await cutWord(1,`<g transform="translate(0 -450)">${margin.replace('stroke="white"','stroke="none"')}</g>`)
+  assert.equal(await repeatedMargin(seam,a.width,async()=>different),false)
+  const {batch,store,dir,model,sourcePages,log}=await setup(t)
+  const pages=[other,a,b]
+  sourcePages.original=async(_,n)=>pages[n-1].image
+  store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+  for(const p of pages){
+    writeFileSync(path.join(dir,p.position+'.png'),p.image)
+    store.db.prepare('UPDATE pages SET original_path=? WHERE chapter_id=101 AND position=?').run(p.position+'.png',p.position)
+  }
+  let pass=0
+  const translate:typeof translatePanels=async panels=>{
+    if(pass)assert.deepEqual(panels.map(p=>p.position),[3])
+    return {...usage,pages:panels.map(p=>({position:p.position,lines:[],effects:[],
+      kind:p.position===3&&!pass?'unclear':'art',previousCut:pass===1?'unreadable':'decoration',nextCut:'decoration'}))}
+  }
+  Object.assign(model,{translate})
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle()
+  assert.equal(job.status,'review')
+  for(pass=1;pass<=2;pass++){
+    batch.retryPage(job.id,3)
+    await batch.idle()
+    assert.equal(batch.pages(101,store.listPages(101)).size,pass===1?2:3)
+  }
+  assert.equal(log.edits+log.proof,0)
+})
+
 test('unrelated short strokes on opposite sides do not request extra vision context',async()=>{
   const [a,b]=await cutWord()
   for(const p of [a,b]){
@@ -427,6 +496,50 @@ test('a manual neighbor is reference only, never a candidate for rearranging the
   assert.equal(images.pageUrls(101,store.listPages(101)).get(1),'/trusted/manual')
 })
 
+test('a requested retry can recover an unlinked cut only from two untouched dialogue failures',async t=>{
+  for(const guard of ['none','draft','uncertain','manual']){
+    const {batch,store,dir,sourcePages,model,images,log,blank}=await setup(t,{decline:1})
+    const strips=await cutWord(1)
+    store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+    for(const p of strips){
+      writeFileSync(path.join(dir,p.position+'.png'),p.image)
+      store.db.prepare('UPDATE pages SET original_path=? WHERE chapter_id=101 AND position=?').run(p.position+'.png',p.position)
+    }
+    sourcePages.original=async(_,n)=>strips[n-1]?.image??blank
+    const requested:number[][]=[]
+    let retry=false
+    const translate:typeof translatePanels=async pages=>{
+      if(retry)requested.push(pages.map(p=>p.position))
+      return {...usage,pages:pages.map(p=>!retry||guard!=='none'?
+        {position:p.position,kind:'unclear',lines:[],effects:[]}:
+        {position:p.position,kind:p.position===2?'letter':'art',lines:p.position===2?['上方・船長，出發吧！']:[],effects:[]})}
+    }
+    Object.assign(model,{translate})
+    const [job]=batch.enqueue([101]).jobs
+    await batch.idle()
+    assert.equal(job.status,'review')
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM gpt_scripts').get()?.n,0)
+    if(guard==='uncertain')store.db.prepare("UPDATE gpt_problems SET reason='服務中斷，請核對後再試。' WHERE position=1").run()
+    if(guard==='draft')store.db.prepare("INSERT INTO gpt_drafts(chapter_id,position,source,job_id) VALUES(101,1,'lost',?)").run(job.id)
+    if(guard==='manual')images.pageUrls=()=>new Map([[1,'/trusted/manual']])
+    if(guard==='none')sourcePages.original=async()=>{throw Error('retry must use only the checked local originals')}
+    retry=true
+    batch.retryPage(job.id,2)
+    await batch.idle()
+    if(guard==='none'){
+      assert.deepEqual(requested,[[1,2]])
+      assert.equal(log.edits,1)
+      assert.equal(log.proof,1)
+      assert.equal(batch.pages(101,store.listPages(101)).size,3)
+    }else{
+      assert.deepEqual(requested.flat(),[2,2])
+      assert.equal(log.edits+log.proof,0)
+      assert.equal(batch.pages(101,store.listPages(101)).size,1)
+    }
+    for(const p of strips)assert.ok(readFileSync(path.join(dir,p.position+'.png')).equals(p.image))
+  }
+})
+
 async function cutCaption(t:TestContext) {
   const data=await setup(t)
   const {store,sourcePages,blank}=data
@@ -470,6 +583,33 @@ test('an unresolved cut cannot silently pass as two art pages, while decorative 
       assert.deepEqual(groups,[[1,2],[1,2]])
       assert.equal(batch.pages(101,store.listPages(101)).size,3)
       assert.equal(batch.recent(new Map([[job.id,true]]))[0].problems.length,0)
+    }
+  }
+})
+
+test('an explicit seam with both halves supplied can use a single read but contradictory owners still fail',async t=>{
+  for(const conflict of [false,true]){
+    const {batch,store,model,log}=await cutCaption(t)
+    const groups:number[][]=[]
+    const translate:typeof translatePanels=async(pages,ctx,key)=>translatePanels(pages,ctx,key,async()=>{
+      groups.push(pages.map(p=>p.position))
+      const result={pages:pages.map(({position:n})=>({
+        position:n,kind:n===1||conflict?'letter':'art',effects:[],decisions:[],seam:n===1?'next':'previous',
+        lines:n===1?['上方・稍等一下。','下緣・船長，出發吧！']:conflict?['上緣・船長，出發吧！']:[],
+        previousCut:n===1?'none':conflict?'owner':'continuation',nextCut:n===1?'owner':'none',
+      }))}
+      return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(result)}]}]})
+    })
+    Object.assign(model,{translate})
+    model.edit=async()=>{log.edits++;throw new ImageContentDeclined()}
+    const [job]=batch.enqueue([101]).jobs
+    await batch.idle()
+    assert.deepEqual(groups,[[1,2]])
+    assert.equal(log.proof,1)
+    assert.equal(log.edits,conflict?0:1)
+    if(conflict){
+      assert.equal(job.status,'review')
+      assert.equal(batch.pages(101,store.listPages(101)).size,1)
     }
   }
 })

@@ -3,11 +3,11 @@ import { balloons, sideRoom } from './balloons.js'
 import { inputImage } from './gpt-story.js'
 import type { DirectPage } from './gpt-direct.js'
 
-export type Seam={upper:number;lower:number;image:Buffer;owner?:number;aligned?:boolean;fixed?:boolean;room?:{x:number;width:number};cut?:number[];clean?:boolean;inverse?:boolean}
+export type Seam={upper:number;lower:number;image:Buffer;owner?:number;aligned?:boolean;fixed?:boolean;room?:{x:number;width:number};cut?:number[];clean?:boolean;inverse?:boolean;repeated?:boolean}
 export const seamInstructions='joinedEdge identifies a possible cut between strips. Any accompanying close-up is context only, never another page. When aligned=true, all original lettering is already on owner within its original balloon. Leave its opposite empty half blank. When fixed=true, a neighboring translation is protected. Never transfer dialogue to or from that strip. Use the close-up to read clipped words and mark unclear if placement cannot be resolved. Otherwise translate a split balloon once on owner, or the strip with more lettering (upper on ties). Do not combine separate balloons. Ignore decorative sounds.'
 export function addSeams(content:Record<string,unknown>[],pages:DirectPage[]){
-  for(const {image,upper,lower,owner,aligned,fixed,cut,clean,inverse} of new Set(pages.flatMap(p=>p.seams??[]))){
-    content.push({type:'input_text',text:JSON.stringify({joinedEdge:{upper,lower,owner,aligned,fixed,cut:!!cut&&!aligned||undefined,clean,inverse}})})
+  for(const {image,upper,lower,owner,aligned,fixed,cut,clean,inverse,repeated} of new Set(pages.flatMap(p=>p.seams??[]))){
+    content.push({type:'input_text',text:JSON.stringify({joinedEdge:{upper,lower,owner,aligned,fixed,cut:!!cut&&!aligned||undefined,clean,inverse,repeated}})})
     // No extra vision tokens when all the source letters are already on the
     // owner strip. Send a single reference only for an unresolved cut.
     if(!aligned)content.push(inputImage(image))
@@ -17,18 +17,19 @@ export function addSeams(content:Record<string,unknown>[],pages:DirectPage[]){
 // White captions can be surrounded by dark ink even on a bright picture.
 // Follow connected letter shapes across the cut, never the dark gaps or
 // shadows between them. The result is evidence for review, not an erase mask.
-export function inverseStrokes(data:Buffer,w:number,cut:number){
+function letteringStrokes(data:Buffer,w:number,cut:number,inverse:boolean){
   const h=data.length/(w*4),radius=Math.round(w*.105)
   if(cut<=0||cut>=h)return []
   const start=Math.max(0,cut-radius),end=Math.min(h,cut+radius)
-  const lit=(p:number)=>{
+  const ink=(p:number)=>{
     const i=p*4
-    return data[i+3]===255&&Math.min(data[i],data[i+1],data[i+2])>190&&data[i]+data[i+1]+data[i+2]>652
+    const tone=data[i]+data[i+1]+data[i+2]
+    return data[i+3]===255&&(inverse?Math.min(data[i],data[i+1],data[i+2])>190&&tone>652:tone<492)
   }
   const seeds:number[]=[]
   for(let x=1;x<w-1;x++){
     const p=cut*w+x
-    if(lit(p)&&lit(p-w)&&!lit(p-1))seeds.push(p)
+    if(ink(p)&&ink(p-w)&&!ink(p-1))seeds.push(p)
   }
   if(seeds.length<4)return []
   const seen=new Uint16Array((end-start)*w),queue=new Int32Array(seen.length)
@@ -40,7 +41,7 @@ export function inverseStrokes(data:Buffer,w:number,cut:number){
     seen[seed-start*w]=id;queue[0]=seed
     const visit=(n:number)=>{
       const j=n-start*w
-      if(j<0||j>=seen.length||seen[j]||!lit(n))return
+      if(j<0||j>=seen.length||seen[j]||!ink(n))return
       seen[j]=id;queue[count++]=n
     }
     for(let i=0;i<count;i++){
@@ -54,7 +55,7 @@ export function inverseStrokes(data:Buffer,w:number,cut:number){
     if(!left||right===w-1||top===start||bottom===end-1||
        height<Math.max(7,w*.013)||height>w*.091||width<height*.17||width>height*1.4||
        count<height*width*.17||count>height*width*.79)continue
-    // A pale island inside an outlined letter (e.g. D) is not another glyph.
+    // An island inside an outlined letter (e.g. D) is not another glyph.
     const last=letters.at(-1)
     if(last&&left<last.right&&top>last.top&&bottom<last.bottom)continue
     const marks:number[]=[]
@@ -68,17 +69,23 @@ export function inverseStrokes(data:Buffer,w:number,cut:number){
     if(marks.length)letters.push({x:left,right,top,bottom,area:count,marks})
   }
   const strokes:number[]=[]
-  for(let i=3;i<letters.length;i++){
-    const group=letters.slice(i-3,i+1)
+  // A row of pen strokes alone also describes hair, speed lines and folds.
+  // Outside a verified balloon require neighboring bounded glyphs on a
+  // common baseline. Dark text has already passed the paper/spacing scan.
+  const needed=inverse?4:2
+  for(let i=needed-1;i<letters.length;i++){
+    const group=letters.slice(i-needed+1,i+1)
     const height=group[0].bottom-group[0].top+1
-    if(group.some((g,j)=>Math.abs(g.top-group[0].top)>height*.19||Math.abs(g.bottom-group[0].bottom)>height*.19||
+    const tolerance=height*(inverse?.19:.42)
+    if(group.some((g,j)=>Math.abs(g.top-group[0].top)>tolerance||Math.abs(g.bottom-group[0].bottom)>tolerance||
       j&&g.x-group[j-1].x>height*1.75))continue
     const area=group.map(g=>g.area)
-    if(Math.max(...area)<Math.min(...area)*1.12)continue
+    if(inverse&&Math.max(...area)<Math.min(...area)*1.12)continue
     for(const g of group)strokes.push(...g.marks)
   }
   return [...new Set(strokes)]
 }
+export const inverseStrokes=(data:Buffer,w:number,cut:number)=>letteringStrokes(data,w,cut,true)
 
 // Look for several thin strokes continuing through the actual cut, separated
 // by light paper. Isolated outlines or a nearby line alone are insufficient.
@@ -145,10 +152,13 @@ export async function inspectSeam(a:DirectPage,b:DirectPage){
   const data=Buffer.concat(await Promise.all([strip(a,depth,true),strip(b,depth,false)]))
   const light=inverseStrokes(data,w,depth)
   if(!light.length&&!edgeText(data,w,depth))return
-  const targets=light.length?[]:balloons(data,w,depth*2).filter(({ink,linked})=>linked===undefined&&ink.y+2<depth&&ink.y+ink.height-2>depth)
+  const found=light.length?[]:balloons(data,w,depth*2)
+  // The paper may be shared through a narrow neck. Only the paragraph
+  // actually spanning the cut may move, within its own verified clear room.
+  const targets=found.filter(({ink})=>ink.y+2<depth&&ink.y+ink.height-2>depth)
   const target=targets.length===1?targets[0]:undefined
-  const top=cutStrokes(data,w,depth-1),bottom=cutStrokes(data,w,depth)
-  const cut=top.filter(x=>bottom.some(z=>Math.abs(x-z)<=2))
+  const cut=light.length?[]:letteringStrokes(data,w,depth,false)
+  if(!light.length&&!target&&cut.length<4)return
   // The narrow gaps in a regular row of bright dots or ornaments can also
   // resemble dark ink. Ignore exact repeats outside a confirmed balloon.
   if(!light.length&&!target&&cut.length>=6&&cut.every((x,i)=>!i||x-cut[i-1]===cut[1]-cut[0]))return
@@ -167,6 +177,46 @@ export async function inspectSeam(a:DirectPage,b:DirectPage){
   return {ref,target,data,depth}
 }
 
+// A repeated publisher mark may be cut across two different render batches.
+// Compare only white strokes and their coloured backing on a narrow margin
+// of earlier cached pages. Never infer decoration from the position alone.
+export async function repeatedMargin(seam:NonNullable<Awaited<ReturnType<typeof inspectSeam>>>,w:number,
+  cached:(position:number)=>Promise<DirectPage|undefined>){
+  const {ref,data,depth}=seam
+  if(!ref.inverse||!ref.cut)return false
+  const width=Math.ceil(w/4),radius=Math.round(w*.05),step=Math.max(1,Math.round(w*.006))
+  const left=ref.cut.every(x=>x<width)?0:w-width
+  if(ref.cut.some(x=>x<left))return false
+  const samples:number[]=[]
+  let total=0,lit=0
+  for(let y=-radius;y<=radius;y+=step)for(let x=left;x<left+width;x+=step){
+    const i=((depth+y)*w+x)*4
+    const low=Math.min(data[i],data[i+1],data[i+2]),high=Math.max(data[i],data[i+1],data[i+2])
+    total++
+    if(low>196)lit++
+    else if(high-low<=112||high<=176)continue
+    samples.push(i)
+  }
+  if(lit<total*.12||samples.length-lit<total*.22)return false
+  const misses=Math.floor(samples.length*.10)
+  for(let n=ref.upper-1;n>=Math.max(1,ref.upper-4);n--){
+    const p=await cached(n)
+    if(!p||p.width!==w||p.blank||p.height>4*w)continue
+    const other=await strip(p,p.height,false).catch(()=>undefined)
+    if(!other)continue
+    for(let y=radius;y<p.height-radius;y++){
+      const offset=(y-depth)*w*4
+      let errors=0
+      for(const i of samples){
+        const j=i+offset
+        if(Math.abs(data[i]-other[j])+Math.abs(data[i+1]-other[j+1])+Math.abs(data[i+2]-other[j+2])>=102&&++errors>misses)break
+      }
+      if(errors<=misses)return true
+    }
+  }
+  return false
+}
+
 // Move original glyphs as one unit, never an individual letter. Only modify
 // in-memory working copies, after BOTH sides were verified as new work.
 export async function alignSeam(a:DirectPage,b:DirectPage,seam:NonNullable<Awaited<ReturnType<typeof inspectSeam>>>){
@@ -174,6 +224,7 @@ export async function alignSeam(a:DirectPage,b:DirectPage,seam:NonNullable<Await
   if(!target||a.position!==seam.ref.upper||b.position!==seam.ref.lower)return false
   const room=sideRoom(target,depth),w=a.width
   const {ink}=target
+  if(target.linked!==undefined&&target.rows.length<2)return false
   if(target.rows.length===1){
     // A single cut word must have continuing strokes in the same columns
     // on both strips. Avoid bringing unrelated edge marks together.
