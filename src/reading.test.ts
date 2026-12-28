@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { androidTapStep, captureAnchor, downloadWindow, observeStrip, pinchPoints, pinchScale, readerBudget, readingWindow, restoreAnchor, translatedPage } from './reading.ts'
+import { androidTapStep, captureAnchor, downloadWindow, observeStrip, pinchPoints, pinchScale, readerBudget, readingWindow, restoreAnchor, translatedPage, type PageResult } from './reading.ts'
 import type { ReaderPage } from './types'
 
 test('Android strips advance vertically, regardless of horizontal reading order',()=>{
@@ -181,21 +181,57 @@ test('slow connections limit outstanding downloads and data saver keeps only wha
   }
 })
 
-test('cold pages wait for the viewport, share one source slot and do not block saved translations',()=>{
-  const pages=chapter()
+function coldChapter(){
+  const pages=chapter(20)
   for(const p of pages)p.originalUrl='/transcomic/api/source-image?chapterId=42&position='+p.position
+  return pages
+}
+
+test('cold strips fill a bounded window even with a slow visible and a slow offscreen page',()=>{
+  const pages=coldChapter()
+  const status=new Map<string,PageResult>()
+  const mounted=(fast=false)=>downloadWindow(pages,'long',0,new Set([0]),status,false,1,readerBudget(undefined,fast)).mounted
+  assert.deepEqual(mounted(),new Set([0,1,2]))
+  assert.deepEqual(mounted(true),new Set([0,1,2,3]))
+  for(let i=2;i<8;i++){
+    status.set(pages[i].originalUrl,i===2?'transient':true)
+    const count=Math.min(6,i+2)
+    assert.deepEqual(mounted(),new Set(Array.from({length:count},(_,k)=>k)))
+  }
+  assert.deepEqual(mounted(true),new Set([0,1,2,3,4,5,6,7,8]))
+  const back=downloadWindow(pages,'long',8,new Set([8]),status,false,-1,readerBudget())
+  assert.deepEqual(back.mounted,new Set([3,4,5,6,7,8]))
+})
+
+test('a source pause freezes speculative source reads without hiding saved translations or visible pages',()=>{
+  const pages=coldChapter()
   pages[2].premiumUrl='/transcomic/api/premium/42/3?v=2'
   const status=new Map<string,boolean>()
   const mounted=(translated=false)=>downloadWindow(pages,'long',0,new Set([0]),status,translated,1,budget).mounted
-  assert.deepEqual(mounted(),new Set([0]))
-  status.set(pages[0].originalUrl,true)
-  assert.deepEqual(mounted(),new Set([0,1]))
-  assert.deepEqual(mounted(true),new Set([0,1,2]))
   status.set(pages[1].originalUrl,false)
   assert.deepEqual(mounted(),new Set([0,1]))
+  assert.deepEqual(mounted(true),new Set([0,1,2]))
   status.set(pages[1].originalUrl,true)
-  assert.deepEqual(mounted(),new Set([0,1,2]))
-  assert.deepEqual(mounted(true),new Set([0,1,2,3]))
+  assert.deepEqual(mounted(),new Set([0,1,2,3]))
+  status.set(pages[0].originalUrl,false)
+  assert.deepEqual(mounted(),new Set([0,1]))
+})
+
+test('cold reads on 3G wait for the viewport and paged mode queues only one source at a time',()=>{
+  const pages=coldChapter()
+  const status=new Map<string,PageResult>()
+  const slow=()=>downloadWindow(pages,'long',0,new Set([0]),status,false,1,readerBudget({effectiveType:'3g'},true)).mounted
+  const paged=()=>downloadWindow(pages,'double',0,new Set(),status,false,1,readerBudget()).mounted
+  assert.deepEqual(slow(),new Set([0]))
+  assert.deepEqual(paged(),new Set([0]))
+  status.set(pages[0].originalUrl,true)
+  assert.deepEqual(slow(),new Set([0,1]))
+  assert.deepEqual(paged(),new Set([0,1]))
+  status.set(pages[1].originalUrl,'transient')
+  assert.deepEqual(downloadWindow(pages,'single',1,new Set(),status,false,1,readerBudget()).mounted,new Set([1]))
+  status.set(pages[1].originalUrl,true)
+  assert.deepEqual(slow(),new Set([0,1,2]))
+  assert.deepEqual(paged(),new Set([0,1,2]))
 })
 
 test('paged mode waits for the current spread and loads only the next spread, never splitting wide art',()=>{

@@ -82,17 +82,19 @@ export type ReaderNetwork={saveData?:boolean;effectiveType?:string;downlink?:num
 export function readerBudget(network?:ReaderNetwork,fast=false){
   if(network?.saveData||/2g/.test(network?.effectiveType??''))return {ahead:0,parallel:0}
   if(network?.effectiveType==='3g'||(network?.downlink??Infinity)<2)return {ahead:2,parallel:1}
-  return {ahead:fast?5:3,parallel:fast?3:2}
+  return {ahead:fast?8:5,parallel:fast?3:2}
 }
 
 export function pageUrl(page:ReaderPage,translated:boolean){
   return translated&&page.premiumUrl||page.originalUrl
 }
 
+// A failed transport frees a slot. A refusal or Retry-After pauses the source.
+export type PageResult=boolean|'transient'
+
 // Retain decoded neighbours, but only start a few new requests at a time.
-// A cold chapter shares one source reader, so never queue a long run there.
 export function downloadWindow(pages:ReaderPage[],layout:'long'|'single'|'double',current:number,
-  viewport:Set<number>,status:Map<string,boolean>,translated:boolean,direction:number,budget:ReturnType<typeof readerBudget>){
+  viewport:Set<number>,status:ReadonlyMap<string,PageResult>,translated:boolean,direction:number,budget:ReturnType<typeof readerBudget>){
   const spread=readingWindow(pages,current,layout==='double')
   const visible=new Set<number>()
   if(layout==='long')for(const index of viewport){
@@ -103,17 +105,20 @@ export function downloadWindow(pages:ReaderPage[],layout:'long'|'single'|'double
   if(!budget.ahead||!pages.length)return {visible,mounted}
   const url=(i:number)=>pageUrl(pages[i],translated)
   const pending=[...visible].some(i=>!status.has(url(i)))
-  const cold=(i:number)=>url(i).includes('/source-image?')
-  let sourceBusy=[...visible].some(i=>cold(i)&&!status.get(url(i)))
+  const sourcePaused=[...status].some(([path,result])=>path.includes('/source-image?')&&
+    (result===false||layout!=='long'&&result==='transient'))
   let slots=budget.parallel
+  // Only a slow connection or a paged spread needs to wait for visible pages.
+  // In a strip a slow page must not stall the other downloads.
+  let sourceSlots=layout==='long'&&slots>1?slots:Number(!pending)
+  if(sourcePaused)sourceSlots=0
   const consider=(i:number)=>{
     if(i<0||i>=pages.length||mounted.has(i))return
-    if(status.has(url(i))){
+    const path=url(i),source=path.includes('/source-image?')
+    if(status.has(path))mounted.add(i)
+    else if(slots>0&&(!source||sourceSlots>0)){
       mounted.add(i)
-      if(cold(i)&&!status.get(url(i)))sourceBusy=true
-    }else if(slots>0&&(!cold(i)||!pending&&!sourceBusy)){
-      mounted.add(i)
-      if(cold(i))sourceBusy=true
+      if(source)sourceSlots--
       slots--
     }
   }
@@ -122,7 +127,7 @@ export function downloadWindow(pages:ReaderPage[],layout:'long'|'single'|'double
     const edge=direction>0?last:first
     for(let n=1;n<=budget.ahead;n++)consider(edge+n*direction)
     const behind=direction>0?first-1:last+1
-    if(pages[behind]&&status.get(url(behind)))mounted.add(behind)
+    if(pages[behind]&&status.get(url(behind))===true)mounted.add(behind)
   }else if(!pending&&spread.after<pages.length){
     const next=readingWindow(pages,spread.after,layout==='double')
     for(let n=next.first;n<next.after;n++)consider(n)

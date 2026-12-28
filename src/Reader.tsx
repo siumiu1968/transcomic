@@ -2,7 +2,7 @@ import { editionRows, readingSequence } from './workbench'
 import { existingTranslations } from './translationSources'
 import { ChromeImport } from './ChromeImport'
 import { PageDirectory } from './PageDirectory'
-import { androidTapStep, bindPinch, captureAnchor, downloadWindow, loadPageImage, observeStrip, pageUrl, readerBudget, readerRetryAfter, readingWindow, restoreAnchor, translatedPage, type Anchor, type ReaderNetwork } from './reading'
+import { androidTapStep, bindPinch, captureAnchor, downloadWindow, loadPageImage, observeStrip, pageUrl, readerBudget, readerRetryAfter, readingWindow, restoreAnchor, translatedPage, type Anchor, type PageResult, type ReaderNetwork } from './reading'
 import { useReconnect } from './useReconnect'
 import { GlassSelect } from './GlassSelect'
 import { Fold } from './Fold'
@@ -68,7 +68,25 @@ function useReaderRecovery(error:unknown,active:boolean,retry:()=>void){
   return ()=>{if(until&&Date.now()<until)return;attempts.current=0;retry()}
 }
 
-const PageImage=memo(function PageImage({page,translated,enabled,visible,paged,onResult,selected,select,canVerify}:{selected?:boolean;select?:(p:ReaderPage)=>void;onResult:(url:string,result?:boolean)=>void;page:ReaderPage;translated:boolean;enabled:boolean;visible:boolean;paged:boolean;canVerify?:boolean}) {
+// Effects start in DOM order, which is backwards for someone scrolling up.
+// Let visible pages start synchronously, then dispatch this reader's small
+// batch of offscreen requests nearest first without waiting for the responses.
+function usePrefetch(direction:number){
+  const order=useRef(direction)
+  useLayoutEffect(()=>{order.current=direction},[direction])
+  const pending=useRef<{position:number;start:()=>void}[]>([])
+  return useCallback((position:number)=>new Promise<void>(start=>{
+    const batch=pending.current
+    batch.push({position,start})
+    if(batch.length===1)queueMicrotask(()=>{
+      batch.sort((a,b)=>(a.position-b.position)*order.current)
+      for(const page of batch)page.start()
+      batch.length=0
+    })
+  }),[])
+}
+
+const PageImage=memo(function PageImage({page,translated,enabled,visible,paged,onResult,prefetch,selected,select,canVerify}:{selected?:boolean;select?:(p:ReaderPage)=>void;onResult:(url:string,result?:PageResult)=>void;prefetch:ReturnType<typeof usePrefetch>;page:ReaderPage;translated:boolean;enabled:boolean;visible:boolean;paged:boolean;canVerify?:boolean}) {
   const image=useRef<HTMLImageElement>(null)
   const [retry,setRetry]=useState(0)
   const [state,setState]=useState<'loading'|'ready'|Error>('loading')
@@ -83,18 +101,19 @@ const PageImage=memo(function PageImage({page,translated,enabled,visible,paged,o
     const img=image.current
     if(!enabled||!img)return
     const controller=new AbortController()
-    void loadPageImage(img,url,controller.signal,retry>0,()=>foreground.current&&!document.hidden&&navigator.onLine!==false).then(()=>{
+    const load=()=>loadPageImage(img,url,controller.signal,retry>0,()=>foreground.current&&!document.hidden&&navigator.onLine!==false)
+    void (foreground.current?load():prefetch(page.position).then(load)).then(()=>{
       if(!controller.signal.aborted){setState('ready');onResult(url,true)}
     }).catch(error=>{
       if(controller.signal.aborted)return
       setState(error instanceof Error?error:new ConnectionError())
-      onResult(url,false)
+      onResult(url,error instanceof ConnectionError&&error.retryAt===undefined?'transient':false)
     })
     return()=>{
       controller.abort()
       onResult(url)
     }
-  },[enabled,url,retry,onResult])
+  },[enabled,url,retry,onResult,prefetch,page.position])
   // Keep the observed figure in place when its image leaves the loading window.
   if(!enabled&&state!=='loading')setState('loading')
   if(!enabled&&retry)setRetry(0)
@@ -203,8 +222,8 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   const modal=!data||(requestedModal==='studio'&&!status?.premium.allowed)?'':requestedModal
   const [fullscreen,setFullscreen]=useState(false)
   const [clean,setClean]=useState(false)
-  const [results,setResults]=useState(new Map<string,boolean>())
-  const onResult=useCallback((url:string,value?:boolean)=>setResults(old=>{
+  const [results,setResults]=useState(new Map<string,PageResult>())
+  const onResult=useCallback((url:string,value?:PageResult)=>setResults(old=>{
     if(old.get(url)===value)return old
     const changed=new Map(old)
     if(value===undefined)changed.delete(url)
@@ -213,6 +232,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   }),[])
   const [stripPages,setStripPages]=useState(()=>new Set<number>())
   const [travel,setTravel]=useState({direction:1,fast:false})
+  const prefetch=usePrefetch(layout==='long'?travel.direction:1)
   const network=(navigator as Navigator&{connection?:ReaderNetwork&EventTarget}).connection
   const limits=useCallback(()=>({
     online:!document.hidden&&navigator.onLine!==false,saveData:network?.saveData,
@@ -314,7 +334,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
     document.addEventListener('fullscreenchange',update)
     return()=>{document.body.style.overflow=prev;document.removeEventListener('fullscreenchange',update)}
   },[])
-  const ready=data?.pages[current]&&results.get(pageUrl(data.pages[current],showTranslation))
+  const ready=data?.pages[current]&&results.get(pageUrl(data.pages[current],showTranslation))===true
   useEffect(()=>{
     if(!data||!ready)return
     saveMark({hid:data.series.hid,id:chapterId,number:data.chapter.number,page:current+1,total:pageCount,time:Date.now(),title:name||data.series.title,cover:book?.details.poster?.medium??data.series.poster_url})
@@ -560,7 +580,10 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   const {visible,mounted}=downloadWindow(data.pages,layout,current,stripPages,results,showTranslation,
     travel.direction,connection.online?budget:{ahead:0,parallel:0})
   const sheets=layout==='long'?pages:[...mounted].map(i=>pages[i])
-  const imageFailure=[...visible].some(i=>results.get(data.pages[i]?.originalUrl)===false)
+  const imageFailure=[...visible].some(i=>{
+    const result=results.get(data.pages[i].originalUrl)
+    return result!==undefined&&result!==true
+  })
   const translationLabel=!any?'翻譯':!showTranslation?'原文':'譯圖'
   const imageDialog=()=>setModal('translation')
   const switcher=<Segments label="閱讀模式" className="mode-choices">{modes.map(([id,label,Icon])=><button key={id} title={label} aria-label={label} aria-pressed={layout===id} onClick={()=>changeMode(id)}><Icon/><span>{label}</span></button>)}</Segments>
@@ -629,7 +652,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
         key={retryImage+'-'+p.position+'-'+pageUrl(p,showTranslation)}
         page={p} enabled={mounted.has(p.position-1)} visible={visible.has(p.position-1)} paged={layout!=='long'}
         selected={edits.selected?.has(p.position)} select={selecting?edits.toggle:undefined} translated={showTranslation}
-        canVerify={status?.premium.allowed} onResult={onResult}/>)}</div>
+        canVerify={status?.premium.allowed} onResult={onResult} prefetch={prefetch}/>)}</div>
       {layout==='long'&&!selecting&&<div className="end"><span>第 {data.chapter.number} 話完</span>{next?<button className="primary" onClick={()=>openChapter(next.id)}>第 {next.number} 話</button>:<button className="secondary" onClick={openBook}>返回目錄</button>}</div>}
     </div>
     <Fold open={!clean} className="reader-tools">

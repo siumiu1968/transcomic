@@ -122,6 +122,60 @@ async function androidReader(t){
   return {page,home,picture,series,chapters,get jobCalls(){return jobCalls}}
 }
 
+test('a cold strip starts visible reads first, fills around slow pages and cancels on a jump',async t=>{
+  const {page,home,series,chapters}=await androidReader(t)
+  const pages=Array.from({length:20},(_,i)=>({
+    position:i+1,width:80,height:360,originalUrl:'/transcomic/api/source-image?chapterId=42&position='+(i+1)
+  }))
+  const picture=await sharp({create:{width:80,height:360,channels:3,background:'white'}}).webp().toBuffer()
+  const headers={'X-Transcomic-Scope':'demo'}
+  await page.addInitScript(()=>{
+    Object.defineProperty(navigator,'connection',{value:{effectiveType:'4g',downlink:10}})
+    const request=window.fetch
+    window.reads=[]
+    window.fetch=(url,options)=>{
+      if(String(url).includes('/source-image?')){
+        const position=Number(new URL(url,location.href).searchParams.get('position'))
+        window.reads.push({position,signal:options.signal,scope:options.headers['X-Transcomic-Scope']})
+      }
+      return request(url,options)
+    }
+  })
+  await page.route('**/chapters/42/pages',route=>route.fulfill({json:{series,chapter:chapters[0],pages},headers}))
+  let release
+  const held=new Promise(resolve=>{release=resolve})
+  await page.route('**/source-image?*',async route=>{
+    const position=Number(new URL(route.request().url()).searchParams.get('position'))
+    if(position<=2)await held
+    if(position===3)return route.fulfill({status:503,json:{error:'圖片暫時無法取得'},headers})
+    return route.fulfill({body:picture,contentType:'image/webp',headers})
+  })
+  const ready=n=>page.locator('.page.ready[data-index="'+(n-1)+'"]').waitFor({state:'attached'})
+  const jump=n=>page.locator('.page[data-index="'+(n-1)+'"]').evaluate(el=>el.scrollIntoView({block:'center',behavior:'instant'}))
+  const reads=()=>page.evaluate(()=>window.reads.map(r=>r.position))
+  try{
+    await page.goto(home+'?book=demo&read=42')
+    await ready(6)
+    assert.deepEqual(await reads(),[1,2,3,4,5,6])
+    await jump(12)
+    await ready(12)
+    assert.equal(await page.evaluate(()=>window.reads.slice(0,2).every(r=>r.signal.aborted)),true)
+    const from=(await reads()).length
+    await jump(9)
+    await ready(9)
+    await ready(8)
+    const reversed=(await reads()).slice(from).filter(n=>n<=9)
+    assert.deepEqual(reversed.slice(0,3),[9,8,7])
+    assert.equal(await page.evaluate(()=>window.reads.every(r=>r.scope==='demo')),true)
+    await jump(1)
+    await page.waitForFunction(()=>window.reads.some(r=>r.position===1&&!r.signal.aborted))
+    await page.getByRole('button',{name:'上一話',exact:true}).tap()
+    await page.waitForURL(home+'?book=demo&read=41')
+    await ready(5)
+    await page.waitForFunction(()=>window.reads.filter(r=>r.position===1).every(r=>r.signal.aborted))
+  }finally{release()}
+})
+
 test('Android reader chapter navigation',async t=>{
   const fixture=await androidReader(t)
   const {page,home}=fixture
