@@ -4,6 +4,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { config } from './config.js'
 import { ComixClient, getComixStatus, SourcePause } from './comix.js'
 import { LinkedSource, publicVerification } from './bridge.js'
+import { MacRelay } from './mac-relay.js'
 import { accountId, Accounts, type Shelf } from './accounts.js'
 import { Books } from './books.js'
 import { ChapterImport, checkedCatalogue, ImportError, maxPage } from './chrome-import.js'
@@ -27,9 +28,13 @@ const app = express()
 const store = new Store(config.dataDir)
 const accounts=new Accounts(config.dataDir)
 const shelf=(res:Response):Shelf=>accounts.for(res.locals.accountId)
-const comix = process.env.COMIX_PRIVATE_SOCKET ? new LinkedSource(process.env.COMIX_PRIVATE_SOCKET)
+const upstream = process.env.COMIX_PRIVATE_SOCKET ? new LinkedSource(process.env.COMIX_PRIVATE_SOCKET)
   : process.env.COMIX_INTERACTIVE_SOCKET ? new LinkedSource(process.env.COMIX_INTERACTIVE_SOCKET,new ComixClient())
   : new ComixClient()
+const comix:MacRelay = new MacRelay(upstream,store,hid=>{
+  const detail=books.info(hid)?.details
+  return detail?.hid===hid?detail as SourceSeries:undefined
+})
 const books = new Books(store, comix, config.dataDir)
 const chinese = new ChineseBooks(store)
 function libraryCard(s:NonNullable<ReturnType<Store['getSeries']>>){
@@ -95,8 +100,9 @@ app.use((request, response, next) => {
     }
     response.setHeader('X-Transcomic-Scope',id)
   }
-  next()
+  comix.run(id,next)
 })
+app.use('/transcomic/api/mac',comix.router(isPremiumAdmin))
 
 function asyncRoute(handler: (request: Request, response: Response) => Promise<void>) {
   return (request: Request, response: Response, next: NextFunction) => handler(request, response).catch(next)
@@ -226,7 +232,7 @@ app.post('/transcomic/api/comix/verification',asyncRoute(async(request,response)
     return
   }
   const state=await comix.verificationState(body.focus)
-  response.json(publicVerification(state))
+  response.json({...publicVerification(state),...(comix.connected()&&{mac:true})})
 }))
 
 // Premium always requires the trusted highest-admin assertion, including local auth-off mode.
@@ -599,6 +605,7 @@ let shutdownTask: Promise<void> | undefined
 function shutdown(): Promise<void> {
   shutdownTask ??= (async () => {
     for(const stream of streams)stream.end()
+    comix.stop()
     const closeServer = new Promise<void>((resolve, reject) => {
       server.close((error) => error ? reject(error) : resolve())
     })

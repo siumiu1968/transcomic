@@ -38,19 +38,20 @@ export function VerifyComix({retry,children,alternative}:{retry:()=>void;childre
   const accepted=useRef(false)
   const [manual,setManual]=useState(false)
   const [phase,setPhase]=useState<'checking'|'pending'|'closed'>('checking')
+  const [mac,setMac]=useState(false)
   const [focus,setFocus]=useState(0)
   useLayoutEffect(()=>{resume.current=retry},[retry])
   useEffect(()=>{
     if(manual)return
     let raise=focus>0
     return watchRead(async signal=>{
-      const request=api<{pending:boolean;completed?:boolean}>('/comix/verification',{
+      const request=api<{pending:boolean;completed?:boolean;mac?:boolean}>('/comix/verification',{
         method:'POST',body:JSON.stringify({focus:raise}),signal,
       })
       raise=false
       const state=await request
       if(signal.aborted)return false
-      if(state.pending){setPhase('pending');return true}
+      if(state.pending){setMac(!!state.mac);setPhase('pending');return true}
       if(state.completed&&!accepted.current){
         accepted.current=true
         resume.current()
@@ -60,9 +61,9 @@ export function VerifyComix({retry,children,alternative}:{retry:()=>void;childre
   },[focus,manual])
   if(manual||phase==='closed')return children
   return <div role="status" className="notice verify-comix">
-    <span>{phase==='checking'?'正在確認驗證狀態…':'私人桌面通過驗證後會自動載入。'}</span>
+    <span>{phase==='checking'?'正在確認驗證狀態…':mac?'請在 Mac 的 Chrome 完成驗證，完成後會自動載入。':'私人桌面通過驗證後會自動載入。'}</span>
     <div className="import-actions">
-      {phase==='pending'&&<button type="button" className="secondary" onClick={()=>{setPhase('checking');setFocus(n=>n+1)}}>顯示驗證視窗</button>}
+      {phase==='pending'&&<button type="button" className="secondary" onClick={()=>{setPhase('checking');setFocus(n=>n+1)}}>{mac?'顯示驗證分頁':'顯示驗證視窗'}</button>}
       {alternative==='chrome'?<button type="button" className="quiet" onClick={()=>setManual(true)}>改用 Chrome</button>:
         alternative&&<a className="quiet" href={alternative.url} target="_self" rel="noreferrer">開啟 Comix</a>}
     </div>

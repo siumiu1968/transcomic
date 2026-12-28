@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Mac 轉接 · TransComic</title>
+  <link rel="icon" href="./favicon.svg">
+  <style>
+    *{box-sizing:border-box}
+    body{margin:0;background:#0d1016;color:#f6f8ff;font:16px/1.65 system-ui,sans-serif;display:grid;min-height:100svh;place-items:center}
+    main{width:min(100%,480px);padding:32px 24px}
+    header,nav,#state{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+    header{font-size:20px;font-weight:750}
+    h1{font-size:clamp(28px,6vw,36px);margin:36px 0 8px;line-height:1.35}
+    #state{font-weight:600}#state:before{content:"";height:10px;width:10px;background:#ffc555;border-radius:50%}
+    #state[data-state="online"]:before{background:#70e3ae}
+    #state[data-state="off"]:before{background:#ff8888}
+    p{color:#b6bfcd;margin:12px 0 24px}
+    a,button{min-height:46px;border:0;border-radius:32px;background:#232a36;color:inherit;padding:10px 18px;font:inherit;font-weight:600;text-decoration:none;cursor:pointer;transition:background .18s,transform .18s;outline:none}
+    a,#focus{background:#0b68c9;color:white}
+    :is(a,button):hover{background:#364051}a:hover,#focus:hover{background:#106fcf}
+    :is(a,button):focus-visible{outline:3px solid #ffdc67;outline-offset:4px}
+    :is(a,button):active{transform:scale(.96)}
+    [hidden]{display:none!important}
+    @media(prefers-reduced-motion:reduce){a,button{transition:none}}
+  </style>
+</head>
+<body>
+  <main>
+    <header><img src="./icon-1954c1ff.png" width="36" height="36" alt="">TransComic</header>
+    <h1>Mac 轉接</h1>
+    <div id="state" role="status">等待 Chrome 擴充功能</div>
+    <p id="detail">請在這部 Mac 的 Chrome 載入「TransComic · Mac 轉接」，然後重新整理此頁。</p>
+    <nav>
+      <button type="button" id="focus" hidden>顯示驗證分頁</button>
+      <a href="./" target="_blank" rel="noopener">開啟 TransComic</a>
+      <button type="button" id="toggle" hidden>暫停轉接</button>
+    </nav>
+  </main>
+</body>
+</html>
