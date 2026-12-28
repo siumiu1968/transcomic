@@ -11,13 +11,13 @@ export function readerRetryAfter(error:unknown){
 // A long strip can have several visible failures. Probe just one at a time,
 // and recheck visibility once a queued page actually gets its turn.
 let recovering=Promise.resolve()
-export function loadPageImage(img:HTMLImageElement, url:string, signal:AbortSignal, retry:boolean, foreground=()=>true) {
+export function loadPageImage(img:HTMLImageElement, url:string, signal:AbortSignal, retry:boolean|'prefetch', foreground=()=>true) {
   const load=async()=>{
     const delays=retry?[0]:[0,500,1500]
     for(const [attempt,delay] of delays.entries()){
       if(delay)await waitForRetry(delay,signal)
       signal.throwIfAborted()
-      if((retry||attempt)&&!foreground())throw new ConnectionError('圖片暫時無法載入。')
+      if((retry===true||attempt)&&!foreground())throw new ConnectionError('圖片暫時無法載入。')
       const suffix=retry||attempt?(url.includes('?')?'&':'?')+'retry='+Date.now():''
       try{
         const blob=await sourcePage(url+suffix,signal)
@@ -39,7 +39,8 @@ export function loadPageImage(img:HTMLImageElement, url:string, signal:AbortSign
       }
     }
   }
-  if(!retry)return load()
+  // A background retry already owns a prefetch slot. Never hold up a visible probe.
+  if(retry!==true)return load()
   const next=recovering.then(load)
   recovering=next.catch(()=>{})
   return next
@@ -90,7 +91,7 @@ export function pageUrl(page:ReaderPage,translated:boolean){
 }
 
 // A failed transport frees a slot. A refusal or Retry-After pauses the source.
-export type PageResult=boolean|'transient'
+export type PageResult=boolean|'transient'|'queued'
 
 // Retain decoded neighbours, but only start a few new requests at a time.
 export function downloadWindow(pages:ReaderPage[],layout:'long'|'single'|'double',current:number,
@@ -102,9 +103,10 @@ export function downloadWindow(pages:ReaderPage[],layout:'long'|'single'|'double
   }
   if(layout!=='long'||!visible.size)for(let n=spread.first;n<spread.after;n++)visible.add(n)
   const mounted=new Set(visible)
-  if(!budget.ahead||!pages.length)return {visible,mounted}
+  const retries=new Set<number>()
+  if(!budget.ahead||!pages.length)return {visible,mounted,retries}
   const url=(i:number)=>pageUrl(pages[i],translated)
-  const pending=[...visible].some(i=>!status.has(url(i)))
+  const pending=[...visible].some(i=>!status.has(url(i))||status.get(url(i))==='queued')
   const sourcePaused=[...status].some(([path,result])=>path.includes('/source-image?')&&
     (result===false||layout!=='long'&&result==='transient'))
   let slots=budget.parallel
@@ -112,9 +114,11 @@ export function downloadWindow(pages:ReaderPage[],layout:'long'|'single'|'double
   // In a strip a slow page must not stall the other downloads.
   let sourceSlots=layout==='long'&&slots>1?slots:Number(!pending)
   if(sourcePaused)sourceSlots=0
+  const queued:number[]=[]
   const consider=(i:number)=>{
     if(i<0||i>=pages.length||mounted.has(i))return
     const path=url(i),source=path.includes('/source-image?')
+    if(status.get(path)==='queued')queued.push(i)
     if(status.has(path))mounted.add(i)
     else if(slots>0&&(!source||sourceSlots>0)){
       mounted.add(i)
@@ -132,7 +136,18 @@ export function downloadWindow(pages:ReaderPage[],layout:'long'|'single'|'double
     const next=readingWindow(pages,spread.after,layout==='double')
     for(let n=next.first;n<next.after;n++)consider(n)
   }
-  return {visible,mounted}
+  // A failed prefetch releases its slot immediately. Only spend spare slots
+  // on a second attempt, after unrequested pages have had their first turn.
+  for(const i of queued){
+    if(!slots)break
+    if(url(i).includes('/source-image?')){
+      if(!sourceSlots)continue
+      sourceSlots--
+    }
+    retries.add(i)
+    slots--
+  }
+  return {visible,mounted,retries}
 }
 
 // Keep the cover, back cover, wide spreads and vertical strips on their own.
