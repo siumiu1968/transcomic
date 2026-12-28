@@ -325,6 +325,31 @@ test('a slow running chapter refresh completes without overlapping polls, and a 
   await first.waitFor()
 })
 
+test('reader resumes the manifest and the visible image only when the private connector confirms completion',async t=>{
+  const {page,home,series,chapters,picture}=await androidReader(t)
+  const url='/transcomic/api/source-image?chapterId=42&position=1'
+  const rows={series,chapter:chapters[0],pages:[{position:1,width:80,height:120,originalUrl:url}]}
+  const blocked=route=>route.fulfill({status:503,json:{error:'Comix 需要人機驗證。'}})
+  let checks=0,manifests=0,pages=0
+  await page.route('**/api/comix/verification',route=>{
+    assert.equal(route.request().postDataJSON().focus,false)
+    return route.fulfill({json:++checks%2?{pending:true}:{pending:false,completed:true}})
+  })
+  await page.route('**/chapters/42/pages',route=>++manifests===1?blocked(route):route.fulfill({json:rows}))
+  await page.route(/\/source-image\?chapterId=42&position=1/,route=>++pages===1?blocked(route):route.fulfill({body:picture,contentType:'image/webp'}))
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')})
+  await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'))
+  await page.goto(home+'?book=demo&read=42&layout=single')
+  await page.locator('.reader-waiting-content .verify-comix button').waitFor()
+  assert.deepEqual([manifests,pages,checks],[1,0,1])
+  await page.clock.fastForward(4100)
+  await page.locator('.page-state .verify-comix button').waitFor()
+  assert.deepEqual([manifests,pages,checks],[2,1,3])
+  await page.clock.fastForward(4100)
+  await page.locator('.page.ready').waitFor()
+  assert.deepEqual([manifests,pages,checks],[2,2,4])
+})
+
 test('Android recovers a chapter and its visible image without any reader input',async t=>{
   const {page,home,series,chapters,picture}=await androidReader(t)
   const manifest=/\/chapters\/42\/pages$/,source=/\/source-image\?chapterId=42&position=1/

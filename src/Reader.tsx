@@ -10,7 +10,7 @@ import { useChinese } from './useChinese'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { ArrowLeft, BookOpen, Check, PencilLine, ChevronLeft, ChevronRight, Columns2, Expand, GalleryVerticalEnd, ImageIcon, ImageOff, Languages, LayoutGrid, LoaderCircle, Minimize2, Settings2, ZoomIn, ZoomOut } from 'lucide-react'
 import { api, ConnectionError, errorText, readingMarks, readLocal, saveMark, SourceWait, writeLocal } from './api'
-import { Segments, Back, Dialog, IconButton, Loading, Message, Toast } from './Shared'
+import { Segments, Back, Dialog, IconButton, Loading, Message, Toast, VerifyComix, verificationMessage } from './Shared'
 import { ExistingTranslations, TranslationDialog } from './TranslationDialog'
 import { Studio } from './Studio'
 import { CorrectionDialog, useCorrections } from './ReaderCorrection'
@@ -68,7 +68,7 @@ function useReaderRecovery(error:unknown,active:boolean,retry:()=>void){
   return ()=>{if(until&&Date.now()<until)return;attempts.current=0;retry()}
 }
 
-const PageImage=memo(function PageImage({page,translated,enabled,visible,paged,onResult,selected,select}:{selected?:boolean;select?:(p:ReaderPage)=>void;onResult:(url:string,result?:boolean)=>void;page:ReaderPage;translated:boolean;enabled:boolean;visible:boolean;paged:boolean}) {
+const PageImage=memo(function PageImage({page,translated,enabled,visible,paged,onResult,selected,select,canVerify}:{selected?:boolean;select?:(p:ReaderPage)=>void;onResult:(url:string,result?:boolean)=>void;page:ReaderPage;translated:boolean;enabled:boolean;visible:boolean;paged:boolean;canVerify?:boolean}) {
   const image=useRef<HTMLImageElement>(null)
   const [retry,setRetry]=useState(0)
   const [state,setState]=useState<'loading'|'ready'|Error>('loading')
@@ -99,12 +99,14 @@ const PageImage=memo(function PageImage({page,translated,enabled,visible,paged,o
   if(!enabled&&state!=='loading')setState('loading')
   if(!enabled&&retry)setRetry(0)
   const ratio=(page.width||2)+' / '+(page.height||3)
+  const retryButton=<button className="secondary" onClick={manualRetry}>重試</button>
   return <figure hidden={paged&&!visible} className={enabled&&state!=='loading'?'page '+(failure?'error':'ready'):'page'} data-index={page.position-1} style={{'--ratio':ratio} as CSSProperties}>
     {enabled && <img ref={image} alt={'第 '+page.position+' 頁'+(show?'譯文':'原文')} width={page.width||undefined} height={page.height||undefined} fetchPriority={visible?'high':'low'} decoding="async" draggable="false"/>}
     {state==='loading' && enabled && visible && <div className="page-state"><LoaderCircle className="spin"/>第 {page.position} 頁</div>}
     {enabled&&visible&&failure&&<div className="page-state" role="status"><ImageOff/><span>第 {page.position} 頁未能載入</span>
-      {failure instanceof SourceWait&&<span>{failure.message}</span>}
-      {readerRetryAfter(failure)?<span>稍後自動重試</span>:<button className="secondary" onClick={manualRetry}>重試</button>}</div>}
+      {canVerify&&failure.message===verificationMessage?<VerifyComix retry={again}>{retryButton}</VerifyComix>:<>
+        {failure instanceof SourceWait&&<span>{failure.message}</span>}
+        {readerRetryAfter(failure)?<span>稍後自動重試</span>:retryButton}</>}</div>}
     {enabled&&visible&&state==='ready'&&select&&page.editVersion&&<button className="edit-page" aria-label={'選取第 '+page.position+' 頁修圖'}
       aria-pressed={selected} onClick={()=>select(page)}><span>{selected&&<Check aria-hidden="true"/>}第 {page.position} 頁</span></button>}
     {translated&&!show&&<figcaption className="original-only">這頁只有原文</figcaption>}
@@ -544,12 +546,14 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
   }
   const pages=useMemo(()=>data?.pages.map(translatedPage)??[],[data?.pages])
   const alternatives=!data&&book&&status?.premium.allowed?existingTranslations(book,editionRows(book).filter(c=>c.id===chapterId)):[]
+  const sourceError=!android&&status?.premium.allowed&&/Comix|章節未有可用圖片/.test(error)&&!error.includes('次數已達上限')
+    ?<ChromeImport message={error} chapter={chapterId} retry={retrySource}/>
+    :<Message retry={retrySource}>{error}</Message>
   if(!data)return <div className="reader waiting"><Back go={exit} label="返回"/>
     <div className="reader-waiting-content">
     <ExistingTranslations items={alternatives} read={readEdition}/>
-    {error?readerRetryAfter(failure)?<Message>{error}</Message>:!android&&status?.premium.allowed&&/Comix|章節未有可用圖片/.test(error)&&!error.includes('次數已達上限')
-      ?<ChromeImport message={error} chapter={chapterId} retry={retrySource}/>
-      :<Message retry={retrySource}>{error}</Message>
+    {error?readerRetryAfter(failure)?<Message>{error}</Message>:status?.premium.allowed&&error===verificationMessage
+      ?<VerifyComix retry={retrySource}>{sourceError}</VerifyComix>:sourceError
       :<Loading>正在載入漫畫頁面…</Loading>}
     </div>
   </div>
@@ -625,7 +629,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
         key={retryImage+'-'+p.position+'-'+pageUrl(p,showTranslation)}
         page={p} enabled={mounted.has(p.position-1)} visible={visible.has(p.position-1)} paged={layout!=='long'}
         selected={edits.selected?.has(p.position)} select={selecting?edits.toggle:undefined} translated={showTranslation}
-        onResult={onResult}/>)}</div>
+        canVerify={status?.premium.allowed} onResult={onResult}/>)}</div>
       {layout==='long'&&!selecting&&<div className="end"><span>第 {data.chapter.number} 話完</span>{next?<button className="primary" onClick={()=>openChapter(next.id)}>第 {next.number} 話</button>:<button className="secondary" onClick={openBook}>返回目錄</button>}</div>}
     </div>
     <Fold open={!clean} className="reader-tools">

@@ -354,6 +354,60 @@ test('a document can finish its own verification without a second goto or a mirr
     assert.equal(waits,7)
   }finally{await client.close()}
 })
+test('an interactive document waits for the original human verification tab, including history changes',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2018,11,1)})
+  const target='https://comix.li/title/xy78-title'
+  let url=target,ready=false,focus=0,navigations=0
+  const stub=browserStub({url:()=>url,ready:()=>ready,focus:()=>{focus++}})
+  const ctx=await stub.browser.newContext()
+  const page=await ctx.newPage()
+  Object.assign(page,{
+    goto:async()=>{
+      navigations++
+      return {url:()=>target,status:()=>403,headers:()=>({'cf-mitigated':'challenge','content-type':'text/html'})}
+    },
+    waitForEvent:async()=>null
+  })
+  t.mock.method(chromium,'launch',async()=>stub.browser)
+  const client=new ComixClient()
+  const headless=config.browserHeadless
+  try{
+    config.browserHeadless=false
+    await assert.rejects(client.book('xy78'),{message:verificationMessage})
+    url=target+'?changed=1'
+    assert.deepEqual(await client.verificationState(false),{pending:true})
+    await assert.rejects(client.search('another'),{message:verificationMessage})
+    assert.deepEqual(await client.verificationState(true),{pending:true})
+    assert.equal(focus,1)
+    assert.equal(navigations,1)
+    ready=true
+    assert.deepEqual(await client.verificationState(false),{pending:false,completed:true})
+    ready=false
+    await assert.rejects(client.book('xy78'),{message:verificationMessage})
+    url=target+'-other'
+    ready=true
+    assert.deepEqual(await client.verificationState(true),{pending:false})
+    assert.equal(focus,1)
+    assert.equal(navigations,2)
+  }finally{config.browserHeadless=headless;await client.close()}
+})
+test('a missing desktop falls back only at launch and never offers an invisible tab',async t=>{
+  const headless=config.browserHeadless
+  const stub=browserStub({chapterStatus:403,captcha:true})
+  const client=new ComixClient()
+  const modes:boolean[]=[]
+  t.mock.method(chromium,'launch',async({headless}:{headless:boolean})=>{
+    modes.push(headless)
+    if(!headless)throw new Error('Missing X server or $DISPLAY')
+    return stub.browser
+  })
+  try{
+    config.browserHeadless=false
+    await assert.rejects(client.book('ab12'),{message:verificationMessage})
+    assert.deepEqual(modes,[false,true])
+    assert.deepEqual(await client.verificationState(true),{pending:false})
+  }finally{config.browserHeadless=headless;await client.close()}
+})
 test('verification and rate limits do not fail over and respect retry-after',async t=>{
   t.mock.timers.enable({apis:['Date'],now:Date.UTC(2019,4,1)})
   let calls=0

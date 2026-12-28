@@ -8,7 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDownUp, BookOpen, Bookmark, BookmarkCheck, Check, ListChecks, ChevronDown, ChevronRight, ExternalLink, Languages, LoaderCircle, RefreshCw, Search, X } from 'lucide-react'
 import { api, errorText, readLocal, resumeMarks, searchParams, SourceWait, writeLocal } from './api'
 import { useAutoRecover, watchRead } from './useReconnect'
-import { Segments, Back, Cover, IconButton, Loading, Message } from './Shared'
+import { Segments, Back, Cover, IconButton, Loading, Message, VerifyComix, verificationMessage } from './Shared'
 import { batchChapters, editionRows, releaseGroups, eligibleSelection, chapterBatch, chapterList, moreChapters, gptReady, translatedChapter, isBusy, seriesStatusLabel, statusLabel, synopsisText, type ChapterFilter } from './workbench'
 import type { Book, Chapter, Go, Job, Route, SearchSeries, Status } from './types'
 
@@ -212,7 +212,7 @@ export function BookView({ android, hid, preview, go, route, status, jobs, refre
   const again=()=>void fetchBook(book&&retry?retry:{refresh:true})
   const canImport=!android&&status?.premium.allowed&&(!error||/Comix|未能載入目錄/.test(error)&&!error.includes('次數已達上限'))
   const link='https://comix.li/title/'+hid
-  const importer=canImport?<ChromeImport message={error} waiting={waiting} hid={hid} query={origin}
+  const fallbackNotice=canImport?<ChromeImport message={error} waiting={waiting} hid={hid} query={origin}
     page={book?.imported&&!book.complete?book.nextPage??1:1} retry={again}
     onBook={result=>{
       active.current?.abort();setLoading(false);setBook(result);setError('');setRetry(undefined)
@@ -222,6 +222,8 @@ export function BookView({ android, hid, preview, go, route, status, jobs, refre
       <div className="import-actions"><a className="secondary" href={link} target={android?'_self':'_blank'} rel="noreferrer">開啟 Comix<ExternalLink/></a>
         {!waiting&&<button type="button" className="quiet" onClick={again}>重試</button>}</div>
     </div>:error?<Message retry={again}>{error}</Message>:null
+  const importer=status?.premium.allowed&&failure instanceof Error&&failure.message===verificationMessage
+    ?<VerifyComix retry={again}>{fallbackNotice}</VerifyComix>:fallbackNotice
   const toggle=(c:Chapter)=>{
     if(isBusy(c))return
     setPicked(prev=>{const next=new Set(prev);if(next.has(c.id))next.delete(c.id);else next.add(c.id);return next})

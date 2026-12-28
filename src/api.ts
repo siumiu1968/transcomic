@@ -136,7 +136,7 @@ async function request(path:string, init?: RequestInit) {
   const metadata=/^\/chapters\/\d+\/pages$/.test(path)
   const source=chapterImage(path)
   const reader=metadata||source
-  const local=path==='/library'||path==='/translation-status'||path==='/reading'||path.includes('?local=1')
+  const local=path==='/library'||path==='/translation-status'||path==='/reading'||path==='/comix/verification'||path.includes('?local=1')
   const timeout=source?24_000:metadata?18_000:local?12_000:
     path.startsWith('/premium/submissions/')?5000:
     path==='/premium/translate'||path==='/premium/prepare'||path.endsWith('/result')?120_000:

@@ -11,7 +11,7 @@ const items=['冬夜','星光','夏日','遠方','霧雨','海岸'].map((title,i
 const marks=items.slice(0,3).map(({hid,title},i)=>({hid,title,id:41+i,number:1,page:3,total:10,time:Date.now()-i,cover:''}))
 const poster=await readFile(new URL('../src/reading.webp',import.meta.url))
 
-async function open(t,browser,{width=320,height=568,reduced=false,query='',stale=false,responses,cover}){
+async function open(t,browser,{width=320,height=568,reduced=false,query='',stale=false,responses,cover,admin=false}){
   const page=await browser.newPage({viewport:{width,height},isMobile:true,hasTouch:true,
     reducedMotion:reduced?'reduce':'no-preference',colorScheme:reduced?'light':'dark',
     userAgent:'Mozilla/5.0 (Android) TransComicAndroid/1.0',serviceWorkers:'block'})
@@ -29,15 +29,15 @@ async function open(t,browser,{width=320,height=568,reduced=false,query='',stale
     if(request.method()!=='GET')errors.push(request.method()+' '+path)
     if(url.origin!==new URL(home).origin||request.method()!=='GET')return route.abort()
     const json=(body,status=200)=>route.fulfill({status,json:body,headers:{'X-Transcomic-Scope':'reader'}})
-    if(path==='/transcomic/'||/^\/transcomic\/(assets|fonts)\/[\w.-]+\.(js|css|woff2|webp)$/.test(path)){
+    if(path==='/transcomic/'||path==='/transcomic/logo-1954c1ff.png'||/^\/transcomic\/(assets|fonts)\/[\w.-]+\.(js|css|woff2|webp)$/.test(path)){
       const file=path.slice('/transcomic/'.length)||'index.html'
       return route.fulfill({body:await readFile(new URL('../dist/'+file,import.meta.url)),
-        contentType:({js:'text/javascript',css:'text/css',woff2:'font/woff2',html:'text/html',webp:'image/webp'})[file.split('.').pop()]})
+        contentType:({js:'text/javascript',css:'text/css',woff2:'font/woff2',html:'text/html',webp:'image/webp',png:'image/png'})[file.split('.').pop()]})
     }
     if(path==='/hermes-auth/me')return json({user:{uid:'reader',name:'Reader',role:'super_admin',photo_url:'/avatar.png'}})
     const api=path.slice('/transcomic/api/'.length)
     if(api==='library')return json({items:[],marks:await library.promise})
-    if(api==='translation-status')return json({premium:{allowed:false}})
+    if(api==='translation-status')return json({premium:{allowed:admin}})
     if(api==='jobs'||api==='catalogue/chinese')return json({items:[]})
     if(api==='source-image')return cover?.(route,url)??route.fulfill({body:poster,contentType:'image/webp'})
     if(api==='discover'||api==='search'){
@@ -75,13 +75,53 @@ async function position(card){
   })
 }
 
+test('private verification only checks the connector and reloads the book once on completion',async t=>{
+  const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})
+  t.after(()=>browser.close())
+  const {page}=await open(t,browser,{responses:[{}],reduced:true,admin:true})
+  const series={...items[0],poster_url:items[0].poster.medium}
+  let reads=0,completed=false
+  const focus=[]
+  await page.route('**/api/comix/verification',route=>{
+    const req=route.request()
+    assert.equal(req.method(),'POST')
+    assert.equal(req.headers()['x-transcomic-scope'],'reader')
+    focus.push(req.postDataJSON().focus)
+    return route.fulfill({json:completed?{pending:false,completed:true}:{pending:true}})
+  })
+  await page.route('**/api/books/tc0?*',route=>{
+    if(new URL(route.request().url()).searchParams.has('local'))return route.fulfill({json:{book:null}})
+    reads++
+    if(!completed)return route.fulfill({status:503,json:{error:'Comix 需要人機驗證。'}})
+    return route.fulfill({json:{book:{series,details:{},complete:true,refreshed:Date.now(),
+      chapters:[{id:41,series_hid:series.hid,number:1,status:'ready'}]}}})
+  })
+  await page.locator('.card[data-hid=tc0]').first().tap()
+  const button=page.getByRole('button',{name:'顯示驗證視窗'})
+  await button.waitFor()
+  assert.deepEqual(focus,[false])
+  await button.tap()
+  await button.waitFor()
+  assert.deepEqual(focus,[false,true])
+  const check=page.waitForResponse(r=>r.url().endsWith('/comix/verification'))
+  await page.clock.fastForward(4100)
+  await (await check).finished()
+  assert.equal(reads,1)
+  completed=true
+  await page.clock.fastForward(4100)
+  await page.locator('.chapter-list .chapter').first().waitFor()
+  await page.clock.fastForward(20_000)
+  assert.equal(reads,2)
+  assert.deepEqual(focus,[false,true,false,false])
+  assert.equal(await button.count(),0)
+})
+
 test('a refused Android catalogue keeps saved chapters usable and picks up a completed import on return',async t=>{
   const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})
   t.after(()=>browser.close())
-  const {page}=await open(t,browser,{responses:[{}]})
+  const {page}=await open(t,browser,{responses:[{}],admin:true})
   let local=0,reads=0,complete=false
   const series={...items[0],poster_url:items[0].poster.medium}
-  await page.route('**/api/translation-status',route=>route.fulfill({json:{premium:{allowed:true}}}))
   await page.route('**/api/books/tc0?*',route=>{
     if(!new URL(route.request().url()).searchParams.has('local')){
       reads++
