@@ -131,6 +131,25 @@ test('Mac batches only requested pages of one chapter, with four slots and v1 co
   assert.equal((await reads).length,6)
 })
 
+test('an idle batch poll collects separately arriving neighbours and only the newest poll claims them',async t=>{
+  const {relay,post,run,poll,requests}=fixture(t)
+  await poll()
+  const batch=async()=>await (await post('poll',undefined,{'X-Transcomic-Batch':'1'})).json()
+  const start=(pagePosition:number)=>run(()=>relay.downloadSource('',{chapterUrl:chapter.url,pagePosition}))
+  const stale=batch()
+  for(let i=0;requests()<2&&i<100;i++)await new Promise(r=>setTimeout(r,2))
+  const a=start(8)
+  const recent=batch()
+  assert.deepEqual(await stale,{})
+  await new Promise(r=>setTimeout(r,6))
+  const b=start(9)
+  const first=await recent
+  assert.deepEqual([first.task.position,...first.others.map((j:typeof first)=>j.task.position)],[8,9])
+  const png=await sharp({create:{width:13,height:9,channels:3,background:'white'}}).png().toBuffer()
+  for(const job of [first,...first.others])assert.equal((await post('reply/'+job.id,png)).status,204)
+  await Promise.all([a,b])
+})
+
 test('one stale long poll is superseded, not a disconnect, and a reply does not waste an idle poll',async t=>{
   const {relay,post,run,poll,requests}=fixture(t)
   await poll()
@@ -152,6 +171,32 @@ test('one stale long poll is superseded, not a disconnect, and a reply does not 
   assert.ok(current.id&&current.id!==job.id)
   await post('reply/'+current.id,{data:book})
   await next
+})
+
+test('a stalled page yields to its neighbour and gets one remaining-budget attempt',async t=>{
+  const {relay,post,run,poll}=fixture(t)
+  await poll()
+  const next=async()=>await (await post('poll',undefined,{'X-Transcomic-Batch':'1'})).json()
+  const reads=run(()=>Promise.allSettled([4,5].map(pagePosition=>relay.downloadSource('',{chapterUrl:chapter.url,pagePosition}))))
+  const a=await next(),b=a.others[0]
+  assert.ok(a.ttl>0&&a.ttl<b.ttl&&b.ttl<21_000)
+  await post('reply/'+a.id,{error:'timeout'})
+  const retry=await next()
+  assert.notEqual(retry.id,a.id)
+  assert.deepEqual(retry.task,a.task)
+  await post('reply/'+retry.id,{error:'timeout'})
+  const image=await sharp({create:{width:12,height:8,channels:3,background:'white'}}).png().toBuffer()
+  await post('reply/'+b.id,image)
+  assert.deepEqual((await reads).map(r=>r.status),['rejected','fulfilled'])
+  assert.equal((await post('reply/'+a.id,image)).status,410)
+})
+
+test('paired reads wait for the same Mac after a disconnect without switching the data source',async t=>{
+  const {relay,run,calls}=fixture(t)
+  await assert.rejects(run(()=>relay.paired(()=>relay.book('ab'))),/無法連接這部 Mac/)
+  assert.equal(calls(),0)
+  await assert.rejects(run(()=>relay.book('ab')),/未配對/)
+  assert.equal(calls(),1)
 })
 
 test('Mac never substitutes a rating, page or total from an inconsistent search',()=>{

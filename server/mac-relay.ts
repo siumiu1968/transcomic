@@ -15,6 +15,7 @@ type Work={id:string;task:Task;expires:number;sent:boolean;finish:(value:unknown
 type Reply={data?:unknown;error?:unknown}
 type Link={device:string;timer:NodeJS.Timeout;jobs:Map<string,Work>;wake?:(superseded?:boolean)=>void}
 const offline='Comix 無法連接這部 Mac，請確認 Chrome 已開啟轉接。'
+class PageTimeout extends Error {}
 const invalid=()=>new Error('Comix 頁面未能完整讀取，請在 Mac 確認原站顯示正常。')
 const positive=(v:unknown,max:number):v is number=>Number.isSafeInteger(v)&&Number(v)>0&&Number(v)<=max
 const devicePattern=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
@@ -43,11 +44,13 @@ export function searchResult(value:unknown,n:number,filters:Filters):SearchPage{
 // authenticated Chrome tab can post the result, and never an arbitrary URL.
 export class MacRelay implements ComicSource {
   private readonly account=new AsyncLocalStorage<string>()
+  private readonly pairedReader=new AsyncLocalStorage<boolean>()
   private readonly links=new Map<string,Link>()
   private readonly pauses=new Map<string,SourcePause>()
   private readonly previews=new Map<string,SourceSeries>()
   constructor(private source:ComicSource,private store:Store,private known:(hid:string)=>SourceSeries|undefined){}
   run<T>(id:string,fn:()=>T){return this.account.run(id,fn)}
+  paired<T>(fn:()=>T){return this.pairedReader.run(true,fn)}
   current(){return this.account.getStore()}
   connected(){return this.links.has(this.account.getStore()??'')}
   private useMac(){
@@ -56,7 +59,10 @@ export class MacRelay implements ComicSource {
     const pause=this.pauses.get(id)
     if(pause&&pause.until>Date.now())throw pause
     if(pause)this.pauses.delete(id)
-    return this.links.has(id)
+    if(this.links.has(id))return true
+    // An accepted Chrome job must wait for its own tab after a restart.
+    if(this.pairedReader.getStore())throw new Error(offline)
+    return false
   }
   private disconnect(id:string,link:Link){
     if(this.links.get(id)!==link)return
@@ -105,9 +111,20 @@ export class MacRelay implements ComicSource {
       // A fresh poll from the same device replaces a stale HTTP connection.
       // Never let two long polls claim the same work.
       link.wake?.(true)
-      if(!take()){
+      const batch=req.get('X-Transcomic-Batch')==='1'
+      // Sibling HTTP reads arrive a few milliseconds apart, even when the
+      // browser started them together. Let a waiting poll collect one burst.
+      const collect=()=>{
+        const first=take()?.task
+        if(!batch||first?.op!=='page')return false
+        const jobs=[...link.jobs.values()]
+        return jobs.filter(j=>j.sent||j.task.op==='page'&&j.task.chapter===first.chapter).length<4
+      }
+      if(!take()||collect()){
         const replaced=await new Promise<boolean>(resolve=>{
+          let burst:NodeJS.Timeout|undefined
           const finish=(superseded=false)=>{
+            clearTimeout(burst)
             clearTimeout(timer)
             if(link.wake===wake)delete link.wake
             res.off('close',closed)
@@ -115,11 +132,15 @@ export class MacRelay implements ComicSource {
           }
           const closed=()=>finish(true)
           const wake=(superseded=false)=>{
-            if(superseded||this.links.get(id)!==link||take())finish(superseded)
+            if(superseded||this.links.get(id)!==link)return finish(superseded)
+            if(!take())return
+            if(!collect())return finish()
+            burst??=setTimeout(finish,45)
           }
           const timer=setTimeout(finish,12_000)
           link.wake=wake
           res.once('close',closed)
+          wake()
         })
         if(replaced){if(!res.destroyed&&!res.writableEnded)res.json({});return}
       }
@@ -129,16 +150,21 @@ export class MacRelay implements ComicSource {
       work.sent=true
       const task=work.task
       const others=[]
-      if(task.op==='page'&&req.get('X-Transcomic-Batch')==='1'){
-        let slots=4-[...link.jobs.values()].filter(j=>j.sent).length
+      // The extension can peek at neighbours simultaneously but only scroll
+      // to one page at a time. Leave time for the next page and the upload.
+      const inFlight=[...link.jobs.values()].filter(j=>j.sent).length
+      const ttl=(j:Work,slot:number)=>Math.max(0,Math.min(j.expires-Date.now()-800,
+        batch&&j.task.op==='page'?5_500+3_500*(slot-1):Infinity))
+      if(task.op==='page'&&batch){
+        let slots=4-inFlight
         for(const j of link.jobs.values()){
           if(slots<=0)break
           if(j.sent||j.task.op!=='page'||j.task.chapter!==task.chapter)continue
           j.sent=true;slots--
-          others.push({id:j.id,ttl:j.expires-Date.now(),task:j.task})
+          others.push({id:j.id,ttl:ttl(j,4-slots),task:j.task})
         }
       }
-      res.json({id:work.id,ttl:work.expires-Date.now(),others:others.length?others:undefined,task:task.op==='search'?
+      res.json({id:work.id,ttl:ttl(work,inFlight),others:others.length?others:undefined,task:task.op==='search'?
         {...task,path:browsePath(task.query,task.page,task.filters)}:task})
     })
     api.post('/disconnect',(_req,res)=>{
@@ -158,7 +184,8 @@ export class MacRelay implements ComicSource {
           'Comix 請求次數已達上限，請稍後再試。',Date.now()+300_000)
         this.pauses.set(id,error)
         for(const j of link.jobs.values())j.fail(error)
-      }else if(job.task.op==='page'&&Buffer.isBuffer(body)&&body.length)job.finish(body)
+      }else if(job.task.op==='page'&&body?.error==='timeout')job.fail(new PageTimeout(offline))
+      else if(job.task.op==='page'&&Buffer.isBuffer(body)&&body.length)job.finish(body)
       else if(job.task.op!=='page'&&body?.data&&typeof body.data==='object'&&!Array.isArray(body.data))job.finish(body.data)
       else job.fail(invalid())
       res.status(204).end()
@@ -166,7 +193,7 @@ export class MacRelay implements ComicSource {
     return api
   }
 
-  private async request(task:Task):Promise<unknown>{
+  private async request(task:Task,remaining=21_000):Promise<unknown>{
     const account=this.account.getStore()
     const link=account&&this.links.get(account)
     if(!link||!account)throw new Error(offline)
@@ -176,7 +203,7 @@ export class MacRelay implements ComicSource {
     }
     if(link.jobs.size>=(task.op==='verification'?28:24))throw new Error('Comix 正在載入其他頁面，請稍後再試。')
     return new Promise((resolve,reject)=>{
-      const id=randomUUID(),timeout=task.op==='verification'?6000:task.op==='pages'?16_000:21_000
+      const id=randomUUID(),timeout=task.op==='verification'?6000:task.op==='pages'?16_000:remaining
       const done=()=>{clearTimeout(timer);link.jobs.delete(id);link.wake?.()}
       const timer=setTimeout(()=>{done();reject(new Error(offline))},timeout).unref()
       link.jobs.set(id,{id,task,expires:Date.now()+timeout,sent:false,
@@ -232,7 +259,14 @@ export class MacRelay implements ComicSource {
   }
   async downloadSource(url:string,options:SourceImageRequest={}){
     if(!options.chapterUrl||!this.useMac())return this.source.downloadSource(url,options)
-    const body=await this.request({op:'page',chapter:options.chapterUrl,position:options.pagePosition??0}) as Buffer
+    const task={op:'page' as const,chapter:options.chapterUrl,position:options.pagePosition??0}
+    const deadline=Date.now()+21_000
+    const link=this.links.get(this.current()!)
+    const body=await this.request(task).catch(error=>{
+      const remaining=deadline-Date.now()
+      if(!(error instanceof PageTimeout)||remaining<4_000||!this.useMac()||this.links.get(this.current()!)!==link)throw error
+      return this.request(task,remaining)
+    }) as Buffer
     const meta=await sharp(body,{limitInputPixels:32_000_000}).metadata().catch(()=>null)
     if(!meta?.width||!meta.height||!meta.format||!['webp','png','jpeg','avif','heif'].includes(meta.format)||
        meta.width>8192||meta.height>32768||meta.width*meta.height>32_000_000||(meta.pages??1)>1)throw invalid()

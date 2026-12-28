@@ -145,9 +145,10 @@ test('a cold strip starts visible reads first, fills around slow pages and cance
   let release
   const held=new Promise(resolve=>{release=resolve})
   await page.route('**/source-image?*',async route=>{
-    const position=Number(new URL(route.request().url()).searchParams.get('position'))
+    const params=new URL(route.request().url()).searchParams
+    const position=Number(params.get('position'))
     if(position<=2)await held
-    if(position===3)return route.fulfill({status:503,json:{error:'圖片暫時無法取得'},headers})
+    if(position===3&&!params.has('retry'))return route.fulfill({status:503,json:{error:'圖片暫時無法取得'},headers})
     return route.fulfill({body:picture,contentType:'image/webp',headers})
   })
   const ready=n=>page.locator('.page.ready[data-index="'+(n-1)+'"]').waitFor({state:'attached'})
@@ -157,6 +158,8 @@ test('a cold strip starts visible reads first, fills around slow pages and cance
     await page.goto(home+'?book=demo&read=42')
     await ready(6)
     assert.deepEqual(await reads(),[1,2,3,4,5,6])
+    await ready(3)
+    assert.deepEqual(await reads(),[1,2,3,4,5,6,3])
     await jump(12)
     await ready(12)
     assert.equal(await page.evaluate(()=>window.reads.slice(0,2).every(r=>r.signal.aborted)),true)
@@ -174,6 +177,46 @@ test('a cold strip starts visible reads first, fills around slow pages and cance
     await ready(5)
     await page.waitForFunction(()=>window.reads.filter(r=>r.position===1).every(r=>r.signal.aborted))
   }finally{release()}
+})
+
+test('an offscreen failure gets one idle retry, never on access refusal or a server cooldown',async t=>{
+  const {page,home}=await androidReader(t)
+  await page.clock.install({time:new Date('2026-01-01T00:00:00Z')})
+  await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'))
+  const image=/\/media\/original\/42\/2(?:\?|$)/
+  const failed=()=>page.locator('.page.error[hidden]').waitFor({state:'attached'})
+  let response
+  const calls=[]
+  await page.route(image,route=>{
+    calls.push(route.request().url())
+    return route.fulfill(response)
+  })
+  const open=async()=>{
+    calls.length=0
+    await page.goto(home+'?book=demo&read=42&layout=single')
+    await failed()
+    assert.equal(calls.length,1)
+  }
+  response={status:503,json:{error:'圖片暫時無法取得'}}
+  await open()
+  await page.clock.fastForward(1199)
+  assert.equal(calls.length,1)
+  const retried=page.waitForResponse(image)
+  await page.clock.fastForward(1)
+  await retried
+  await failed()
+  await page.clock.fastForward(120_000)
+  assert.equal(calls.length,2)
+  assert.match(calls[1],/\?retry=\d+$/)
+  for(response of [
+    {status:401},{status:403},
+    {status:503,json:{error:'Comix 拒絕存取（403）'}},
+    {status:429,headers:{'Retry-After':'60'},json:{error:'稍後再試'}}
+  ]){
+    await open()
+    await page.clock.fastForward(30_000)
+    assert.equal(calls.length,1)
+  }
 })
 
 test('Android reader chapter navigation',async t=>{
