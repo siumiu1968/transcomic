@@ -18,8 +18,9 @@ function fixture(t:TestContext){
   const other={async book(){calls++;throw Error('未配對')},async close(){}} as unknown as ComicSource
   const relay=new MacRelay(other,{getChapter:()=>undefined} as unknown as Store,()=>undefined)
   const app=express()
+  let requests=0
   app.use(express.json())
-  app.use((req,res,next)=>{res.locals.accountId=req.get('owner')||'A';relay.run(res.locals.accountId,next)})
+  app.use((req,res,next)=>{requests++;res.locals.accountId=req.get('owner')||'A';relay.run(res.locals.accountId,next)})
   app.use(relay.router(req=>!req.get('guest')))
   const server=app.listen(0,'127.0.0.1')
   t.after(async()=>{relay.stop();server.closeAllConnections();server.close()})
@@ -34,7 +35,7 @@ function fixture(t:TestContext){
   }
   const run=<T>(fn:()=>T)=>relay.run('A',fn)
   const poll=async()=>{const res=await post('poll');assert.equal(res.status,200);return res.json()}
-  return {relay,post,run,poll,calls:()=>calls}
+  return {relay,post,run,poll,calls:()=>calls,requests:()=>requests}
 }
 
 test('Mac only dispatches scoped same-origin admin jobs once and rejects duplicate devices',async t=>{
@@ -99,10 +100,60 @@ test('Mac validates visible search, chapter, dimensions, binary image and verifi
   await send({error:'rate'})
   await denied
   await post('disconnect')
+  await assert.rejects(run(()=>relay.book('ab')),/上限/)
   await poll()
   await assert.rejects(run(()=>relay.book('ab')),/上限/)
   assert.equal(calls(),0)
 })
+test('Mac batches only requested pages of one chapter, with four slots and v1 compatibility',async t=>{
+  const {relay,post,run,poll}=fixture(t)
+  await poll()
+  const batch=async()=>await (await post('poll',undefined,{'X-Transcomic-Batch':'1'})).json()
+  const reads=run(()=>Promise.all([1,2,3,4,5,6].map(pagePosition=>
+    relay.downloadSource('',{chapterUrl:pagePosition===3?'/title/ab-other/71-chapter-2':chapter.url,pagePosition}))))
+  const first=await poll()
+  assert.equal(first.task.position,1)
+  assert.equal(first.others,undefined)
+  const next=await batch()
+  const jobs=[first,next,...next.others]
+  assert.deepEqual(jobs.map(j=>j.task.position),[1,2,4,5])
+  const png=await sharp({create:{width:13,height:9,channels:3,background:'white'}}).png().toBuffer()
+  const reply=async(id:string)=>assert.equal((await post('reply/'+id,png)).status,204)
+  const waiting=batch()
+  await reply(jobs[3].id)
+  const third=await waiting
+  assert.equal(third.task.position,3)
+  assert.equal(third.others,undefined)
+  await Promise.all([...jobs.slice(0,3),third].map(j=>reply(j.id)))
+  const last=await batch()
+  assert.equal(last.task.position,6)
+  await reply(last.id)
+  assert.equal((await reads).length,6)
+})
+
+test('one stale long poll is superseded, not a disconnect, and a reply does not waste an idle poll',async t=>{
+  const {relay,post,run,poll,requests}=fixture(t)
+  await poll()
+  const reading=run(()=>relay.book('ab'))
+  const job=await poll()
+  const waitFor=async(n:number)=>{
+    for(let turn=0;turn<100&&requests()<n;turn++)await new Promise(r=>setTimeout(r,5))
+    assert.equal(requests(),n)
+  }
+  const stale=poll()
+  await waitFor(3)
+  const fresh=poll()
+  await waitFor(4)
+  assert.deepEqual(await stale,{})
+  await post('reply/'+job.id,{data:book})
+  await reading
+  const next=run(()=>relay.book('ab'))
+  const current=await fresh
+  assert.ok(current.id&&current.id!==job.id)
+  await post('reply/'+current.id,{data:book})
+  await next
+})
+
 test('Mac never substitutes a rating, page or total from an inconsistent search',()=>{
   const valid={items:[{hid:'ab',title:'範例'}],selectedRatings:['safe'],meta:{page:1,total:1,lastPage:1,hasNext:false}}
   const filters={content_rating:'safe'}

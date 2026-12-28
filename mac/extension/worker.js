@@ -55,6 +55,17 @@ function matches(url,t){
     return u.origin===origin&&u.pathname==='/browse'&&!u.username&&!u.password
   }catch{return false}
 }
+// Start the read inside Chrome's callback while the temporary file is
+// available. A missing snapshot must not invalidate nearby canvas pages.
+function snapshot(tabId){
+  return new Promise((resolve,reject)=>{
+    chrome.pageCapture.saveAsMHTML({tabId},file=>{
+      if(chrome.runtime.lastError||!file?.size){resolve('');return}
+      if(file.size>256*1024*1024){reject(Error('size'));return}
+      file.text().then(resolve,()=>resolve(''))
+    })
+  })
+}
 async function current(slot){
   const tab=await chrome.tabs.get(slot.id).catch(()=>null)
   return !!tab&&matches(tab.url,slot.target)&&(!tab.pendingUrl||matches(tab.pendingUrl,slot.target))
@@ -77,7 +88,7 @@ chrome.runtime.onConnect.addListener(port=>{
   const live=()=>owner===port
   const send=msg=>{if(live())port.postMessage(msg)}
   let blocked,completed=false,chain=Promise.resolve(),cooldown=0
-  const tabs=new Map()
+  const tabs=new Map(),pages=new Map()
   const retire=slot=>{
     if(tabs.get(slot.type)===slot)tabs.delete(slot.type)
     return release(slot)
@@ -89,6 +100,7 @@ chrome.runtime.onConnect.addListener(port=>{
   port.onDisconnect.addListener(()=>{
     if(!live())return
     owner=null
+    pages.clear()
     for(const slot of tabs.values())void retire(slot)
   })
   async function tabFor(target,task){
@@ -107,13 +119,47 @@ chrome.runtime.onConnect.addListener(port=>{
     tabs.set(type,slot)
     return slot
   }
-  async function message(slot,kind){
+  async function message(slot,kind,task=slot.task){
     if(!live())return invalid
     const tab=await chrome.tabs.get(slot.id).catch(()=>null)
     if(!tab||tab.pendingUrl&&!matches(tab.pendingUrl,slot.target))return invalid
     if(!tab.url||tab.url==='about:blank'||tab.pendingUrl)return tab.status==='complete'&&!tab.pendingUrl?invalid:{error:'loading'}
     if(!matches(tab.url,slot.target))return invalid
-    return chrome.tabs.sendMessage(slot.id,{kind,task:slot.task},{frameId:0}).catch(()=>({error:'loading'}))
+    return chrome.tabs.sendMessage(slot.id,{kind,task},{frameId:0}).catch(()=>({error:'loading'}))
+  }
+  // Only the first position may scroll. Inspect requested neighbours already
+  // displayed in this chapter without moving the source out from under it.
+  async function readPages(slot,id){
+    const peers=[...pages.values()].filter(j=>j.id!==id&&j.expires>Date.now()&&
+      j.task.chapter===slot.task.chapter).slice(0,3)
+    const [first,...rest]=await Promise.all([message(slot,'read'),...peers.map(j=>message(slot,'peek',j.task))])
+    const results=[first,...rest]
+    const stop=results.find(r=>['denied','rate','verification'].includes(r?.error))
+    if(stop)return stop
+    if(!results.some(r=>r?.data))return first
+    if(!live()||!await current(slot))return invalid
+    const sources=[...new Set(results.map(r=>r?.data?.src).filter(Boolean))]
+    // One local snapshot for all requested, fully rendered images. Neither
+    // the archive nor an address is returned, and no off-site fetch is made.
+    let captured=new Map()
+    if(sources.length){
+      // Chrome can report an image as decoded just before it appears in
+      // the local snapshot. Recheck that tab without reloading it.
+      const archive=await snapshot(slot.id)
+      if(archive)captured=extractPages(archive,sources)
+    }
+    if(!live()||!await current(slot))return invalid
+    const page=r=>{
+      if(!r?.data)return r??invalid
+      const image=r.data.image??captured.get(sources.indexOf(r.data.src))
+      if(!image&&r.data.src)return {error:'snapshot'}
+      return image&&image.length<=11184812?{image}:invalid
+    }
+    for(const [i,job] of peers.entries()){
+      const result=page(rest[i])
+      if(result.image&&job.expires>Date.now()&&pages.delete(job.id))send({kind:'reply',id:job.id,result})
+    }
+    return page(first)
   }
   async function verify(focus){
     const slot=blocked
@@ -130,7 +176,7 @@ chrome.runtime.onConnect.addListener(port=>{
     if(result?.error==='denied'||result?.error==='rate'){cooldown=Date.now()+300_000;return result}
     return {data:{pending:false,completed}}
   }
-  async function read(task,expires){
+  async function read(task,expires,id){
     if(!live()||Date.now()>=expires)return invalid
     if(task?.op==='verification')return verify(task.focus===true)
     if(cooldown>Date.now())return {error:'denied'}
@@ -143,11 +189,16 @@ chrome.runtime.onConnect.addListener(port=>{
     if(!target)return invalid
     const slot=await tabFor(target,task)
     if(!slot)return invalid
+    let missed=0
     try{
       while(live()&&Date.now()<expires){
-        const result=await message(slot,'read')
-        if(result?.error==='loading'){await wait(350);continue}
+        const result=task.op==='page'?await readPages(slot,id):await message(slot,'read')
+        if(result?.error==='loading'){await wait(task.op==='page'?180:350);continue}
         if(!live()||!await current(slot))return invalid
+        if(result?.error==='snapshot'&&missed<2){
+          await wait(++missed===1?180:540)
+          continue
+        }
         if(result?.error==='verification'){
           blocked=slot;completed=false
           send({kind:'verify',pending:true})
@@ -155,17 +206,7 @@ chrome.runtime.onConnect.addListener(port=>{
           return {error:'verification'}
         }
         if(result?.error==='denied'||result?.error==='rate'){cooldown=Date.now()+300_000;return result}
-        if(!result?.data)return invalid
-        if(task.op!=='page')return result
-        // The archive and all resource addresses stay on this Mac.
-        let image=result.data.image
-        if(result.data.src){
-          const archive=await chrome.pageCapture.saveAsMHTML({tabId:slot.id})
-          if(!archive||archive.size>256*1024*1024)return invalid
-          image=extractPages(await archive.text(),[result.data.src]).get(0)
-        }
-        if(!live()||!image||image.length>11184812||!await current(slot))return invalid
-        return {image}
+        return result?.data||result?.image?result:invalid
       }
       return {error:'timeout'}
     }finally{
@@ -178,9 +219,16 @@ chrome.runtime.onConnect.addListener(port=>{
     if(msg.kind==='heartbeat'){if(blocked)void verify(false).catch(()=>{});return}
     if(msg.kind!=='job'||typeof msg.id!=='string')return
     const expires=Date.now()+Math.min(25_000,Math.max(0,msg.ttl))
+    const isPage=msg.task?.op==='page'
+    if(isPage){
+      if(!targetOf(msg.task)||pages.has(msg.id)||pages.size>=8){send({kind:'reply',id:msg.id,result:invalid});return}
+      pages.set(msg.id,{id:msg.id,task:msg.task,expires})
+    }
     const work=async()=>{
+      if(!live()||isPage&&!pages.has(msg.id))return
       let result
-      try{result=await read(msg.task,expires)}catch{result=invalid}
+      try{result=await read(msg.task,expires,msg.id)}catch{result=invalid}
+      if(isPage)pages.delete(msg.id)
       send({kind:'reply',id:msg.id,result})
     }
     if(msg.task?.op==='verification')void work()

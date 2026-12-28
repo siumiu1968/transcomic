@@ -123,7 +123,7 @@
     return {data}
   }
 
-  function reader(task){
+  function reader(task,peek){
     const rows=[...document.querySelectorAll('.rpage-page[data-page]')]
     if(!valid(rows.length)||rows.some((row,i)=>Number(row.dataset.page)!==i+1))return invalid
     const sizes=rows.map(r=>r.style.aspectRatio.replace(/^auto\s+/,'').split('/').map(Number))
@@ -145,16 +145,17 @@
       return {data:{image:png.slice(22),contentType:'image/png',width,height}}
     }
     if(row.classList.contains('is-errored'))return invalid
-    row.scrollIntoView({behavior:'instant',block:'center'})
+    if(!peek)row.scrollIntoView({behavior:'instant',block:'center'})
     return loading
   }
 
   chrome.runtime.onMessage.addListener((message,sender,reply)=>{
-    if(sender.id!==chrome.runtime.id||sender.tab||!['probe','read'].includes(message?.kind)||
+    if(sender.id!==chrome.runtime.id||sender.tab||!['probe','read','peek'].includes(message?.kind)||
+      (message.kind==='peek'&&message.task?.op!=='page')||
       !['book','pages','page'].includes(message?.task?.op))return
     try{
       const task=message.task,state=probe(task)
-      reply(message.kind==='probe'||state.error?state:task.op==='book'?catalogue(task):reader(task))
+      reply(message.kind==='probe'||state.error?state:task.op==='book'?catalogue(task):reader(task,message.kind==='peek'))
     }catch{reply(invalid)}
     return true
   })

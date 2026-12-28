@@ -13,7 +13,7 @@ import type { SourceChapter, SourceSeries } from './types.js'
 type Task=Exclude<Operation,{op:'suggest'|'cover'|'discover'}>
 type Work={id:string;task:Task;expires:number;sent:boolean;finish:(value:unknown)=>void;fail:(error:Error)=>void}
 type Reply={data?:unknown;error?:unknown}
-type Link={device:string;timer:NodeJS.Timeout;jobs:Map<string,Work>;wake?:()=>void}
+type Link={device:string;timer:NodeJS.Timeout;jobs:Map<string,Work>;wake?:(superseded?:boolean)=>void}
 const offline='Comix 無法連接這部 Mac，請確認 Chrome 已開啟轉接。'
 const invalid=()=>new Error('Comix 頁面未能完整讀取，請在 Mac 確認原站顯示正常。')
 const positive=(v:unknown,max:number):v is number=>Number.isSafeInteger(v)&&Number(v)>0&&Number(v)<=max
@@ -50,6 +50,14 @@ export class MacRelay implements ComicSource {
   run<T>(id:string,fn:()=>T){return this.account.run(id,fn)}
   current(){return this.account.getStore()}
   connected(){return this.links.has(this.account.getStore()??'')}
+  private useMac(){
+    const id=this.current()
+    if(!id)return false
+    const pause=this.pauses.get(id)
+    if(pause&&pause.until>Date.now())throw pause
+    if(pause)this.pauses.delete(id)
+    return this.links.has(id)
+  }
   private disconnect(id:string,link:Link){
     if(this.links.get(id)!==link)return
     this.links.delete(id)
@@ -94,26 +102,43 @@ export class MacRelay implements ComicSource {
         return jobs.find(j=>!j.sent&&j.task.op==='verification')??
           (jobs.filter(j=>j.sent).length<4?jobs.find(j=>!j.sent):undefined)
       }
-      if(link.wake){res.status(409).end();return}
+      // A fresh poll from the same device replaces a stale HTTP connection.
+      // Never let two long polls claim the same work.
+      link.wake?.(true)
       if(!take()){
-        await new Promise<void>(resolve=>{
-          const wake=()=>{
+        const replaced=await new Promise<boolean>(resolve=>{
+          const finish=(superseded=false)=>{
             clearTimeout(timer)
             if(link.wake===wake)delete link.wake
-            res.off('close',wake)
-            resolve()
+            res.off('close',closed)
+            resolve(superseded)
           }
-          const timer=setTimeout(wake,12_000)
+          const closed=()=>finish(true)
+          const wake=(superseded=false)=>{
+            if(superseded||this.links.get(id)!==link||take())finish(superseded)
+          }
+          const timer=setTimeout(finish,12_000)
           link.wake=wake
-          res.once('close',wake)
+          res.once('close',closed)
         })
+        if(replaced){if(!res.destroyed&&!res.writableEnded)res.json({});return}
       }
       if(res.destroyed||res.writableEnded)return
       const work=take()
       if(!work||this.links.get(id)!==link){res.json({});return}
       work.sent=true
       const task=work.task
-      res.json({id:work.id,ttl:work.expires-Date.now(),task:task.op==='search'?
+      const others=[]
+      if(task.op==='page'&&req.get('X-Transcomic-Batch')==='1'){
+        let slots=4-[...link.jobs.values()].filter(j=>j.sent).length
+        for(const j of link.jobs.values()){
+          if(slots<=0)break
+          if(j.sent||j.task.op!=='page'||j.task.chapter!==task.chapter)continue
+          j.sent=true;slots--
+          others.push({id:j.id,ttl:j.expires-Date.now(),task:j.task})
+        }
+      }
+      res.json({id:work.id,ttl:work.expires-Date.now(),others:others.length?others:undefined,task:task.op==='search'?
         {...task,path:browsePath(task.query,task.page,task.filters)}:task})
     })
     api.post('/disconnect',(_req,res)=>{
@@ -148,9 +173,6 @@ export class MacRelay implements ComicSource {
     if(!allowedOperation(task))throw invalid()
     if(task.op!=='verification'){
       checkAccess(task.op==='book'?task.hid:undefined)
-      const pause=this.pauses.get(account)
-      if(pause&&pause.until>Date.now())throw pause
-      this.pauses.delete(account)
     }
     if(link.jobs.size>=(task.op==='verification'?28:24))throw new Error('Comix 正在載入其他頁面，請稍後再試。')
     return new Promise((resolve,reject)=>{
@@ -169,7 +191,7 @@ export class MacRelay implements ComicSource {
   discover(){return this.source.discover()}
   suggest(type:TermType,text:string){return this.source.suggest(type,text)}
   async search(query:string,page=1,filters:Filters={}){
-    if(!this.connected())return this.source.search(query,page,filters)
+    if(!this.useMac())return this.source.search(query,page,filters)
     const result=searchResult(await this.request({op:'search',query,page,filters}),page,filters)
     for(const item of result.items){
       this.previews.set(this.account.getStore()+'/'+item.hid,item)
@@ -178,7 +200,7 @@ export class MacRelay implements ComicSource {
     return result
   }
   async book(hid:string,page=1,query=''){
-    if(!this.connected())return this.source.book(hid,page,query)
+    if(!this.useMac())return this.source.book(hid,page,query)
     const value=await this.request({op:'book',hid,page,query}) as Partial<SourceSeries>&{
       page:number;total:number;links:unknown[];cover?:string}
     if(value.page!==page)throw invalid()
@@ -199,7 +221,7 @@ export class MacRelay implements ComicSource {
     return result
   }
   async getChapterPages(chapter:Pick<SourceChapter,'id'|'url'>){
-    if(!this.connected())return this.source.getChapterPages(chapter)
+    if(!this.useMac())return this.source.getChapterPages(chapter)
     const {sizes}=await this.request({op:'pages',chapter:{id:chapter.id,url:chapter.url}}) as {sizes:unknown}
     if(!Array.isArray(sizes)||!positive(sizes.length,1000))throw invalid()
     return sizes.map((size,i)=>{
@@ -209,7 +231,7 @@ export class MacRelay implements ComicSource {
     })
   }
   async downloadSource(url:string,options:SourceImageRequest={}){
-    if(!options.chapterUrl||!this.connected())return this.source.downloadSource(url,options)
+    if(!options.chapterUrl||!this.useMac())return this.source.downloadSource(url,options)
     const body=await this.request({op:'page',chapter:options.chapterUrl,position:options.pagePosition??0}) as Buffer
     const meta=await sharp(body,{limitInputPixels:32_000_000}).metadata().catch(()=>null)
     if(!meta?.width||!meta.height||!meta.format||!['webp','png','jpeg','avif','heif'].includes(meta.format)||

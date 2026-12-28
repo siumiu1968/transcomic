@@ -18,14 +18,15 @@
   const display=()=>waiting?show('verify','等待驗證','請在這部 Mac 的 Comix 分頁完成驗證，然後返回閱讀。'):
     show('online','已連線',active)
   const headers=()=>({'X-Transcomic-Scope':scope,'X-Transcomic-Device':device})
-  const stop=(notify=true)=>{
+  const stop=(notify=true,keepPort=false)=>{
     controller?.abort()
     controller=null
     clearTimeout(timer)
     clearInterval(heartbeat)
-    if(port){const p=port;port=null;p.disconnect()}
+    if(port&&!keepPort){const p=port;port=null;p.disconnect()}
     if(notify&&paired&&scope)void fetch(base+'disconnect',{method:'POST',headers:headers(),keepalive:true,redirect:'error'}).catch(()=>{})
-    paired=false;waiting=false
+    paired=false
+    if(!keepPort)waiting=false
   }
   const pause=message=>{
     paused=true
@@ -34,14 +35,16 @@
   }
   const reconnect=()=>{
     if(paused)return
-    stop(false)
+    // Keep the owner and its chapter tab while the HTTP connection recovers.
+    stop(false,true)
     show('off','正在重新連線','請保持 Chrome 開啟。連線恢復後會自動繼續。')
     timer=setTimeout(start,Math.min(15_000,1000*2**Math.min(retries++,4)))
   }
   async function request(action,signal,body){
     const response=await fetch(base+action,{
       method:action==='status'?'GET':'POST',
-      headers:{...(scope?headers():{}),...(body?{'Content-Type':body instanceof Uint8Array?'application/octet-stream':'application/json'}:{})},
+      headers:{...(scope?headers():{}),...(action==='poll'?{'X-Transcomic-Batch':'1'}:{}),
+        ...(body?{'Content-Type':body instanceof Uint8Array?'application/octet-stream':'application/json'}:{})},
       credentials:'same-origin',redirect:'manual',cache:'no-store',body,
       signal:AbortSignal.any([signal,AbortSignal.timeout(24_000)])
     })
@@ -60,7 +63,7 @@
   }
   async function postReply(msg,signal){
     const data=msg.result
-    const body=data?.image?Uint8Array.from(atob(data.image),ch=>ch.charCodeAt(0)):JSON.stringify(data)
+    const body=data?.image?(Uint8Array.fromBase64?.(data.image)??Uint8Array.from(atob(data.image),ch=>ch.charCodeAt(0))):JSON.stringify(data)
     await request('reply/'+msg.id,signal,body)
   }
   async function poll(signal){
@@ -69,18 +72,47 @@
       const job=await res.json()
       if(signal.aborted)return
       if(!paired){paired=true;retries=0;display()}
-      if(job.id)port.postMessage({kind:'job',...job})
+      if(job.id){
+        const {others,...first}=job
+        port.postMessage({...first,kind:'job'})
+        for(const item of (others??[]).slice(0,3))port.postMessage({...item,kind:'job'})
+      }
       else port.postMessage({kind:'heartbeat'})
     }
   }
   async function start(){
-    stop(false)
+    stop(false,true)
     if(paused)return
     controller=new AbortController()
     const signal=controller.signal
     const failed=()=>{if(!signal.aborted)reconnect()}
     show('wait','正在連線','正在確認 TransComic 帳戶。')
     try{
+      if(!port){
+        const channel=port=chrome.runtime.connect({name:'mac-reader'})
+        const ready=new Promise(resolve=>{
+          channel.onDisconnect.addListener(()=>{
+            if(port!==channel)return
+            port=null
+            resolve(false)
+            if(!controller?.signal.aborted)reconnect()
+          })
+          channel.onMessage.addListener(msg=>{
+            if(port!==channel)return
+            if(msg.kind==='duplicate'){
+              pause('另一個分頁正在轉接。')
+              resolve(false)
+              return
+            }
+            if(msg.kind==='ready'){resolve(true);return}
+            const connection=controller.signal
+            if(connection.aborted||!paired)return
+            if(msg.kind==='verify'){waiting=msg.pending;display()}
+            if(msg.kind==='reply')void postReply(msg,connection).catch(()=>{if(!connection.aborted)reconnect()})
+          })
+        })
+        if(!await ready||signal.aborted)return
+      }
       const res=await request('status',signal)
       const id=res.headers.get('X-Transcomic-Scope')
       if(!/^[a-f0-9]{64}$/.test(id)||!(await res.json()).available)throw Error('目前無法轉接')
@@ -90,18 +122,8 @@
       if(!stored.account)await chrome.storage.local.set({account:id})
       if(signal.aborted)return
       scope=id
-      port=chrome.runtime.connect({name:'mac-reader'})
-      port.onDisconnect.addListener(failed)
-      port.onMessage.addListener(msg=>{
-        if(signal.aborted)return
-        if(msg.kind==='duplicate'){pause('另一個分頁正在轉接，請關閉此分頁。');return}
-        if(msg.kind==='ready'){
-          heartbeat=setInterval(()=>port?.postMessage({kind:'heartbeat'}),15_000)
-          void poll(signal).catch(failed)
-        }
-        if(msg.kind==='verify'){waiting=msg.pending;display()}
-        if(msg.kind==='reply')void postReply(msg,signal).catch(failed)
-      })
+      heartbeat=setInterval(()=>port?.postMessage({kind:'heartbeat'}),15_000)
+      void poll(signal).catch(failed)
     }catch{failed()}
   }
   focus.onclick=event=>{if(event.isTrusted)port?.postMessage({kind:'focus'})}
