@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
+import { execFileSync,spawn } from 'node:child_process'
+import { setTimeout as delay } from 'node:timers/promises'
 import { once } from 'node:events'
 import { createServer } from 'node:https'
 import { X509Certificate,createHash } from 'node:crypto'
@@ -19,14 +20,20 @@ const home='https://aulama.org/transcomic/mac.html'
 const base='/transcomic/api/mac'
 const owner='a'.repeat(64)
 const chapter={id:45,url:'/title/ab-test/45-chapter-1'}
+const nextChapter={id:46,url:'/title/ab-test/46-chapter-2'}
+const denied={id:47,url:'/title/ab-test/47-chapter-3'}
 const book='<h1>測試</h1><div class="mpage__chapters"><div class="mchap-item"><a class="mchap-row__primary" href="'+chapter.url+'">Ch.1</a></div></div>'
 const src='https://test.invalid/hi/page01'
 const doc='<div class="rpage-page" data-page="1" style="aspect-ratio: 60/100"><img src="'+src+'"></div>'+
   '<div class="rpage-page" data-page="2" style="aspect-ratio: 60/100"><canvas width="60" height="100"></canvas></div>'+
   '<div class="rpage-page" data-page="3" style="aspect-ratio: 60/100"></div>'+
-  '<div class="rpage-page" data-page="4" style="aspect-ratio: 60/100"><img src="https://test.invalid/hi/page04"></div>'
+  '<div class="rpage-page" data-page="4" style="aspect-ratio: 60/100"></div>'+
+  '<script>const row=document.querySelector("[data-page=\\"4\\"]");'+
+  'function lazy(){if(!document.hidden && !row.firstChild && row.getBoundingClientRect().top<innerHeight){'+
+  'const img=new Image();img.src="https://test.invalid/hi/page04";row.append(img)}}'+
+  'addEventListener("scroll",lazy);document.addEventListener("visibilitychange",lazy)</script>'
 
-test('Packaged Mac extension uses a dedicated Chrome tab, handles manual verification, pauses and reconnects locally',{
+test('Mac reader lazy-loads in one unfocused window and respects verification, pauses and user navigation',{
   timeout:65_000,skip:!existsSync(binary)&&'Set BROWSER_EXECUTABLE_PATH to run the isolated extension test',
 },async t=>{
   const dir=mkdtempSync(path.join(tmpdir(),'tc-mac-'))
@@ -38,7 +45,7 @@ test('Packaged Mac extension uses a dedicated Chrome tab, handles manual verific
   let interrupt=false,grouped=false
   let phase='connect'
   app.post(base+'/reply/:id',(req,_res,next)=>{
-    if(req.body?.error&&req.body.error!=='verification')t.diagnostic(phase+' '+req.body.error)
+    if(req.body?.error&&req.body.error!=='verification'&&!phase.startsWith('manual '))t.diagnostic(phase+' '+req.body.error)
     next()
   })
   app.post(base+'/poll',(_req,res,next)=>{
@@ -64,8 +71,9 @@ test('Packaged Mac extension uses a dedicated Chrome tab, handles manual verific
   app.get('/transcomic/mac.html',(_req,res)=>res.type('html').send(readFileSync('public/mac.html')))
   app.get(['/hi/page01','/transcomic/icon-1954c1ff.png'],(_req,res)=>res.type('png').send(png))
   app.get('/hi/page04',(_req,res)=>res.type('png').send(last))
-  app.get(['/title/ab',chapter.url],(req,res)=>{
+  app.get(['/title/ab',chapter.url,nextChapter.url,denied.url],(req,res)=>{
     requests.push(req.path)
+    if(req.path===denied.url){res.status(403).type('html').send('<h1>403 Forbidden</h1>');return}
     const html=req.path==='/title/ab'?'<h1>Security verification</h1>':doc
     res.type('html').send('<!doctype html><body>'+html+'</body>')
   })
@@ -76,16 +84,26 @@ test('Packaged Mac extension uses a dedicated Chrome tab, handles manual verific
   assert.ok(address&&typeof address!=='string')
   const mapping=['comix.li','aulama.org','test.invalid'].map(host=>'MAP '+host+' 127.0.0.1:'+address.port).join(', ')
   execFileSync(process.execPath,['mac/package.mjs',ext])
-  // This is an isolated test profile. Each allowed origin resolves only to the local fixture.
-  const chrome=await chromium.launchPersistentContext(path.join(dir,'profile'),{
-    executablePath:binary,headless:true,args:['--disable-extensions-except='+ext,'--load-extension='+ext,
-      '--host-resolver-rules='+mapping+', MAP * ~NOTFOUND','--ignore-certificate-errors-spki-list='+pin,
-      '--disable-background-networking','--no-first-run'],
-    viewport:{width:420,height:760},
-  })
+  // launchPersistentContext forces every tab to appear focused. Attach with
+  // noDefaults to a disposable, locally routed browser for real visibility.
+  const profile=path.join(dir,'profile')
+  const child=spawn(binary,['--headless=new','--user-data-dir='+profile,'--remote-debugging-port=0',
+    '--disable-extensions-except='+ext,'--load-extension='+ext,'--window-size=760,800',
+    '--host-resolver-rules='+mapping+', MAP * ~NOTFOUND','--ignore-certificate-errors-spki-list='+pin,
+    '--disable-background-networking','--no-first-run','--no-default-browser-check','about:blank'],{stdio:'ignore'})
+  const closed=once(child,'exit')
+  t.after(async()=>{if(child.exitCode===null&&child.signalCode===null)child.kill();await closed})
+  const portFile=path.join(profile,'DevToolsActivePort')
+  for(let i=0;i<100&&!existsSync(portFile);i++)await delay(50)
+  const [port,endpoint]=readFileSync(portFile,'utf8').split('\n')
+  const browser=await chromium.connectOverCDP('ws://127.0.0.1:'+port+endpoint,{noDefaults:true,isLocal:true})
+  const chrome=browser.contexts()[0]
   try{
-    if(!chrome.serviceWorkers().length)await chrome.waitForEvent('serviceworker',{timeout:6000})
-    const page=chrome.pages().find(p=>p.url()===home)??await chrome.waitForEvent('page',{predicate:p=>p.url()===home,timeout:8000})
+    const relayWorker=()=>chrome.serviceWorkers().find(worker=>worker.url().endsWith('/worker.js'))
+    if(!relayWorker())await chrome.waitForEvent('serviceworker',{predicate:w=>w.url().endsWith('/worker.js'),timeout:6000})
+    for(let i=0;i<120&&!chrome.pages().some(p=>p.url()===home);i++)await delay(50)
+    const page=chrome.pages().find(p=>p.url()===home)
+    assert.ok(page)
     const ready=()=>page.getByText('已連線',{exact:true}).waitFor({timeout:7000})
     await ready()
     const run=<T>(f:()=>T)=>relay.run(owner,f)
@@ -114,8 +132,31 @@ test('Packaged Mac extension uses a dedicated Chrome tab, handles manual verific
     assert.deepEqual(await run(()=>relay.verificationState(false)),{pending:false,completed:true})
     phase='catalogue'
     assert.equal((await run(()=>relay.book('ab'))).chapters[0].id,45)
+    await page.bringToFront()
+    const worker=relayWorker()
+    assert.ok(worker)
+    const focused=()=>worker.evaluate(async()=>{
+      const api=(globalThis as any).chrome
+      const window=await api.windows.getLastFocused()
+      const [active]=await api.tabs.query({windowId:window.id,active:true})
+      return {window:window.id,tab:active.id}
+    })
+    const main=await focused()
+    const readerWindow=()=>worker.evaluate(async()=>{
+      const windows=await (globalThis as any).chrome.windows.getAll({populate:true,windowTypes:['popup']})
+      return windows.map((w:any)=>({id:w.id,focused:w.focused,active:w.tabs[0].active,url:w.tabs[0].url}))
+    })
     phase='chapter'
     assert.equal((await run(()=>relay.getChapterPages(chapter))).length,4)
+    const reader=chrome.pages().find(tab=>tab.url()==='https://comix.li'+chapter.url)
+    assert.ok(reader)
+    assert.equal(await reader.evaluate(()=>document.hidden),false,'a hidden tab cannot lazy-load page four')
+    assert.equal(await reader.locator('[data-page="4"] img').count(),0)
+    const [popup]=await readerWindow()
+    assert.ok(popup)
+    assert.notEqual(popup.id,main.window)
+    assert.deepEqual(await readerWindow(),[{id:popup.id,focused:false,active:true,url:'https://comix.li'+chapter.url}])
+    assert.deepEqual(await focused(),main)
     const read=(pagePosition:number)=>relay.downloadSource('',{chapterUrl:chapter.url,pagePosition})
     phase='batch'
     const [a,b,d]=await run(()=>Promise.all([1,2,4].map(read)))
@@ -124,7 +165,6 @@ test('Packaged Mac extension uses a dedicated Chrome tab, handles manual verific
     assert.ok(d.body.equals(last))
     assert.ok(grouped)
     phase='delayed local snapshot'
-    const worker=chrome.serviceWorkers()[0]
     await worker.evaluate(()=>{
       const capture=(globalThis as any).chrome.pageCapture
       const saved=capture.saveAsMHTML.bind(capture)
@@ -134,8 +174,6 @@ test('Packaged Mac extension uses a dedicated Chrome tab, handles manual verific
       }
     })
     assert.ok((await run(()=>read(1))).body.equals(png))
-    const reader=chrome.pages().find(tab=>tab.url()==='https://comix.li'+chapter.url)
-    assert.ok(reader)
     // The leading row has no image. Its neighbours must arrive before that
     // row becomes ready, even when the original poll has already returned.
     phase='slow'
@@ -154,7 +192,35 @@ test('Packaged Mac extension uses a dedicated Chrome tab, handles manual verific
     await ready()
     assert.ok((await run(()=>read(4))).body.equals(last))
     assert.deepEqual(requests,['/title/ab',chapter.url])
+    phase='switch chapter'
+    assert.equal((await run(()=>relay.getChapterPages(nextChapter))).length,4)
+    assert.equal(reader.url(),'https://comix.li'+nextChapter.url)
+    const readLast=()=>relay.downloadSource('',{chapterUrl:nextChapter.url,pagePosition:4})
+    assert.ok((await run(readLast)).body.equals(last))
+    assert.deepEqual(await readerWindow(),[{id:popup.id,focused:false,active:true,url:reader.url()}])
+    assert.deepEqual(await focused(),main)
+    phase='manual close'
+    await reader.close()
+    await assert.rejects(run(readLast))
+    await assert.rejects(run(readLast))
+    assert.deepEqual(await readerWindow(),[])
+    assert.deepEqual(requests,['/title/ab',chapter.url,nextChapter.url])
+    phase='manual navigation'
+    assert.equal((await run(()=>relay.getChapterPages(chapter))).length,4)
+    const moved=chrome.pages().find(tab=>tab.url()==='https://comix.li'+chapter.url)
+    assert.ok(moved)
+    await moved.goto('about:blank')
+    await assert.rejects(run(()=>read(4)))
+    assert.deepEqual(await focused(),main)
+    assert.equal((await run(()=>relay.getChapterPages(nextChapter))).length,4)
+    const closing=chrome.pages().find(tab=>tab.url()==='https://comix.li'+nextChapter.url)
+    assert.ok(closing)
+    const removed=closing.waitForEvent('close',{timeout:4000})
     await page.getByRole('button',{name:'暫停轉接'}).click()
+    await removed
+    assert.equal(moved.isClosed(),false)
+    assert.equal(moved.url(),'about:blank')
+    assert.deepEqual(await focused(),main)
     await page.getByText('已暫停',{exact:true}).waitFor()
     await page.reload()
     await page.getByText('已暫停',{exact:true}).waitFor({timeout:3000})
@@ -162,8 +228,17 @@ test('Packaged Mac extension uses a dedicated Chrome tab, handles manual verific
     await page.getByRole('button',{name:'繼續轉接'}).click()
     await ready()
     assert.equal(run(()=>relay.connected()),true)
+    phase='403'
+    await assert.rejects(run(()=>relay.getChapterPages(denied)),/403/)
+    const count=requests.length
+    await assert.rejects(run(()=>read(4)),/403/)
+    assert.equal(requests.length,count)
+    assert.equal(requests.at(-1),denied.url)
+    assert.deepEqual(await focused(),main)
   }finally{
     relay.stop()
-    await chrome.close()
+    await browser.close()
+    child.kill()
+    await closed
   }
 })

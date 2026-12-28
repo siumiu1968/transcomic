@@ -66,9 +66,12 @@ function snapshot(tabId){
     })
   })
 }
+function owned(tab,slot){
+  return !!tab&&tab.windowId===slot.windowId&&(slot.type!=='reader'||tab.active)
+}
 async function current(slot){
   const tab=await chrome.tabs.get(slot.id).catch(()=>null)
-  return !!tab&&matches(tab.url,slot.target)&&(!tab.pendingUrl||matches(tab.pendingUrl,slot.target))
+  return owned(tab,slot)&&matches(tab.url,slot.target)&&(!tab.pendingUrl||matches(tab.pendingUrl,slot.target))
 }
 async function release(slot){
   if(!slot)return
@@ -87,7 +90,7 @@ chrome.runtime.onConnect.addListener(port=>{
   owner=port
   const live=()=>owner===port
   const send=msg=>{if(live())port.postMessage(msg)}
-  let blocked,completed=false,chain=Promise.resolve(),cooldown=0
+  let blocked,completed=false,chain=Promise.resolve(),cooldown=0,dismissed
   const tabs=new Map(),pages=new Map()
   const retire=slot=>{
     if(tabs.get(slot.type)===slot)tabs.delete(slot.type)
@@ -105,16 +108,35 @@ chrome.runtime.onConnect.addListener(port=>{
   })
   async function tabFor(target,task){
     const type=target.chapter?'reader':target.hid?'title':'browse'
+    const url=origin+target.path
     let slot=tabs.get(type)
     if(slot){
       clearTimeout(slot.timer)
-      if(!await current(slot)){tabs.delete(type);return}
-      if(slot.target.key===target.key){slot.task=task;return slot}
-      await retire(slot)
+      if(!await current(slot)){
+        tabs.delete(type)
+        if(type!=='reader')return
+        dismissed=slot.target.key
+      }else if(slot.target.key===target.key){slot.task=task;return slot}
+      else if(type==='reader'){
+        if(!live())return
+        await chrome.tabs.update(slot.id,{url})
+        slot.target=target
+        slot.task=task
+        return slot
+      }else await retire(slot)
     }
     if(!live())return
-    const tab=await chrome.tabs.create({url:origin+target.path,active:false,windowId:sender.tab.windowId})
-    slot={type,id:tab.id,target,task}
+    let tab
+    if(type==='reader'){
+      // Comix stops lazy loading in hidden tabs. Keep one selected reader in
+      // its own unfocused window, without selecting anything in the user's.
+      if(dismissed===target.key&&task.op==='page')return
+      dismissed=undefined
+      const popup=await chrome.windows.create({url,type:'popup',focused:false,width:480,height:760})
+      tab=popup?.tabs?.[0]
+      if(!tab?.id)return
+    }else tab=await chrome.tabs.create({url,active:false,windowId:sender.tab.windowId})
+    slot={type,id:tab.id,windowId:tab.windowId,target,task}
     if(!live()){void release(slot);return}
     tabs.set(type,slot)
     return slot
@@ -122,7 +144,7 @@ chrome.runtime.onConnect.addListener(port=>{
   async function message(slot,kind,task=slot.task){
     if(!live())return invalid
     const tab=await chrome.tabs.get(slot.id).catch(()=>null)
-    if(!tab||tab.pendingUrl&&!matches(tab.pendingUrl,slot.target))return invalid
+    if(!owned(tab,slot)||tab.pendingUrl&&!matches(tab.pendingUrl,slot.target))return invalid
     if(!tab.url||tab.url==='about:blank'||tab.pendingUrl)return tab.status==='complete'&&!tab.pendingUrl?invalid:{error:'loading'}
     if(!matches(tab.url,slot.target))return invalid
     return chrome.tabs.sendMessage(slot.id,{kind,task},{frameId:0}).catch(()=>({error:'loading'}))
