@@ -2184,11 +2184,12 @@ test('an empty balloon next to a translated one keeps its original, but an unrea
 })
 
 test('a retry removes a whole source line already translated on the published side, never redoing that side',async t=>{
-  for(const guard of ['ok','unverified','no-proof','changed','unchanged','failed-review','focused']){
+  for(const guard of ['ok','unverified','no-proof','changed','unchanged','failed-review','focused','paper','paper-qa','paper-stale','paper-pair']){
     const {store,dir,batch,sourcePages,model,images,config}=await setup(t)
+    const paper=guard.startsWith('paper')
     const svg=Buffer.from(`<svg width="400" height="1600"><rect width="400" height="1600" fill="white"/>
       <circle cx="40" cy="200" r="34"/><circle cx="40" cy="1200" r="34"/>
-      <ellipse cx="200" cy="840" rx="117" ry="115" fill="#fff0ef" stroke="pink"/>
+      <ellipse cx="200" cy="840" rx="117" ry="115" fill="#fff0ef" stroke="pink" stroke-width="${paper?4:1}"/>
       <text x="155" y="793" font-size="20" fill="#e88eaf">I CAN'T</text>
       <text x="110" y="824" font-size="20" fill="#e88eaf">LEAVE YOU HERE.</text></svg>`)
     const originals=await Promise.all([0,1].map(i=>sharp(svg).extract({left:0,top:800*i,width:400,height:800}).png().toBuffer()))
@@ -2235,7 +2236,8 @@ test('a retry removes a whole source line already translated on the published si
       if(retry){
         assert.deepEqual(pages.map(p=>p.position),[1])
         assert.ok(pages[0].seams?.some(s=>s.clean&&s.owner===2&&s.published))
-        bad=guard==='failed-review'
+        bad=guard==='failed-review'||paper&&(guard==='paper-qa'||checks.length===1)
+        if(paper)checks.push(2)
       }
       return {...usage,pages:pages.map(p=>({position:p.position,problem:bad?'仍然有原文。':''}))}
     }
@@ -2255,7 +2257,7 @@ test('a retry removes a whole source line already translated on the published si
     // A focused read is proofread even if it returns no lines, and cannot
     // erase dialogue the first read considered legible.
     assert.deepEqual(edits,['unverified','no-proof','focused'].includes(guard)?[2]:[2,1])
-    if(guard!=='unverified')assert.deepEqual(checks,guard==='focused'?[1,1]:[1])
+    if(guard!=='unverified')assert.deepEqual(checks,guard==='focused'?[1,1]:paper?[1,2]:[1])
     assert.equal(batch.pages(101,store.listPages(101)).size,['ok','changed'].includes(guard)?2:1)
     if(guard==='changed'){
       store.db.prepare("UPDATE gpt_pages SET job_id='replacement',file='' WHERE chapter_id=101 AND position=2").run()
@@ -2272,6 +2274,36 @@ test('a retry removes a whole source line already translated on the published si
       await resumed.idle()
       assert.deepEqual(edits,[2,1])
       assert.equal(resumed.pages(101,store.listPages(101)).size,0)
+    }
+    if(paper){
+      if(guard==='paper-stale')store.db.prepare("UPDATE gpt_pages SET job_id='new' WHERE chapter_id=101 AND position=2").run()
+      if(guard==='paper-pair'){
+        // A completed owner from the same checked pair carries a reciprocal
+        // link instead of an older publishedVersion.
+        const scripts=store.db.prepare('SELECT position,source,content FROM gpt_scripts WHERE chapter_id=101 ORDER BY position').all()
+        for(const [i,s] of scripts.entries()){
+          const script=JSON.parse(String(s.content))
+          script.aligned=[{other:2-i,source:scripts[1-i].source,owner:2,clean:true}]
+          if(i===1)script.previousCut='owner'
+          store.db.prepare('UPDATE gpt_scripts SET content=? WHERE chapter_id=101 AND position=?').run(JSON.stringify(script),i+1)
+        }
+      }
+      const owner=records()
+      batch.retryPage(job.id,1)
+      await batch.idle()
+      assert.deepEqual(edits,[2,1],guard)
+      assert.deepEqual(reads,[1])
+      assert.deepEqual(checks,guard==='paper-stale'?[1,2]:[1,2,2],guard)
+      assert.deepEqual(records(),owner)
+      assert.ok(readFileSync(file).equals(before))
+      const completed=guard==='paper'||guard==='paper-pair'
+      assert.equal(batch.pages(101,store.listPages(101)).has(1),completed,guard)
+      if(completed){
+        assert.equal(batch.recent(new Map([[job.id,true]]))[0].status,'completed')
+        const result=store.db.prepare('SELECT file FROM gpt_pages WHERE chapter_id=101 AND position=1').get()!
+        const pixels=await pagePixels(path.join(dir,String(result.file)))
+        for(let y=772;y<800;y++)assert.ok(pixels.subarray((y*400+115)*4,(y*400+285)*4).every(v=>v>=231))
+      }
     }
   }
 })

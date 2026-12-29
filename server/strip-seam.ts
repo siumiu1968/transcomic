@@ -1,5 +1,5 @@
 import sharp from 'sharp'
-import { balloons, sideRoom } from './balloons.js'
+import { balloons, pagePixels, sideRoom } from './balloons.js'
 import { inputImage } from './gpt-story.js'
 import type { DirectPage } from './gpt-direct.js'
 
@@ -295,6 +295,78 @@ export async function alignSeam(a:DirectPage,b:DirectPage,seam:NonNullable<Await
   seam.ref.aligned=true
   seam.ref.room={x:room.x,width:room.width}
   return true
+}
+
+// Only for an independently verified, otherwise empty continuation with an
+// existing translation on the adjacent strip. Track both outlines from a
+// clear row towards the cut. Keep artwork and paper outside the ink intact.
+export async function continuationPaper(page:DirectPage,bottom:boolean){
+  const {width:w,height:h}=page,depth=Math.round(w*.14)
+  if(w<320||w>2400||h<depth||w*h>4_000_000)return
+  const data=await pagePixels(page.image)
+  if(data.length!==w*h*4)return
+  const at=(x:number,y:number)=>((bottom?h-depth+y:depth-1-y)*w+x)*4
+  const tone=(x:number,y:number)=>{
+    const i=at(x,y)
+    return Math.min(data[i],data[i+1],data[i+2])
+  }
+  const mid=Math.floor(w/2),guard=Math.ceil(w*.019),pad=Math.ceil(w*.005)
+  let left=mid,right=mid
+  while(left>0&&tone(left,0)>=203)left--
+  while(right<w-1&&tone(right,0)>=203)right++
+  if(right-left<w*.3||right-left>w*.64||Math.abs(left+right-w)>w*.08)return
+  const outline=(x:number,y:number,step:number)=>{
+    const first=x,drift=Math.ceil(w*.004)
+    while(Math.abs(x-first)<=drift&&tone(x,y)>=203)x+=step
+    while(Math.abs(x-first)<=drift&&tone(x-step,y)<203)x-=step
+    if(Math.abs(x-first)>drift)return
+    return x
+  }
+  const rows:{y:number;l:number;r:number;inks:number[]}[]=[]
+  let widest=0,lines=0,strongest=0,last=-depth
+  for(let y=0;y<depth;y++){
+    const a=outline(left,y,-1),b=outline(right,y,1)
+    if(a===undefined||b===undefined||a<w*.12||b>w*.88||b-a<w*.3||b-a>w*.68||
+       Math.abs(a+b-w)>w*.09)return
+    left=a;right=b
+    const l=a+guard,r=b-guard,inks:number[]=[]
+    let run=0,strokes=0
+    for(let x=l;x<=r;x++){
+      if(data[at(x,y)+3]!==255)return
+      if(tone(x,y)>=197){run=0;continue}
+      if(x-l<pad+2||r-x<pad+2||++run>w*.061)return
+      if(run===1)strokes++
+      inks.push(x)
+    }
+    if(!inks.length)continue
+    if(y<w*.025||inks.length>(r-l)*.65)return
+    if(y-last>2){
+      if(lines&&y-last>w*.042)return
+      if(++lines>3)return
+    }
+    strongest=Math.max(strongest,strokes)
+    widest=Math.max(widest,inks.at(-1)!-inks[0])
+    rows.push({y,l,r,inks});last=y
+  }
+  if(last<depth-w*.035||rows.length<w*.016||widest<w*.1||strongest<6)return
+  // Each scanline has its own paper colour. Interpolate locally between
+  // untouched samples to preserve a gentle gradient, including at the cut.
+  const mask=new Uint8Array(w*depth)
+  for(const row of rows)for(const x of row.inks)
+    for(let y=Math.max(0,row.y-pad);y<=Math.min(depth-1,row.y+pad);y++)
+      mask.fill(1,y*w+x-pad,y*w+x+pad+1)
+  for(let y=0;y<depth;y++)for(let x=1;x<w-1;x++){
+    if(!mask[y*w+x])continue
+    const start=x-1
+    while(x<w&&mask[y*w+x])x++
+    if(x>=w||tone(start,y)<212||tone(x,y)<212)return
+    for(let c=0;c<3;c++){
+      const a=data[at(start,y)+c],b=data[at(x,y)+c]
+      if(Math.abs(a-b)>22)return
+      for(let i=start+1;i<x;i++)data[at(i,y)+c]=Math.round(a+(b-a)*(i-start)/(x-start))
+    }
+  }
+  return sharp(data,raw(w,h)).png({compressionLevel:2}).toBuffer()
 }
 
 // The inside of an aligned balloon has a reserved blank margin on both

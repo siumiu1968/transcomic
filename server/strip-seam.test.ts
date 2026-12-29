@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import sharp from 'sharp'
 import { balloons, pagePixels, sideRoom } from './balloons.js'
-import { alignSeam, clippedDialogue, inspectSeam } from './strip-seam.js'
+import { alignSeam, clippedDialogue, continuationPaper, inspectSeam } from './strip-seam.js'
 
 // Vector glyphs keep the same baseline and stroke crossings on every OS.
 const glyphs='M0 13L10 -13L20 13M4 4H16 M30 13V-13H40Q54 -7 40 0Q54 13 40 13Z '+
@@ -10,6 +10,40 @@ const glyphs='M0 13L10 -13L20 13M4 4H16 M30 13V-13H40Q54 -7 40 0Q54 13 40 13Z '+
 const line=(y:number,wide=false)=>`<g transform="translate(${wide?290:347} ${y}) scale(1 .78)"
   stroke="#111" stroke-width="4" fill="none"><path d="${glyphs}"/>
   ${wide?'<path transform="translate(118 0)" d="'+glyphs+'"/>':''}</g>`
+
+test('continuation paper restores only the measured lettering, respecting outlines, tint and the protected half',async()=>{
+  for(const kind of ['upper','lower','no frame','no line','art','open','extra','texture']){
+    const bottom=kind!=='lower'
+    const svg=Buffer.from(`<svg width="800" height="1600">
+      <defs><linearGradient id="pink"><stop stop-color="#fff2ef"/><stop offset="1" stop-color="#fee8f5"/></linearGradient></defs>
+      <rect width="800" height="1600" fill="white"/>
+      <ellipse cx="400" cy="800" rx="174" ry="220" fill="url(#pink)" stroke="${kind==='no frame'?'none':'#d89991'}" stroke-width="3"/>
+      ${kind==='no line'?'':line(767).replace('#111','#ec7789')}
+      ${line(833,true).replace('#111','#ec7789')}
+      ${kind==='art'?'<rect x="360" y="761" width="91" height="37"/>':''}
+      ${kind==='open'?'<rect x="220" y="745" width="22" height="14" fill="white"/>':''}
+      ${kind==='extra'?'<circle cx="260" cy="701" r="5"/>':''}
+      ${kind==='texture'?'<path d="M250 770 H549" stroke="#777" stroke-width="2"/>':''}
+    </svg>`)
+    const image=await sharp(svg).extract({left:0,top:bottom?0:800,width:800,height:800}).png().toBuffer()
+    const page={width:800,height:800,position:bottom?1:2,image,blank:false}
+    const result=await continuationPaper(page,bottom)
+    if(kind!=='upper'&&kind!=='lower'){assert.equal(!!result,false,kind);continue}
+    assert.ok(result,kind)
+    const before=await pagePixels(image),after=await pagePixels(result)
+    const at=bottom?767:33
+    assert.equal(after.length,before.length)
+    let changed=0
+    for(let i=0;i<after.length;i+=4){
+      if(after[i+1]===before[i+1])continue
+      const x=i/4%800,y=Math.floor(i/3200)
+      assert.ok(x>260&&x<540&&Math.abs(y-at)<20)
+      assert.ok(after[i+1]>=228)
+      changed++
+    }
+    assert.ok(changed>200)
+  }
+})
 
 async function linked(kind:'long'|'short'|'marks',flip=false,dot=false){
   const other=kind==='long'?-310:306
