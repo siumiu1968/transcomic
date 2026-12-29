@@ -98,6 +98,7 @@ export class Books {
   private read<T extends Shelf | Search>(key: string, filters: Filters): T | undefined {
     try {
       const data = JSON.parse(fs.readFileSync(path.join(this.cacheRoot, key + '.json'), 'utf8')) as T
+      if (key.startsWith('search-') !== ('items' in data)) return
       this.validate(data, filters)
       return data
     } catch { return }
@@ -109,12 +110,24 @@ export class Books {
     fs.renameSync(file + '.tmp', file)
   }
 
+  // A standard shelf is a partial preview of all ratings, never a match for
+  // a narrower filter or a replacement for the full shelf's own refresh.
+  private standardPreview(filters: Filters) {
+    if (filters.content_rating !== allRatings) return
+    const saved = this.read<Shelf>('discover', {})
+    if (saved?.updated && (saved.trending.length || saved.updates.length || saved.newTitles.length)) return saved
+  }
+
   // Serve an existing list before a slow refresh, even while a different
   // reader is already updating it. The follow-up request joins that work.
   snapshot(key: 'discover' | { query: string; page: number; filters?:Filters }, filters: Filters = {}) {
     const selected = key === 'discover' ? filters : key.filters ?? filters
     const result = key === 'discover' ? this.read<Shelf>(shelfKey(selected), selected) :
       this.read<Search>(searchKey(key.query,key.page,selected), selected)
+    if (!result && key === 'discover') {
+      const preview = this.standardPreview(selected)
+      return preview && { ...preview, stale: true }
+    }
     if (!result?.updated || Date.now()-result.updated < MAX_WAIT) return
     if ('items' in result && !result.items?.length) return
     return { ...result, stale: true }
@@ -130,9 +143,7 @@ export class Books {
         this.save(key, result, filters)
         return result
       } catch (error) {
-        // The first visit after enabling all ratings may only have the old
-        // standard shelf on disk. Never reuse it for a narrower selection.
-        const saved = old ?? (filters.content_rating === allRatings ? this.read<Shelf>('discover', {}) : undefined)
+        const saved = old ?? this.standardPreview(filters)
         if (!saved) throw error
         return { ...saved, ...fallback(error) }
       }
@@ -153,7 +164,7 @@ export class Books {
       if(found)return found
     }
     if(!query&&page===1&&ratingsOnly(filters)){
-      const shelf=this.read<Shelf>(shelfKey(filters),filters)
+      const shelf=this.read<Shelf>(shelfKey(filters),filters) ?? this.standardPreview(filters)
       return shelf&&[...shelf.trending,...shelf.updates,...shelf.newTitles].find(b=>b.hid===hid)
     }
   }
