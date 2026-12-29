@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import sharp from 'sharp'
-import { pagePixels, sideRoom } from './balloons.js'
+import { balloons, pagePixels, sideRoom } from './balloons.js'
 import { alignSeam, clippedDialogue, inspectSeam } from './strip-seam.js'
 
 // Vector glyphs keep the same baseline and stroke crossings on every OS.
@@ -66,5 +66,64 @@ test('a single pale dot prevents extending into art, and parallel marks are not 
     const original=[a.image,b.image]
     assert.equal(await alignSeam(a,b,seam),false)
     assert.equal(a.image,original[0]);assert.equal(b.image,original[1])
+  }
+})
+
+async function caption(flip=false,extra='',lines=line(5,true)+line(40,true)+line(75,true)){
+  const svg=Buffer.from(`<svg width="800" height="3200"><rect width="800" height="3200" fill="#f3cba1"/>
+    <g transform="${flip?'translate(800 1600) scale(-1 -1)':'translate(0 1600)'}">
+      <rect x="150" y="-120" width="700" height="328" stroke="#111" stroke-width="4" fill="white"/>
+      <g transform="translate(70 0)">${lines}</g>${extra}
+    </g></svg>`)
+  return Promise.all([0,1].map(async i=>({position:i+5,width:800,height:1600,blank:false,
+    image:await sharp(svg).extract({left:0,top:i*1600,width:800,height:1600}).png().toBuffer()})))
+}
+
+test('a caption cropped by one page margin can reunite a row of cut letters inside its original frame',async()=>{
+  for(const flip of [false,true]){
+    const [a,b]=await caption(flip)
+    const seam=await inspectSeam(a,b,true)
+    assert.ok(seam?.target)
+    assert.equal(seam.ref.owner,flip?5:6)
+    assert.deepEqual((await inspectSeam(a,b))?.target,seam.target)
+    // Ordinary single-page lettering must still reject an open margin.
+    assert.deepEqual(balloons(seam.data,800,seam.depth*2),[])
+    const before=Buffer.concat(await Promise.all([pagePixels(a.image),pagePixels(b.image)]))
+    assert.ok(await alignSeam(a,b,seam))
+    for(const p of [a,b])assert.equal(await clippedDialogue({...p,seams:[seam.ref]},p.image),false)
+    const after=Buffer.concat(await Promise.all([pagePixels(a.image),pagePixels(b.image)]))
+    const room=seam.target.room
+    let moved=0
+    for(let y=0;y<3200;y++){
+      const offset=y*800*4
+      if(before.subarray(offset,offset+3200).equals(after.subarray(offset,offset+3200)))continue
+      assert.ok(y>=1600-seam.depth+room.y&&y<1600-seam.depth+room.y+room.height)
+      for(let x=0;x<800;x++){
+        const i=offset+x*4
+        if(before.readUInt32LE(i)===after.readUInt32LE(i))continue
+        assert.ok(x>=room.x&&x<room.x+room.width)
+        if(after[i]<170){assert.ok(flip?y<1596:y>=1604);moved++}
+      }
+    }
+    assert.ok(moved>250)
+  }
+})
+
+test('incomplete frames, ornaments and unrelated lines cannot be moved on open paper',async()=>{
+  const dots=Array.from({length:10},(_,i)=>`<circle cx="${330+i*32}" cy="0" r="10"/>`).join('')
+  const rings=`<g fill="none" stroke="black" stroke-width="4">${dots}</g>`
+  const hatch=Array.from({length:10},(_,i)=>`<path d="M${330+i*32} 13 l10 -26" stroke="black" stroke-width="4"/>`).join('')
+  for(const [extra,lines] of [
+    ['<rect x="375" y="-122" width="8" height="4" fill="#f3cba1"/>'],
+    ['<rect x="148" y="60" width="4" height="7" fill="#f3cba1"/>'],
+    ['<rect x="620" y="206" width="20" height="4" fill="#f3cba1"/>'],
+    ['<rect x="790" y="60" width="10" height="7"/>'],
+    [dots,''],[hatch,''],[dots,line(35,true)],[rings,''],
+    ['',line(-18,true)+line(18,true)]
+  ]){
+    const [a,b]=await caption(false,extra,lines)
+    const seam=await inspectSeam(a,b,true)
+    assert.equal(seam?.target,undefined)
+    if(seam)assert.equal(await alignSeam(a,b,seam),false)
   }
 })

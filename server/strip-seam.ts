@@ -153,17 +153,21 @@ export async function inspectSeam(a:DirectPage,b:DirectPage,reviewPrevious=false
   const light=inverseStrokes(data,w,depth)
   const likely=light.length||edgeText(data,w,depth)
   if(!likely&&!reviewPrevious)return
-  const found=light.length?[]:balloons(data,w,depth*2)
+  const cut=light.length?[]:letteringStrokes(data,w,depth,false)
+  // Outlined ornaments can repeat in pairs of strokes. Neither solid nor
+  // outlined repeats are enough evidence to open the margin of a caption.
+  const regular=(step:number)=>cut.length>=6&&cut.every((x,i)=>i<step||x-cut[i-step]===cut[step]-cut[0])
+  const crossing=cut.length>=6&&!regular(2)?{y:depth,marks:cut}:undefined
+  const found=light.length?[]:balloons(data,w,depth*2,false,crossing)
   // The paper may be shared through a narrow neck. Only the paragraph
   // actually spanning the cut may move, within its own verified clear room.
   const targets=found.filter(({ink})=>ink.y+2<depth&&ink.y+ink.height-2>depth)
   const target=targets.length===1?targets[0]:undefined
-  const cut=light.length?[]:letteringStrokes(data,w,depth,false)
   const reviewOnly=!likely||!light.length&&!target&&cut.length<4
   if(reviewOnly&&!reviewPrevious)return
   // The narrow gaps in a regular row of bright dots or ornaments can also
   // resemble dark ink. Ignore exact repeats outside a confirmed balloon.
-  if(!light.length&&!target&&cut.length>=6&&cut.every((x,i)=>!i||x-cut[i-1]===cut[1]-cut[0]))return
+  if(!target&&regular(1))return
   // Give ambiguous lettering (including narration on a background) joined
   // pixels as reference only. Do not erase or relocate it.
   const crop=target?.ink
