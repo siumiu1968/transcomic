@@ -224,7 +224,28 @@ export async function alignSeam(a:DirectPage,b:DirectPage,seam:NonNullable<Await
   if(!target||a.position!==seam.ref.upper||b.position!==seam.ref.lower)return false
   const room=sideRoom(target,depth),w=a.width
   const {ink}=target
-  if(target.linked!==undefined&&target.rows.length<2)return false
+  if(target.linked!==undefined&&(target.rows.length===1||room.height-6<ink.height*.73)){
+    // A linked lobe is measured in a short band around its lettering.
+    // Require a real row of crossing glyphs, not hatching or the neck.
+    const row=target.rows.find(r=>r.y<depth-r.height*.2&&r.y+r.height>depth+r.height*.2)
+    const marks=seam.ref.cut
+    if(!row||!marks||marks.length<6||marks.some(x=>x<row.x||x>=row.x+row.width)||
+       Math.max(...marks)-Math.min(...marks)<row.width*.5||target.paper.some(v=>v!==255))return false
+    // Recover only contiguous, opaque white rows inside the same outline.
+    // Keep the original side and scale whenever the measured room suffices.
+    if(room.height-6<ink.height*.73){
+      const above=room.y<depth
+      const limit=Math.min(ink.height+6,room.height+Math.ceil(w*.06))
+      while(room.height<limit){
+        const y=above?room.y-1:room.y+room.height
+        if(y<0||y>=depth*2||room.x<4||room.x+room.width>w-4)break
+        const left=y*w+room.x
+        if(data.subarray((left-4)*4,(left+room.width+4)*4).some(v=>v!==255))break
+        if(above)room.y--
+        room.height++
+      }
+    }
+  }
   if(target.rows.length===1){
     // A single cut word must have continuing strokes in the same columns
     // on both strips. Avoid bringing unrelated edge marks together.
