@@ -1499,6 +1499,13 @@ export class GptBatch {
         const pages=await this.serialRead(job,key,async()=>{
           const batch:{position:number;image?:Buffer}[]=[]
           const chunk=todo.slice(i,i+(mac?3:6))
+          // Process a local prefix before waiting for the first missing page.
+          // Paths are only a scheduling hint. Keep the normal validated read,
+          // chapter order and seam lookahead across the two batches.
+          if(mac){
+            const firstMissing=chunk.findIndex(p=>!p.original_path)
+            if(firstMissing>0)chunk.length=firstMissing
+          }
           // One Chrome snapshot can supply adjacent pages at once. Process
           // them in reading order, irrespective of the network result order.
           const read=(n:number)=>recoveredPair.get(n)??this.source.original(id,n)
