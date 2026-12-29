@@ -53,6 +53,11 @@ test('Mac reader lazy-loads in one unfocused window and respects verification, p
     const send=res.json.bind(res)
     res.json=value=>{
       if(value?.others?.length)grouped=true
+      if(phase==='delayed navigation'&&value.task?.op==='page'&&value.task.chapter===nextChapter.url){
+        // The first read expires before Chrome commits its new URL.
+        value.ttl=220
+        phase='waiting for navigation'
+      }
       return send(value)
     }
     next()
@@ -71,9 +76,10 @@ test('Mac reader lazy-loads in one unfocused window and respects verification, p
   app.get('/transcomic/mac.html',(_req,res)=>res.type('html').send(readFileSync('public/mac.html')))
   app.get(['/hi/page01','/transcomic/icon-1954c1ff.png'],(_req,res)=>res.type('png').send(png))
   app.get('/hi/page04',(_req,res)=>res.type('png').send(last))
-  app.get(['/title/ab',chapter.url,nextChapter.url,denied.url],(req,res)=>{
+  app.get(['/title/ab',chapter.url,nextChapter.url,denied.url],async(req,res)=>{
     requests.push(req.path)
     if(req.path===denied.url){res.status(403).type('html').send('<h1>403 Forbidden</h1>');return}
+    if(req.path===nextChapter.url&&phase==='waiting for navigation')await delay(1200)
     const html=req.path==='/title/ab'?'<h1>Security verification</h1>':doc
     res.type('html').send('<!doctype html><body>'+html+'</body>')
   })
@@ -192,10 +198,13 @@ test('Mac reader lazy-loads in one unfocused window and respects verification, p
     await ready()
     assert.ok((await run(()=>read(4))).body.equals(last))
     assert.deepEqual(requests,['/title/ab',chapter.url])
-    phase='switch chapter'
+    phase='delayed navigation'
+    // The manifest is already cached. A page request can be the first thing
+    // that switches chapters, even while the previous URL is still visible.
+    const readLast=()=>relay.downloadSource('',{chapterUrl:nextChapter.url,pagePosition:4})
+    assert.ok((await run(readLast)).body.equals(last))
     assert.equal((await run(()=>relay.getChapterPages(nextChapter))).length,4)
     assert.equal(reader.url(),'https://comix.li'+nextChapter.url)
-    const readLast=()=>relay.downloadSource('',{chapterUrl:nextChapter.url,pagePosition:4})
     assert.ok((await run(readLast)).body.equals(last))
     assert.deepEqual(await readerWindow(),[{id:popup.id,focused:false,active:true,url:reader.url()}])
     assert.deepEqual(await focused(),main)

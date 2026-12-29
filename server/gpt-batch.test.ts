@@ -142,6 +142,42 @@ test('a paired timeout saves the successful prefix, holds its tab, and resumes o
   }finally{await reader.stop()}
 })
 
+test('an unavailable Mac batch pauses even after earlier attempts and resumes without retrying paid work',async t=>{
+  const {store,batch,images,config,model,dir,blank,log}=await setup(t,{blank:true})
+  await batch.stop()
+  store.upsertPages(101,Array.from({length:12},(_,i)=>source(i+1)))
+  const calls:number[]=[]
+  let available=false
+  const reader=new GptBatch(store,dir,{
+    prepare:async()=>{},
+    original:async(_id,n)=>{
+      calls.push(n)
+      if(!available)throw Error('Comix 頁面未能完整讀取，請在 Mac 確認原站顯示正常。')
+      if(n===7)throw Error('one broken page')
+      return blank
+    },
+  },images,config,model,{chapters:2,requests:2},{current:()=>'test',connected:()=>true,run:(_,f)=>f()})
+  try{
+    const [job]=reader.enqueue([101]).jobs
+    job.attempts=7
+    await reader.idle()
+    assert.equal(job.status,'queued')
+    assert.equal(job.attempts,7)
+    assert.deepEqual(calls,[1,2,3])
+    assert.match(job.error,/Mac.*稍後自動繼續/)
+    assert.ok(job.retry_at>Date.now())
+    assert.equal(store.db.prepare('SELECT count(*) n FROM gpt_problems').get()?.n,0)
+    available=true
+    const now=job.retry_at+1
+    t.mock.method(Date,'now',()=>now)
+    reader.enqueue([101]);await reader.idle()
+    assert.equal(job.status,'review')
+    assert.equal(job.current_page,11)
+    assert.deepEqual(store.db.prepare('SELECT position FROM gpt_problems').all().map(p=>p.position),[7])
+    assert.equal(log.reads+log.edits+log.guides,0)
+  }finally{await reader.stop()}
+})
+
 test('a persistently slow paired page yields after a warm retry without spending the attempt budget',async t=>{
   const {store,batch,images,config,model,dir,blank}=await setup(t,{blank:true})
   await batch.stop()

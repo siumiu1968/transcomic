@@ -1280,10 +1280,16 @@ export class GptBatch {
           const read=(n:number)=>recoveredPair.get(n)??this.source.original(id,n)
           const burst=mac?await Promise.allSettled(chunk.map(p=>read(p.position))):undefined
           // Refusals take priority over an earlier timeout in the same burst.
+          let firstWait:SourceWait|undefined
           for(const result of burst??[])if(result.status==='rejected'){
             const wait=sourcePause(result.reason)
             if(wait?.shared)throw wait
+            firstWait??=wait
           }
+          // A whole failed burst on one paired tab is a source outage. Stop
+          // before walking the chapter, regardless of earlier model retries.
+          if(burst?.length===3&&burst.every(r=>r.status==='rejected'))
+            throw firstWait??new SourceWait('Mac 連續多頁未能載入。',15_000,false,true)
           for(const [index,{position}] of chunk.entries()){
             check()
             try{
