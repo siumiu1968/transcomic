@@ -819,11 +819,16 @@ export class GptBatch {
     const missing=panels.filter(p=>!scripts.has(p.position))
     if(missing.length){
       if(this.images.status(true).editsRemaining===0)throw new PremiumInputError('GPT 本期圖片額度已用完。')
-      const draft=await this.call(job,job.dialogue_model,key=>this.model.translate(missing,context,key))
+      // On a single-page retry, show the missing context on the first read.
+      // These are local reference strips only, never additional output pages.
+      const focusRetry=missing.length===1&&missing[0].position===job.target_page&&this.checkPair.has(job)
+      const edges=focusRetry?await this.nearby(c,missing[0]):undefined
+      const reading=edges?.length?{...context,edges}:context
+      const draft=await this.call(job,job.dialogue_model,key=>this.model.translate(missing,reading,key,fetch,!!edges?.length))
       const written=draft.pages.filter(row=>row.kind==='letter'&&row.lines.length||
         row.previousCut==='continuation'||row.nextCut==='continuation')
       const verified=written.length?await this.call(job,job.dialogue_model,key=>this.model.proofread(
-        missing.filter(p=>written.some(r=>r.position===p.position)),written,context,key)):undefined
+        missing.filter(p=>written.some(r=>r.position===p.position)),written,reading,key)):undefined
       const save=this.store.db.prepare('INSERT OR REPLACE INTO gpt_scripts(chapter_id,position,source,content) VALUES (?,?,?,?)')
       for(const original of draft.pages){
         let row=verified?.pages.find(r=>r.position===original.position)??original
@@ -834,7 +839,7 @@ export class GptBatch {
         // glossary when the pair was translated. Check the second page again
         // locally before deciding whether it needs a focused read.
         const updated=row.journal?.length&&page.position!==panels[0].position?this.before(c,story,page.position,scripts):context
-        if(row.kind==='unclear'||row.lines.some(hasDialect)||
+        if((row.kind==='unclear'&&!edges?.length)||row.lines.some(hasDialect)||
           row.journal?.length&&conflictingTerms(row,sceneContext(updated).glossary).length){
           const focus={...this.before(c,story,page.position,scripts),edges:await this.nearby(c,page)}
           try{
@@ -992,7 +997,13 @@ export class GptBatch {
       const status=this.images.status(true)
       if(!status.automatic||status.editsRemaining===0||(status.remaining??Infinity)<2)throw new PremiumInputError('GPT 本期額度不足，已保留進度。')
       if(c.revision&&!fits(fresh))throw new PageProblem('譯圖尺寸不符，已保留原有版本。')
-      const output=fits(fresh)?await this.render(c,fresh,text.filter((_,i)=>!staged[i]),context):undefined
+      // A failed edit can leave an approved script and a report. Scope the
+      // feedback to an explicit single-page retry of the very same source.
+      const previous=fresh.length===1&&fresh[0].position===job.target_page&&!c.revision
+        ?this.store.db.prepare('SELECT feedback FROM gpt_review WHERE chapter_id=? AND position=? AND source=?')
+          .get(id,job.target_page,c.sources.get(job.target_page)!)?.feedback:undefined
+      const output=fits(fresh)?await this.render(c,fresh,text.filter((_,i)=>!staged[i]),context,
+        typeof previous==='string'?previous.slice(0,350):undefined):undefined
       if(!output){
         for(const [i,page] of edit.entries())if(!staged[i])await this.save(c,page,notes(text[i]))
       }else{
