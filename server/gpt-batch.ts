@@ -9,7 +9,7 @@ import { identity, type ImageJobs } from './image-jobs.js'
 import { dialogueModel, translationModel, type DialogueModel, editImage, imageModel, imageSettings, ImageContentDeclined, InvalidEdit } from './image-api.js'
 import { chapterPreview, readStory, type ChapterPreview, type Story } from './gpt-story.js'
 import { joinedCut, letteringPrompt, translatePanels, proofread, type Lettering } from './gpt-lettering.js'
-import { sceneContext, inspectPage, prepareSpread, splitSpread, reviewSpread, fits, type DirectPage, type StoryContext } from './gpt-direct.js'
+import { sceneContext, inspectPage, prepareSpread, splitSpread, reviewSpread, continuationProof, fits, type DirectPage, type StoryContext } from './gpt-direct.js'
 import { PageProblem, ProviderQuota, RetryLater, SourceWait, sourcePause } from './gpt-errors.js'
 import { solidPage } from './page-plan.js'
 import { bestLayout } from './image-layout.js'
@@ -117,6 +117,8 @@ export function batchLimits(env:NodeJS.ProcessEnv=process.env):BatchLimits{
 }
 const interrupted='處理中斷，已保留已完成的頁面。'
 const incompleteDialogue='未能完整核對對白，請檢查跨頁或細字。'
+const failedSeamReview='跨圖譯文未能核對，已保留譯稿。'
+const changedContinuation='續頁或相鄰譯圖已更新，已保留現有版本。'
 
 export class GptBatch {
   private guides=new Map<string,Promise<Story>>()
@@ -133,6 +135,7 @@ export class GptBatch {
   private sourceHolds=new Map<string,{until:number;wait:SourceWait}>()
   private timeouts=new WeakMap<Job,{count:number;warm:boolean}>()
   private checkPair=new WeakSet<Job>()
+  private reviewedCut=new WeakSet<Job>()
   private unavailable=new Map<string,number>()
   private writing=new Map<number,Promise<void>>()
   private listeners=new Set<(id:string)=>void>()
@@ -400,6 +403,7 @@ export class GptBatch {
     this.store.db.exec('BEGIN IMMEDIATE')
     try{
       if(j.status==='review'&&problem.reason===incompleteDialogue)this.checkPair.add(j)
+      if(j.status==='review'&&problem.reason===failedSeamReview)this.reviewedCut.add(j)
       j.status='queued';j.target_page=position;j.attempts=j.retry_at=0;j.error=''
       this.rememberSubmission([j])
       this.store.db.prepare('DELETE FROM gpt_problems WHERE job_id=? AND position=?').run(id,position)
@@ -573,7 +577,7 @@ export class GptBatch {
       else this.slots++
     }
   }
-  private async save(c:Context,p:DirectPage,notes:InlineNote[],image?:Buffer,restored=false){
+  private async save(c:Context,p:DirectPage,notes:InlineNote[],image?:Buffer,restored?:()=>boolean){
     const j=c.job,id=j.chapter_id,n=p.position
     this.check(j)
     // A shifted line is part of this edition only, never the raw source.
@@ -596,8 +600,22 @@ export class GptBatch {
     if(image){
       const dest=path.join(this.root,file)
       await fs.promises.mkdir(path.dirname(dest),{recursive:true})
-      await fs.promises.writeFile(dest+'.part',image,{mode:0o600})
-      await fs.promises.rename(dest+'.part',dest)
+      if(restored){
+        // Do not overwrite a file or a database row that appeared during review.
+        const tmp=dest+'.'+randomUUID()+'.part'
+        try{
+          await fs.promises.writeFile(tmp,image,{mode:0o600,flag:'wx'})
+          this.check(j)
+          if(!restored())return this.flag(c,n,changedContinuation)
+          try{fs.linkSync(tmp,dest)}catch(e){
+            if((e as NodeJS.ErrnoException).code==='EEXIST')return this.flag(c,n,changedContinuation)
+            throw e
+          }
+        }finally{fs.rmSync(tmp,{force:true})}
+      }else{
+        await fs.promises.writeFile(dest+'.part',image,{mode:0o600})
+        await fs.promises.rename(dest+'.part',dest)
+      }
     }
     const source=c.sources.get(n)!
     const row=this.store.listPages(id).find(r=>r.position===n)
@@ -610,7 +628,11 @@ export class GptBatch {
     const record={chapter_id:id,position:n,source,file,notes:JSON.stringify(notes),job_id:j.id}
     if(c.revision)c.revision.pages.set(n,record)
     else{
-      this.publishPage(record)
+      if(restored){
+        if(!this.store.db.prepare('INSERT OR IGNORE INTO gpt_pages(chapter_id,position,source,file,notes,job_id) VALUES(?,?,?,?,?,?)')
+          .run(id,n,source,file,record.notes,j.id).changes)return this.flag(c,n,changedContinuation)
+        this.store.db.prepare('DELETE FROM gpt_review WHERE chapter_id=? AND position=?').run(id,n)
+      }else this.publishPage(record)
       if(j.target_page&&n!==j.target_page)
         this.store.db.prepare('DELETE FROM gpt_problems WHERE job_id=? AND position=?').run(j.id,n)
     }
@@ -1016,7 +1038,7 @@ export class GptBatch {
     const bottom=p.position<link.other
     const edge=p.seams?.find(s=>s.clean&&s.owner===link.other&&s.upper===(bottom?p.position:link.other)&&
       s.lower===(bottom?link.other:p.position))
-    const reject=()=>{this.flag(c,p.position,'未能核對續頁或還原氣泡，已保留譯稿。');return true}
+    const reject=(reason='未能核對續頁或還原氣泡，已保留譯稿。')=>{this.flag(c,p.position,reason);return true}
     if(!edge||edge.inverse||edge.repeated||(bottom?row.nextCut:row.previousCut)!=='continuation')return reject()
     const rows=this.store.listPages(id)
     const owner=rows[link.other-1],saved=this.records(id,rows).get(link.other)
@@ -1034,22 +1056,37 @@ export class GptBatch {
       // Unframed captions still need the ordinary, user-requested edit.
       // Only a completed visual review is evidence that the prior edit
       // actually returned an image. Never replay a refusal or a lost reply.
-      if(!edge.published&&edge.cut&&this.store.db.prepare(
+      if(this.reviewedCut.delete(c.job)&&!edge.published&&edge.cut&&this.store.db.prepare(
         'SELECT 1 FROM gpt_review WHERE chapter_id=? AND position=? AND source=?'
       ).get(id,p.position,c.sources.get(p.position)!))return false
       return reject()
     }
     const published=edge.published??await this.publishedEdge(owner,saved,!bottom,true)
     if(!published||published.version!==saved.job_id||await solidPage(restored)||await clippedDialogue(p,restored))return reject()
-    const check={...p,seams:[{...edge,published,fixed:true}]}
+    const source=cachedOriginalPath(this.root,owner.original_path)
+    const file=path.join(this.root,saved.file)
+    const version=fs.statSync(file,{throwIfNoEntry:false})
+    const proof=source&&version&&await continuationProof(p,restored,owner,source,file).catch(()=>undefined)
+    if(!proof)return reject('無法拼合原圖和譯圖，已保留譯稿。')
+    const check={...p,continuationProof:proof,seams:[{...edge,published,fixed:true}]}
     const result=await this.inspectDraft(c.job,[check],[restored],context,[[]])
     this.check(c.job)
-    const current=this.store.listPages(id),records=this.records(id,current),verified=records.get(link.other)
-    if(result.pages.length!==1||result.pages[0].position!==p.position||result.pages[0].problem.trim()||
-       (result.pages[0].kind&&result.pages[0].kind!=='pass')||
-       records.has(p.position)||verified?.job_id!==saved.job_id||verified.source!==link.source||
-       verified.file!==saved.file||verified.aligned!==saved.aligned||this.images.correcting(id))return reject()
-    await this.save(c,p,[],restored,true)
+    const report=result.pages[0]
+    if(result.pages.length!==1||report.position!==p.position)return reject('續頁校對頁碼不符，已保留譯稿。')
+    if(report.problem.trim()||report.kind&&report.kind!=='pass'){
+      const reason=report.kind&&report.kind!=='pass'?{missing:'對白不完整',meaning:'譯意有誤',lettering:'文字有誤',art:'原畫有變',uncertain:'未能確認'}[report.kind]:'未能確認'
+      return reject('續頁校對未通過（'+reason+'），已保留譯稿。')
+    }
+    const unchanged=()=>{
+      const current=this.store.listPages(id),verified=this.records(id,current).get(link.other)
+      const edits=this.images.pageUrls(id,current),now=fs.statSync(file,{throwIfNoEntry:false})
+      const target=current.find(q=>q.position===p.position)
+      return !!target&&identity(target)===c.sources.get(p.position)&&now?.ino===version.ino&&now.mtimeMs===version.mtimeMs&&
+        verified?.job_id===saved.job_id&&verified.source===link.source&&verified.file===saved.file&&
+        verified.aligned===saved.aligned&&!this.images.correcting(id)&&!edits.has(p.position)&&!edits.has(link.other)&&
+        !this.store.db.prepare('SELECT 1 FROM gpt_pages WHERE chapter_id=? AND position=?').get(id,p.position)
+    }
+    await this.save(c,p,[],restored,unchanged)
     return true
   }
 
@@ -1168,7 +1205,7 @@ export class GptBatch {
       problem:retained?'原氣泡內仍保留原文。':'原氣泡內的文字被圖像邊界截斷。'}
     let issue=detection.problem.trim().slice(0,350)
     if(issue&&p.seams?.some(edge=>edge.clean)){
-      this.flag(c,p.position,'跨圖譯文未能核對，已保留譯稿。')
+      this.flag(c,p.position,failedSeamReview)
     }else if(issue){
       const focus={...context,position:p.position,edges:await this.nearby(c,p)}
       // A verified script stays locked for a purely visual defect. A reported

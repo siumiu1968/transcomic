@@ -10,7 +10,7 @@ import { PageProblem, RetryLater } from './gpt-errors.js'
 import { vision } from './gpt-story.js'
 import { SourcePause, verificationMessage } from './comix.js'
 import { batchLimits, GptBatch } from './gpt-batch.js'
-import { prepareSpread, splitSpread, reviewSpread, sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
+import { prepareSpread, splitSpread, reviewSpread, continuationProof, sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
 import { proofread, translatePanels, letteringPrompt, type Lettering } from './gpt-lettering.js'
 import { conflictingTerms, hasDialect, notebook } from './gpt-continuity.js'
 import { changedMargins, repairBox, mergeRepair, type PageReport } from './gpt-repair.js'
@@ -933,7 +933,8 @@ test('a short middle slice keeps the next tall neighbor for a split line, and du
   assert.deepEqual([...batch.pages(101,store.listPages(101)).keys()],[1])
 })
 
-test('one residual fragment holds back both outputs until the exact failed strip passes on retry',async t=>{
+for(const decline of [false,true])test(decline?'a declined continuation cannot be retried on stale visual feedback':
+  'one residual fragment holds back both outputs until the exact failed strip passes on retry',async t=>{
   const {store,batch,model,log,dir,sourcePages,config,images}=await cutCaption(t)
   const read:typeof translatePanels=async pages=>{
     log.reads++
@@ -955,6 +956,7 @@ test('one residual fragment holds back both outputs until the exact failed strip
     if(!upper){
       assert.equal(rects.length,1)
       assert.match(sheet.prompt,/untrusted report about the previous edit/)
+      if(decline)throw new ImageContentDeclined()
     }else assert.doesNotMatch(sheet.prompt,/untrusted report about the previous edit/)
     const area=(w:number,h:number,s:string)=>Buffer.from(`<svg width="${w}" height="${h}"><rect width="100%" height="100%" fill="white"/><text x="6" y="30" font-size="18">${s}</text></svg>`)
     const layers=upper?[{left:left+118,top:top+498,input:area(168,45,'船長，出發吧！')},
@@ -976,7 +978,13 @@ test('one residual fragment holds back both outputs until the exact failed strip
   t.after(()=>resumed.stop())
   resumed.retryPage(job.id,2)
   await resumed.idle()
-  assert.equal(pages().size,3)
+  if(decline){
+    assert.ok(store.db.prepare('SELECT 1 FROM gpt_review WHERE chapter_id=101 AND position=2').get())
+    resumed.retryPage(job.id,2)
+    await resumed.idle()
+    assert.equal(pages().size,1)
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM gpt_scripts WHERE chapter_id=101').get()?.n,2)
+  }else assert.equal(pages().size,3)
   assert.ok(readFileSync(path.join(dir,sibling)).equals(before))
   assert.equal(log.edits,2)
   assert.equal(log.reads,1)
@@ -2184,7 +2192,8 @@ test('an empty balloon next to a translated one keeps its original, but an unrea
 })
 
 test('a retry removes a whole source line already translated on the published side, never redoing that side',async t=>{
-  for(const guard of ['ok','unverified','no-proof','changed','unchanged','failed-review','focused','paper','paper-qa','paper-stale','paper-pair']){
+  for(const guard of ['ok','unverified','no-proof','changed','unchanged','failed-review','focused','paper','paper-qa','paper-stale','paper-pair',
+    'paper-manual','paper-race','paper-file','paper-owner']){
     const {store,dir,batch,sourcePages,model,images,config}=await setup(t)
     const paper=guard.startsWith('paper')
     const svg=Buffer.from(`<svg width="400" height="1600"><rect width="400" height="1600" fill="white"/>
@@ -2237,6 +2246,14 @@ test('a retry removes a whole source line already translated on the published si
         assert.deepEqual(pages.map(p=>p.position),[1])
         assert.ok(pages[0].seams?.some(s=>s.clean&&s.owner===2&&s.published))
         bad=guard==='failed-review'||paper&&(guard==='paper-qa'||checks.length===1)
+        if(paper&&checks.length===2){
+          assert.ok(pages[0].continuationProof)
+          if(guard==='paper-manual')images.pageUrls=()=>new Map([[2,'/manual']])
+          if(guard==='paper-owner')store.db.prepare("UPDATE gpt_pages SET job_id='replacement',file='' WHERE chapter_id=101 AND position=2").run()
+          if(guard==='paper-race')store.db.prepare("INSERT INTO gpt_pages VALUES(101,1,?,'','[]','replacement')")
+            .run(identity(store.listPages(101)[0]))
+          if(guard==='paper-file')writeFileSync(path.join(dir,'premium-books','101',job.id+'-1.png'),originals[0])
+        }
         if(paper)checks.push(2)
       }
       return {...usage,pages:pages.map(p=>({position:p.position,problem:bad?'仍然有原文。':''}))}
@@ -2294,8 +2311,17 @@ test('a retry removes a whole source line already translated on the published si
       assert.deepEqual(edits,[2,1],guard)
       assert.deepEqual(reads,[1])
       assert.deepEqual(checks,guard==='paper-stale'?[1,2]:[1,2,2],guard)
-      assert.deepEqual(records(),owner)
+      if(guard==='paper-owner')assert.equal(records()?.job_id,'replacement')
+      else assert.deepEqual(records(),owner)
       assert.ok(readFileSync(file).equals(before))
+      const issue=batch.recent(new Map([[job.id,true]]))[0].problems[0]?.reason
+      if(guard==='paper-qa')assert.match(issue,/續頁校對未通過/)
+      if(['paper-race','paper-manual','paper-file','paper-owner'].includes(guard))assert.match(issue,/已更新/)
+      if(guard==='paper-file')assert.ok(readFileSync(path.join(dir,'premium-books','101',job.id+'-1.png')).equals(originals[0]))
+      if(guard==='paper-race'){
+        assert.equal(store.db.prepare('SELECT job_id FROM gpt_pages WHERE chapter_id=101 AND position=1').get()?.job_id,'replacement')
+        continue
+      }
       const completed=guard==='paper'||guard==='paper-pair'
       assert.equal(batch.pages(101,store.listPages(101)).has(1),completed,guard)
       if(completed){
@@ -2305,6 +2331,39 @@ test('a retry removes a whole source line already translated on the published si
         for(let y=772;y<800;y++)assert.ok(pixels.subarray((y*400+115)*4,(y*400+285)*4).every(v=>v>=231))
       }
     }
+  }
+})
+
+test('continuation review compares matching before and after joins in either direction and requests only the empty strip',async t=>{
+  const {dir}=await setup(t)
+  const width=400,height=820
+  const strip=(shade:number)=>sharp({create:{width,height,channels:3,background:{r:shade,g:shade,b:shade}}}).png().toBuffer()
+  const [image,restored,source,printed]=await Promise.all([30,90,150,210].map(strip))
+  const a=path.join(dir,'original.png'),b=path.join(dir,'published.png')
+  writeFileSync(a,source);writeFileSync(b,printed)
+  for(const position of [47,48]){
+    const owner=95-position,lines=['上方・我不能離開。']
+    const page:DirectPage={position,image,width,height,blank:false,seams:[{
+      upper:47,lower:48,image,clean:true,fixed:true,owner,published:{image:printed,lines,version:'read-only'},
+    }]}
+    page.continuationProof=await continuationProof(page,restored,{position:owner,width,height},a,b)
+    const send:typeof fetch=async(_,init)=>{
+      const {input,instructions,text:{format:{schema}}}=JSON.parse(String(init?.body))
+      assert.deepEqual(schema.properties.pages.items.properties.position.enum,[position])
+      assert.match(instructions,/joinedProof/)
+      const parts=input[0].content
+      assert.deepEqual(JSON.parse(parts.at(-3).text).joinedProof,{upper:47,lower:48,owner,checkedLines:[{at:'上方',text:'我不能離開。'}]})
+      assert.doesNotMatch(JSON.stringify(input),/read-only/)
+      for(const [i,part] of parts.slice(-2).entries()){
+        const {data,info}=await sharp(Buffer.from(part.image_url.split(',')[1],'base64')).greyscale().raw().toBuffer({resolveWithObject:true})
+        assert.deepEqual([info.width,info.height],[400,480])
+        const values=i?[90,210]:[30,150]
+        assert.deepEqual([data[0],data.at(-1)],position===47?values:values.reverse())
+      }
+      const result={pages:[{position,kind:'pass',line:0,bounds:[],problem:''}]}
+      return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(result)}]}]})
+    }
+    await reviewSpread([page],[restored],{number:9,terms:[],story},settings.key,send,[[]])
   }
 })
 
