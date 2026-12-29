@@ -1,4 +1,4 @@
-import { AccessCheckError, ConnectionError, retryDeadline, sourceImage, temporaryResponse, waitForRetry } from './api'
+import { AccessCheckError, api, ConnectionError, retryDeadline, sourceImage, temporaryResponse, waitForRetry } from './api'
 
 // Leave room on the shared source connection for searches and chapter requests.
 const limit = 6
@@ -34,6 +34,44 @@ export function coverSources(primary?: string, alternate?: string) {
 }
 
 class MissingCover extends Error {}
+class MacVerification extends AccessCheckError {}
+
+// Share one check across the visible covers. It reads the existing Mac tab
+// without focusing it, opening a new one or requesting the refused URL.
+async function waitForMac(signal:AbortSignal) {
+  for(let i=0;i<180;i++){
+    await waitForRetry(3000,signal)
+    const state=await api<{pending:boolean;completed?:boolean;mac?:boolean}>('/comix/verification',{
+      method:'POST',body:JSON.stringify({focus:false}),signal,
+    })
+    if(state.mac!==true)break
+    if(state.pending===true)continue
+    if(state.pending===false&&state.completed===true)return
+    break
+  }
+  throw new AccessCheckError()
+}
+let verification:{controller:AbortController;done:Promise<void>;count:number}|undefined
+function resumeCovers(signal:AbortSignal) {
+  signal.throwIfAborted()
+  if(!verification){
+    const controller=new AbortController()
+    verification={controller,done:waitForMac(controller.signal),count:0}
+  }
+  const check=verification
+  check.count++
+  return new Promise<void>((resolve,reject)=>{
+    const cancel=()=>reject(signal.reason)
+    signal.addEventListener('abort',cancel,{once:true})
+    const settle=()=>signal.removeEventListener('abort',cancel)
+    check.done.then(()=>{settle();resolve()},()=>{settle();reject(new AccessCheckError())})
+  }).finally(()=>{
+    if(--check.count===0){
+      check.controller.abort()
+      if(verification===check)verification=undefined
+    }
+  })
+}
 
 // A plain img.onerror cannot distinguish an outage from a refused request.
 // Only fetch local proxy URLs produced by coverSources. Never follow a login.
@@ -51,6 +89,7 @@ export async function readCover(url:string,signal:AbortSignal) {
       if(response.status===404)throw new MissingCover()
       const until=retryDeadline(response.headers.get('Retry-After'))
       if(!temporaryResponse(response.status,until))throw new AccessCheckError()
+      if(response.status===503&&!until&&response.headers.get('X-Transcomic-Verification')==='mac')throw new MacVerification()
       // The proxy can also report upstream denials inside a 503 response.
       const detail=await response.json().catch(()=>null)
       if(/403|拒絕|驗證|已暫停|權限/.test(detail?.error??''))throw new AccessCheckError()
@@ -89,6 +128,7 @@ export async function drawCover(img:HTMLImageElement,src:string,signal:AbortSign
 
 export async function loadCover(sources: string[], signal: AbortSignal, draw: (url: string) => Promise<void>) {
   if (!sources.length) throw new Error('未有封面')
+  let resumed=false
   for(const [index,url] of sources.entries()){
     for(let attempt=0;attempt<2;attempt++){
       if(attempt)await waitForRetry(350+Math.random()*120,signal)
@@ -97,6 +137,12 @@ export async function loadCover(sources: string[], signal: AbortSignal, draw: (u
         return
       } catch (error) {
         signal.throwIfAborted()
+        if(error instanceof MacVerification&&!resumed){
+          resumed=true
+          await resumeCovers(signal)
+          attempt--
+          continue
+        }
         if(error instanceof AccessCheckError || (error instanceof ConnectionError && error.retryAt!==undefined))throw error
         if(error instanceof MissingCover||attempt){
           if(index===sources.length-1)throw error

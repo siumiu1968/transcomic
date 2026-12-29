@@ -4,7 +4,7 @@
   const toggle=document.getElementById('toggle'),focus=document.getElementById('focus')
   if(!state||!detail||!toggle||!focus||document.title!=='Mac 轉接 · TransComic')return
   const base='/transcomic/api/mac/'
-  const active='此分頁會把同一帳戶的搜尋、目錄和漫畫頁交給這部 Mac 處理。關閉分頁即可停止轉接。'
+  const active='這部 Mac 正在處理同一帳戶的 Comix 搜尋、封面、目錄和漫畫頁。關閉分頁即可停止轉接。'
   const device=crypto.randomUUID()
   let port,scope,controller,timer,heartbeat,paused=false,waiting=false,retries=0,paired=false
   const show=(key,label,text)=>{
@@ -43,7 +43,7 @@
   async function request(action,signal,body){
     const response=await fetch(base+action,{
       method:action==='status'?'GET':'POST',
-      headers:{...(scope?headers():{}),...(action==='poll'?{'X-Transcomic-Batch':'1'}:{}),
+      headers:{...(scope?headers():{}),...(action==='poll'?{'X-Transcomic-Batch':'1','X-Transcomic-Covers':'1'}:{}),
         ...(body?{'Content-Type':body instanceof Uint8Array?'application/octet-stream':'application/json'}:{})},
       credentials:'same-origin',redirect:'manual',cache:'no-store',body,
       signal:AbortSignal.any([signal,AbortSignal.timeout(24_000)])

@@ -64,7 +64,9 @@ export class LibraryMedia {
     const provider = 'forBook' in this.source ? this.source.coverSource(url) : this.acceptsCover(url) ? this.source : undefined
     if (!provider) throw new Error('圖片來源網域不受信任')
     const hash = createHash('sha256').update(url).digest('hex')
-    return this.cached(hash, path.join('covers', hash + '.webp'), async () => {
+    // A pending verification belongs to the requesting account. Only the
+    // validated image on disk may be reused by other readers.
+    return this.cached((provider.current?.()??'')+':'+hash, path.join('covers', hash + '.webp'), async () => {
       const source = await provider.downloadSource(url)
       return sharp(source.body, { limitInputPixels: 20_000_000 }).rotate().resize({ width: 560, withoutEnlargement: true }).webp({ quality: 88 }).toBuffer()
     }, data=>usableOriginal(data,verify))

@@ -9,6 +9,7 @@ export interface SourceImage { body: Buffer; contentType: string }
 export const verificationMessage='Comix 需要人機驗證。'
 export interface VerificationState { pending:boolean; completed?:boolean }
 export interface ComicSource {
+  current?():string|undefined
   verificationState?(focus:boolean):Promise<VerificationState>
   discover(): Promise<Discover>
   search(query: string, page?: number, filters?:Filters): Promise<SearchPage>

@@ -344,6 +344,37 @@ test('visible covers self-heal without an online event and respect refusals, coo
   assert.deepEqual(calls,before)
 })
 
+test('a grid resumes once after the paired Mac confirms the challenge, leaving plain 403s untouched',async t=>{
+  const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})
+  t.after(()=>browser.close())
+  const loads=Array(items.length).fill(0)
+  let checks=0
+  const {page}=await open(t,browser,{query:'?q=winter',responses:[{}],admin:true,reduced:true,width:390,height:780,cover:(route,url)=>{
+    const id=Number(url.searchParams.get('url').split('/').at(-1))
+    loads[id]++
+    if(id===2)return route.fulfill({status:403})
+    if(checks<2)return route.fulfill({status:503,headers:{'X-Transcomic-Verification':'mac'},json:{error:'Comix 需要人機驗證。'}})
+  }})
+  await page.route('**/api/comix/verification',route=>{
+    assert.equal(route.request().method(),'POST')
+    assert.equal(route.request().headers()['x-transcomic-scope'],'reader')
+    assert.deepEqual(route.request().postDataJSON(),{focus:false})
+    return route.fulfill({headers:{'X-Transcomic-Scope':'reader'},json:{mac:true,pending:++checks===1,completed:checks===2}})
+  })
+  await page.locator('.card[data-hid="tc2"] .cover-fallback').waitFor()
+  for(let i=1;i<=2;i++){
+    const checked=page.waitForEvent('requestfinished',req=>req.url().endsWith('/comix/verification'))
+    await page.clock.fastForward(3000)
+    await checked
+    assert.equal(checks,i)
+    if(i===1)assert.deepEqual(loads,[1,1,1,1,1,1])
+  }
+  for(const id of [0,1,3,4,5])await page.locator('.card[data-hid="tc'+id+'"] img.loaded').waitFor()
+  await page.clock.fastForward(120_000)
+  assert.deepEqual(loads,[2,2,1,2,2,2])
+  assert.equal(checks,2)
+})
+
 test('Cached HTTP 200 lists recover only when the server allows another read',async t=>{
   const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})
   t.after(()=>browser.close())

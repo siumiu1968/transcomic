@@ -9,6 +9,7 @@
   const loading={error:'loading'}, invalid={error:'invalid'}
 
   function matches(task){
+    if(task?.op==='cover')return location.href===task.url&&/^\/images\/covers\/[a-f0-9]{2}\/[a-f0-9]{2}\/[a-f0-9]{16,80}(?:@\d{2,4})?\.(?:jpe?g|webp|png|avif)$/i.test(location.pathname)&&!location.search&&!location.hash
     if(task?.op==='book')return task.hid===bookPath.exec(location.pathname)?.[1]&&typeof task.hid==='string'&&!/%(?:2f|5c|25|2e)/i.test(location.pathname)&&
       valid(task.page)&&typeof task.query==='string'&&/^(?:\d{1,6}(?:\.\d{1,4})?)?$/.test(task.query)
     const path=task?.op==='pages'?task.chapter?.url:task?.chapter
@@ -26,10 +27,15 @@
     const notice=[...document.querySelectorAll('[role="alert"],.cf-error-details,#cf-error-details')].find(visible)
     const text=[notice?.innerText,ready?'':document.title,ready?'':document.body?.innerText?.slice(0,500)].join('\n')
     if(/too many requests|rate limit(?:ed| exceeded)|請求次數過多|(?:^|\n)\s*429(?:\s|$)/i.test(text))return {error:'rate'}
-    if(/access denied|you (?:have been blocked|are unable to access)|(?:^|\n)\s*(?:403\s+)?forbidden(?:\s*$|\s+[-|])|拒絕存取|禁止存取/im.test(text))return {error:'denied'}
     if([...document.querySelectorAll('dialog[open],[role="dialog"][aria-modal="true"],iframe[src*="challenges.cloudflare.com"]')].some(visible)||
       /just a moment|verif(?:y|ying) (?:that )?you(?: are|.re) (?:a )?human|security verification|complete the check below|人機驗證|驗證您是人類|安全驗證|請稍候[.…]/i.test(text))return {error:'verification'}
-    if(/(?:^|\n)\s*403(?:\s|$)/.test(text))return {error:'denied'}
+    if(/access denied|you (?:have been blocked|are unable to access)|^\s*forbidden(?:\s*$|\s+[-|])|拒絕存取|禁止存取|^\s*403(?:\s|$)/im.test(text))return {error:'denied'}
+    if(task.op==='cover'){
+      if(!/^image\/(?:jpeg|png|webp|avif)$/.test(document.contentType))return invalid
+      const img=document.images[0]
+      if(!img?.complete)return loading
+      return img.currentSrc===task.url&&img.naturalWidth&&img.naturalHeight&&visible(img)?{data:true}:invalid
+    }
     if(root&&(root.matches('[aria-busy="true"]')||[...root.querySelectorAll('[aria-busy="true"],[aria-label="Loading"]')].some(visible)))return loading
     return ready?{data:true}:loading
   }
@@ -152,11 +158,24 @@
   chrome.runtime.onMessage.addListener((message,sender,reply)=>{
     if(sender.id!==chrome.runtime.id||sender.tab||!['probe','read','peek'].includes(message?.kind)||
       (message.kind==='peek'&&message.task?.op!=='page')||
-      !['book','pages','page'].includes(message?.task?.op))return
+      !['book','pages','page','cover'].includes(message?.task?.op)||message.task.op==='cover'&&!message.task.url)return
     try{
       const task=message.task,state=probe(task)
-      reply(message.kind==='probe'||state.error?state:task.op==='book'?catalogue(task):reader(task,message.kind==='peek'))
+      reply(message.kind==='probe'||state.error?state:task.op==='book'?catalogue(task):
+        task.op==='cover'?renderCover():reader(task,message.kind==='peek'))
     }catch{reply(invalid)}
     return true
   })
+
+  function renderCover(){
+    const img=document.images[0]
+    const w=img.naturalWidth,h=img.naturalHeight
+    if(w>8192||h>8192||w*h>20_000_000)return invalid
+    const canvas=document.createElement('canvas')
+    canvas.width=Math.min(w,560)
+    canvas.height=Math.max(1,Math.round(canvas.width*h/w))
+    canvas.getContext('2d').drawImage(img,0,0,canvas.width,canvas.height)
+    const png=canvas.toDataURL()
+    return png.startsWith('data:image/png;base64,')&&png.length<=11184834?{image:png.slice(22)}:invalid
+  }
 })()

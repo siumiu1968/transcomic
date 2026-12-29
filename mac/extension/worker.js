@@ -28,6 +28,12 @@ async function activate(id){
 
 // Build a fixed-origin navigation, never a generic proxy or an arbitrary URL.
 function targetOf(task){
+  if(task?.op==='cover'){
+    if(typeof task.url!=='string'||!task.url.startsWith(origin+'/images/covers/'))return
+    const path=task.url.slice(origin.length)
+    if(!/^\/images\/covers\/[a-f0-9]{2}\/[a-f0-9]{2}\/[a-f0-9]{16,80}(?:@\d{2,4})?\.(?:jpe?g|webp|png|avif)$/i.test(path))return
+    return {cover:true,path,key:path}
+  }
   if(task?.op==='search'){
     if(!valid(task.page)||typeof task.query!=='string'||task.query.length>100||
        typeof task.path!=='string'||!/^\/browse\?[a-zA-Z0-9_%.+*=&~-]{1,2048}$/.test(task.path))return
@@ -49,6 +55,7 @@ function targetOf(task){
 }
 
 function matches(url,t){
+  if(t.cover)return url===origin+t.path
   if(t.hid)return sameTarget(url,t)
   try{
     const u=new URL(url)
@@ -90,7 +97,12 @@ chrome.runtime.onConnect.addListener(port=>{
   owner=port
   const live=()=>owner===port
   const send=msg=>{if(live())port.postMessage(msg)}
-  let blocked,completed=false,chain=Promise.resolve(),cooldown=0,dismissed
+  let blocked,completed=false,chain=Promise.resolve(),cooldown=0,pauseReason,coverUntil=0,dismissed
+  function pause(slot,reason){
+    if(slot.type==='cover'&&reason==='denied')coverUntil=Date.now()+300_000
+    else {cooldown=Date.now()+300_000;pauseReason=reason}
+    return {error:reason}
+  }
   const tabs=new Map(),pages=new Map()
   const retire=slot=>{
     if(tabs.get(slot.type)===slot)tabs.delete(slot.type)
@@ -107,7 +119,7 @@ chrome.runtime.onConnect.addListener(port=>{
     for(const slot of tabs.values())void retire(slot)
   })
   async function tabFor(target,task){
-    const type=target.chapter?'reader':target.hid?'title':'browse'
+    const type=target.cover?'cover':target.chapter?'reader':target.hid?'title':'browse'
     const url=origin+target.path
     let slot=tabs.get(type)
     if(slot){
@@ -121,7 +133,7 @@ chrome.runtime.onConnect.addListener(port=>{
         if(type!=='reader')return
         dismissed=slot.target.key
       }else if(slot.target.key===target.key){slot.task=task;return slot}
-      else if(type==='reader'){
+      else if(type==='reader'||type==='cover'){
         if(!live())return
         await chrome.tabs.update(slot.id,{url})
         slot.target=target
@@ -196,21 +208,29 @@ chrome.runtime.onConnect.addListener(port=>{
     if(['verification','loading'].includes(result?.error))return {data:{pending:true}}
     blocked=null
     completed=result?.data===true
-    if(completed)idle(slot)
+    if(completed){
+      idle(slot)
+      slot.verified=true
+    }
     else void retire(slot)
     send({kind:'verify',pending:false})
-    if(result?.error==='denied'||result?.error==='rate'){cooldown=Date.now()+300_000;return result}
+    if(result?.error==='denied'||result?.error==='rate'){
+      const error=pause(slot,result.error)
+      if(result.error==='rate'||slot.type!=='cover')return error
+    }
     return {data:{pending:false,completed}}
   }
   async function read(task,expires,id){
     if(!live())return invalid
     if(Date.now()>=expires)return {error:'timeout'}
     if(task?.op==='verification')return verify(task.focus===true)
-    if(cooldown>Date.now())return {error:'denied'}
+    if(cooldown>Date.now())return {error:pauseReason}
+    if(task?.op==='cover'&&coverUntil>Date.now())return {error:'denied'}
     if(blocked){
       const state=await verify(false)
       if(state.error)return state
       if(state.data.pending)return {error:'verification'}
+      if(task.op==='cover'&&coverUntil>Date.now())return {error:'denied'}
     }
     const target=targetOf(task)
     if(!target)return invalid
@@ -232,12 +252,15 @@ chrome.runtime.onConnect.addListener(port=>{
           await activate(slot.id).catch(()=>{})
           return {error:'verification'}
         }
-        if(result?.error==='denied'||result?.error==='rate'){cooldown=Date.now()+300_000;return result}
+        if(result?.error==='denied'||result?.error==='rate')return pause(slot,result.error)
         return result?.data||result?.image?result:invalid
       }
       return {error:'timeout'}
     }finally{
-      if(live()&&blocked!==slot)idle(slot)
+      if(live()&&blocked!==slot){
+        if(slot.type==='cover'&&slot.verified)await retire(slot)
+        else idle(slot)
+      }
     }
   }
   port.onMessage.addListener(msg=>{

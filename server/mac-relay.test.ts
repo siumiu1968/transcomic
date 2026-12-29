@@ -11,11 +11,14 @@ import { browsePath } from './catalog.js'
 
 const book={title:'範例',page:1,total:1,links:[{href:'/title/ab-sample/45-chapter-0',group:'範例組'}]}
 const chapter={id:45,url:book.links[0].href}
+const cover='https://comix.li/images/covers/00/01/000123456789abcd@280.jpg'
+const withCovers={'X-Transcomic-Covers':'1'}
 const device=randomUUID()
 const headers={'Sec-Fetch-Site':'same-origin','X-Transcomic-Scope':'A','X-Transcomic-Device':device}
 function fixture(t:TestContext,verificationState?:ComicSource['verificationState']){
   let calls=0
-  const other={verificationState,async book(){calls++;throw Error('未配對')},async close(){}} as unknown as ComicSource
+  const other={verificationState,async book(){calls++;throw Error('未配對')},
+    async downloadSource(){calls++;throw Error('伺服器封面')},async close(){}} as unknown as ComicSource
   const relay=new MacRelay(other,{getChapter:()=>undefined} as unknown as Store,()=>undefined)
   const app=express()
   let requests=0
@@ -219,6 +222,55 @@ test('verification stops all outstanding pages without a timeout retry or a fall
   assert.equal((await post('reply/'+b.id,{error:'timeout'})).status,410)
   for(const r of await reads)assert.ok(r.status==='rejected'&&r.reason.message===verificationMessage)
   assert.equal(calls(),0)
+})
+
+test('only the paired Mac advertising cover support receives exact Comix cover paths',async t=>{
+  const {run,post,relay,calls}=fixture(t)
+  const next=async()=>await (await post('poll',undefined,withCovers)).json()
+  assert.deepEqual(await next(),{connected:true})
+  await assert.rejects(relay.run('B',()=>relay.downloadSource(cover)),/伺服器封面/)
+  assert.equal(calls(),1)
+  for(const bad of [cover+'?',cover+'#',cover+'?x',cover+'#x',cover.replace('comix.li','other.invalid'),cover.replace('/images/', '/x/../images/')])
+    await assert.rejects(run(()=>relay.downloadSource(bad)),/完整讀取/)
+  const image=run(()=>relay.downloadSource(cover.replace('comix.li','comix.ws')))
+  const job=await next()
+  assert.deepEqual(job.task,{op:'cover',url:cover})
+  const png=await sharp({create:{width:20,height:30,channels:3,background:'green'}}).png().toBuffer()
+  await post('reply/'+job.id,png)
+  assert.deepEqual(await image,{body:png,contentType:'image/png'})
+  const invalid=assert.rejects(run(()=>relay.downloadSource(cover)),/完整讀取/)
+  await post('reply/'+(await next()).id,{data:{image:'pretend'}})
+  await invalid
+  const a=assert.rejects(run(()=>relay.downloadSource(cover)),/驗證/)
+  const b=assert.rejects(run(()=>relay.downloadSource(cover)),/驗證/)
+  await post('reply/'+(await next()).id,{error:'verification'})
+  await Promise.all([a,b])
+  assert.equal(calls(),1)
+})
+
+test('a rejected cover pauses cover reads, leaves the chapter alone and never retries on the server',async t=>{
+  const {run,post,relay,calls}=fixture(t)
+  const next=async()=>await (await post('poll',undefined,withCovers)).json()
+  await next()
+  const first=assert.rejects(run(()=>relay.downloadSource(cover)),/403/)
+  const coverJob=await next()
+  const second=assert.rejects(run(()=>relay.downloadSource(cover)),/403/)
+  const reading=run(()=>relay.getChapterPages(chapter))
+  const manifest=await next()
+  assert.equal(manifest.task.op,'pages')
+  await post('reply/'+coverJob.id,{error:'denied'})
+  await Promise.all([first,second])
+  await post('reply/'+manifest.id,{data:{sizes:[[20,30]]}})
+  assert.equal((await reading).length,1)
+  await assert.rejects(run(()=>relay.downloadSource(cover)),/403/)
+  assert.equal(calls(),0)
+})
+
+test('older Mac clients never receive cover jobs they cannot read',async t=>{
+  const {run,poll,relay,calls}=fixture(t)
+  await poll()
+  await assert.rejects(run(()=>relay.downloadSource(cover)),/伺服器封面/)
+  assert.equal(calls(),1)
 })
 
 test('a slow table of contents is distinguished from malformed data or a disconnected Mac',async t=>{
