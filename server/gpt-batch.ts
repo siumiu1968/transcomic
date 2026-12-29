@@ -8,7 +8,7 @@ import { editionTerms } from './glossary.js'
 import { identity, type ImageJobs } from './image-jobs.js'
 import { dialogueModel, translationModel, type DialogueModel, editImage, imageModel, imageSettings, ImageContentDeclined, InvalidEdit } from './image-api.js'
 import { chapterPreview, readStory, type ChapterPreview, type Story } from './gpt-story.js'
-import { letteringPrompt, translatePanels, proofread, type Lettering } from './gpt-lettering.js'
+import { joinedCut, letteringPrompt, translatePanels, proofread, type Lettering } from './gpt-lettering.js'
 import { sceneContext, inspectPage, prepareSpread, splitSpread, reviewSpread, fits, type DirectPage, type StoryContext } from './gpt-direct.js'
 import { PageProblem, ProviderQuota, RetryLater, SourceWait, sourcePause } from './gpt-errors.js'
 import { solidPage } from './page-plan.js'
@@ -299,8 +299,12 @@ export class GptBatch {
       .sort((a,b)=>a.n-b.n)
     for(const {n,other,source,publishedVersion} of linked)if(records.get(other)?.source!==source||
       publishedVersion&&records.get(other)?.job_id!==publishedVersion)waiting.add(n)
-    // A strip can participate in two seams. Propagate the wait along it.
-    for(const edges of [linked,linked.toReversed()])for(const {n,other} of edges)if(waiting.has(n))waiting.add(other)
+    // Ordinary pairs publish together. A read-only reference can hold back
+    // its dependent strip, never a newer version of the referenced page.
+    for(const edges of [linked,linked.toReversed()])for(const {n,other,publishedVersion} of edges){
+      if(waiting.has(other))waiting.add(n)
+      if(!publishedVersion&&waiting.has(n))waiting.add(other)
+    }
     for(const position of waiting)records.delete(position)
     return records
   }
@@ -859,12 +863,14 @@ export class GptBatch {
       // On a single-page retry, show the missing context on the first read.
       // These are local reference strips only, never additional output pages.
       const focusRetry=missing.length===1&&missing[0].position===job.target_page&&this.checkPair.has(job)
+      const retryCut=missing.some(p=>p.position===job.target_page)&&!!joinedCut(missing)
       const edges=focusRetry?await this.nearby(c,missing[0]):undefined
       const reading=edges?.length?{...context,edges}:context
-      const draft=await this.call(job,job.dialogue_model,key=>this.model.translate(missing,reading,key,fetch,!!edges?.length))
-      const written=draft.pages.filter(row=>row.kind==='letter'&&row.lines.length||
+      const draft=await this.call(job,job.dialogue_model,key=>this.model.translate(missing,reading,key,fetch,!!edges?.length||retryCut))
+      const needsProof=(row:Lettering)=>row.kind==='letter'&&row.lines.length||
         row.previousCut==='continuation'||row.nextCut==='continuation'||
-        row.kind==='art'&&missing.some(p=>p.position===row.position&&p.seams?.some(s=>s.published)))
+        row.kind==='art'&&missing.some(p=>p.position===row.position&&p.seams?.some(s=>s.published))
+      const written=retryCut?draft.pages:draft.pages.filter(needsProof)
       const verified=written.length?await this.call(job,job.dialogue_model,key=>this.model.proofread(
         missing.filter(p=>written.some(r=>r.position===p.position)),written,reading,key)):undefined
       const save=this.store.db.prepare('INSERT OR REPLACE INTO gpt_scripts(chapter_id,position,source,content) VALUES (?,?,?,?)')
@@ -877,13 +883,15 @@ export class GptBatch {
         // glossary when the pair was translated. Check the second page again
         // locally before deciding whether it needs a focused read.
         const updated=row.journal?.length&&page.position!==panels[0].position?this.before(c,story,page.position,scripts):context
-        if((row.kind==='unclear'&&!edges?.length)||row.lines.some(hasDialect)||
-          row.journal?.length&&conflictingTerms(row,sceneContext(updated).glossary).length){
+        // Never replace one side of a jointly verified cut with an isolated guess.
+        const conflict=row.journal?.length&&conflictingTerms(row,sceneContext(updated).glossary).length
+        if(retryCut&&(conflict||row.lines.some(hasDialect)))row={...row,kind:'unclear'}
+        if(!retryCut&&((row.kind==='unclear'&&!edges?.length)||row.lines.some(hasDialect)||conflict)){
           const focus={...this.before(c,story,page.position,scripts),edges:await this.nearby(c,page)}
           try{
             const retry=await this.call(job,job.dialogue_model,key=>this.model.translate([page],focus,key,fetch,true))
             row=retry.pages[0]
-            if(row.kind==='letter'&&row.lines.length){
+            if(needsProof(row)){
               const check=await this.call(job,job.dialogue_model,key=>this.model.proofread([page],retry.pages,focus,key))
               row=check.pages[0]
             }
