@@ -21,7 +21,7 @@ type Title = Entry & {
 type Results = { hits: { document: Title }[]; found: number; page: number }
 type Details = Entry & {
   lockedChapters: (string | { id: string })[]; scanlators: { id: string; name: string }[]
-  mbContentRating?: string; hidden?: boolean
+  mbContentRating?: string; hidden?: boolean; synopsis?: string
   poster?: { largeImage: string }; genres?: { name: string }[]
 }
 type Release = {
@@ -318,6 +318,7 @@ export class Atsumaru implements ComicSource {
         (mangaPage.mbContentRating !== undefined && clean(mangaPage.mbContentRating).toLowerCase() !== series.contentRating)) {
       this.revokeTitle(hid, ratings)
     }
+    series.synopsis = series.synopsis || clean(mangaPage.synopsis, 3500)
     series.poster.large = this.cover(hid, mangaPage.poster?.largeImage) ?? series.poster.large
     if (Array.isArray(mangaPage.genres)) series.genres = names(mangaPage.genres.map(row => row?.name))
     const response = await this.network.json<{ chapters: Release[] }>('/api/manga/allChapters', { mangaId: id })

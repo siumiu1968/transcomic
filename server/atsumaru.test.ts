@@ -19,6 +19,7 @@ const title = {
 const titleUrl = 'https://atsu.moe/manga/' + title.id
 const cover = 'https://cdn.atsu.moe' + title.posterMedium
 const detail = {
+  synopsis: 'A traveller watches the sky.',
   ...title, poster: { largeImage: 'posters/testPoster-large.avif' }, genres: [{ name: 'Adventure' }],
   scanlators: [{ id: 'group', name: 'Team A' }], lockedChapters: [{ id: 'locked12' }],
 }
@@ -204,6 +205,7 @@ test('only eligible editions are retained, stale pages revoked and a restart pre
   assert.equal(book.series.originalLanguage, 'ja')
   assert.deepEqual(book.series.altTitles, ['空'])
   assert.equal(book.series.poster.large, 'https://cdn.atsu.moe/static/posters/testPoster-large.avif')
+  assert.equal(book.series.synopsis, detail.synopsis)
   assert.ok(source.acceptsCover(cover))
   assert.equal((await source.downloadSource(cover)).contentType, 'image/avif')
   const c = book.chapters[1]

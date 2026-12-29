@@ -13,11 +13,14 @@ const key=(id:string,details:boolean)=> (details?'d':'t')+id
 let timer:number|undefined
 
 async function load(ids:string[],details:boolean) {
+  // A full book may replace a preview with the same id while a reply is in flight.
+  const groups=new Map(ids.map(id=>[id,listeners.get(key(id,details))]))
+  const current=(id:string)=>groups.get(id)?.size&&groups.get(id)===listeners.get(key(id,details))
   let failures=0
   try{
     for(let round=0;ids.length&&round<46;round++){
       if(round)await waitForRetry(Math.min(1300+round*180,3600))
-      ids=ids.filter(id=>listeners.get(key(id,details))?.size)
+      ids=ids.filter(current)
       if(!ids.length)return
       const result=await api<{items:Label[]}>('/catalogue/chinese',{
         method:'POST',body:JSON.stringify({ids,details,poll:round>0}),
@@ -30,7 +33,7 @@ async function load(ids:string[],details:boolean) {
       })
       if(!result)continue
       const {items}=result
-      for(const item of items)if(item.title){
+      for(const item of items)if(item.title&&current(item.hid)){
         const k=key(item.hid,details)
         const group=listeners.get(k)
         if(group){delivered.set(k,item);group.forEach(show=>show(item))}
