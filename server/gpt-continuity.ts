@@ -62,10 +62,15 @@ export function conflictingTerms(row:{lines:string[];journal?:JournalEntry[]},te
   return (row.journal??[]).flatMap(note=>{
     if(!note.confirmed||!note.category||note.category==='context'||!note.choice)return []
     const expected=dictionary.get(key(note.anchor))
-    if(!expected||note.choice.includes(expected))return []
+    if(!expected||note.choice===expected)return []
+    // Longer transliterations can share every character of the established
+    // name. Only a separate form of address is safe to ignore here.
+    const longer=note.choice.includes(expected)
+    if(longer&&(note.category!=='name'||note.choice.startsWith(expected)&&
+      /^(?:小姐|先生|女士|夫人|大人|殿下|陛下|閣下|少爺|公主|王子|公爵|侯爵|伯爵|子爵|男爵)$/u.test(note.choice.slice(expected.length))))return []
     const index=row.lines.findIndex(line=>{
       const text=line.split('・').slice(1).join('・')
-      return text.includes(note.choice)&&!text.includes(expected)
+      return longer?text.includes(note.choice):text.split(expected).some(part=>part.includes(note.choice))
     })
     return index<0?[]:[{line:index+1,source:note.anchor,proposed:note.choice,expected}]
   })

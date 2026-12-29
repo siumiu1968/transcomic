@@ -51,6 +51,23 @@ test('two linked paragraphs require both translations and a unique spatial mappi
   assert.equal(await inlineLettering(src,[top,{...bottom,translation:'文字'.repeat(160)}],2,true),undefined)
 })
 
+test('relative upper and lower cues can address a linked pair near either edge without guessing across the page',()=>{
+  const pair=(y:number,x:number,link=0)=>[0,1].map(i=>{
+    const ink={x,y:y+i*200,width:120,height:38}
+    return {ink,room:ink,linked:link,rows:[ink],paper:[255,255,255,255]}
+  })
+  const top={...notes[0],position:'上方'},bottom={...notes[1],position:'下方'}
+  for(const y of [9,1160]){
+    const targets=pair(y,360)
+    assert.deepEqual(matchDialogue([top,bottom],targets,800,1440),targets)
+    assert.deepEqual(matchDialogue([bottom,top],targets,800,1440),[targets[1],targets[0]])
+    const placement=[{...top,position:'左上'},{...bottom,position:'左下'}]
+    assert.ok(!matchDialogue(placement,pair(y,612),800,1440).every(Boolean))
+    assert.ok(!matchDialogue([top,{...bottom,position:'下方旁白'}],targets,800,1440).every(Boolean))
+    assert.ok(!matchDialogue([top,bottom],[targets[0],{...targets[1],linked:1}],800,1440).every(Boolean))
+  }
+})
+
 test('a clipped lower line cannot erase an unrelated complete balloon, including in a legacy edition',async()=>{
   const svg=Buffer.from(`<svg width="400" height="800"><rect width="400" height="800" fill="white"/>
     <ellipse cx="200" cy="520" rx="110" ry="100" fill="white" stroke="black" stroke-width="3"/>

@@ -66,15 +66,16 @@ function alignedWith(p:DirectPage,sources:Map<number,string>){
 // the raw half of a word. Both script decisions come from one vision call.
 function verifyCuts(pages:DirectPage[],rows:Lettering[],sources:Map<number,string>){
   for(const edge of new Set(pages.flatMap(p=>p.seams??[]))){
-    if(!edge.cut||edge.aligned||edge.clean)continue
+    if(!edge.cut&&!edge.reviewOnly||edge.aligned||edge.clean)continue
     const a=rows.find(r=>r.position===edge.upper),b=rows.find(r=>r.position===edge.lower)
     const x=a?.nextCut,y=b?.previousCut
-    if(x==='decoration'&&y==='decoration')continue
+    if(x==='decoration'&&y==='decoration'&&(!edge.reviewOnly||
+      a?.kind==='letter'&&a.lines.length&&b?.kind==='letter'&&b.lines.length))continue
     if(edge.repeated&&(!a&&y==='decoration'||!b&&x==='decoration'))continue
     const owner=x==='owner'&&y==='continuation'?a:x==='continuation'&&y==='owner'?b:undefined
     const line=owner?.lines.find(s=>(owner===a?/下|底/u:/上|頂/u).test(s.split('・')[0]))
     const duplicate=(owner===a?b:a)?.lines.some(s=>s.split('・')[1]===line?.split('・')[1])
-    if(!edge.fixed&&line&&!duplicate&&owner?.kind==='letter'&&a?.kind!=='unclear'&&b?.kind!=='unclear'&&
+    if(!edge.reviewOnly&&!edge.fixed&&line&&!duplicate&&owner?.kind==='letter'&&a?.kind!=='unclear'&&b?.kind!=='unclear'&&
       (!edge.owner||owner.position===edge.owner)){
       edge.owner=owner.position
       edge.clean=true
@@ -1269,7 +1270,17 @@ export class GptBatch {
         this.problems(job.id).some(p=>p.position===other&&p.reason===incompleteDialogue)&&
         c.sources.get(other)===link.source&&c.sources.get(target)===reciprocal.source&&
         untouched(other)&&untouched(target)?other:0
-      if(retryPair)c.warnings.delete(retryPair)
+      if(retryPair){
+        c.warnings.delete(retryPair)
+        if(!recoveredPair.size){
+          const a=await cachedPage(target),b=await cachedPage(retryPair)
+          if(a&&b&&a.width===rows[target-1].width&&a.height===rows[target-1].height&&
+             b.width===rows[retryPair-1].width&&b.height===rows[retryPair-1].height&&fits([a,b])){
+            recoveredPair.set(target,a.image)
+            recoveredPair.set(retryPair,b.image)
+          }
+        }
+      }
       const todo=rows.filter(p=>!cache.has(p.position)&&!c.warnings.has(p.position)&&(!target||target===p.position||retryPair===p.position))
       const requested=new Set(todo.map(p=>p.position))
       const cachedNeighbor=(n:number)=>requested.has(n)?undefined:cachedPage(n)
@@ -1289,7 +1300,7 @@ export class GptBatch {
         const pending=ready.filter(p=>{
           const pair=pendingCuts.get(p.position)
           if(pair&&(pair.source!==c.sources.get(pair.other)||!ready.some(other=>other.position===pair.other)||
-            !p.seams?.some(s=>!s.fixed&&(s.cut||s.aligned)&&(s.upper===pair.other||s.lower===pair.other)))){
+            !p.seams?.some(s=>!s.fixed&&(s.cut||s.aligned||s.reviewOnly)&&(s.upper===pair.other||s.lower===pair.other)))){
             this.flag(c,p.position,'跨圖來源已變更或缺少另一頁。')
             return false
           }
@@ -1385,7 +1396,10 @@ export class GptBatch {
             const b=await cachedNeighbor(position+1)
             for(const [upper,lower] of [[a,p],[p,b]]){
               if(!upper||!lower)continue
-              const seam=await inspectSeam(upper,lower)
+              // An older detector could record an illustration boundary as a
+              // cut. Recheck only an explicitly retried, unedited cached pair.
+              const reviewPrevious=upper===last&&lower===p&&recoveredPair.has(upper.position)&&recoveredPair.has(lower.position)
+              const seam=await inspectSeam(upper,lower,reviewPrevious)
               if(!seam)continue
               if(seam.ref.inverse&&await repeatedMargin(seam,upper.width,cachedPage))seam.ref.repeated=true
               if(!seam.ref.repeated&&upper===last&&group.length===2&&fits([upper,lower])&&!group[0].adjusted)await flush(true)
