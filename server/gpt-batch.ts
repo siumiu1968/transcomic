@@ -136,6 +136,7 @@ export class GptBatch {
   private timeouts=new WeakMap<Job,{count:number;warm:boolean}>()
   private checkPair=new WeakSet<Job>()
   private reviewedCut=new WeakSet<Job>()
+  private linkedProof=new WeakMap<DirectPage,()=>boolean>()
   private unavailable=new Map<string,number>()
   private writing=new Map<number,Promise<void>>()
   private listeners=new Set<(id:string)=>void>()
@@ -585,6 +586,7 @@ export class GptBatch {
     // Keep the cleaned half even if it is now an art-only strip. In a
     // fallback, typeset onto the aligned page rather than the cut original.
     const generated=!!image&&!restored,printed=!image&&notes.length>0
+    restored??=this.linkedProof.get(p)
     if(!image){
       if(p.seams?.some(edge=>edge.clean)){
         this.flag(c,n,'跨圖原文尚未清除，已保留譯稿。')
@@ -975,7 +977,7 @@ export class GptBatch {
       for(const [i,p] of panels.entries())for(const edge of p.seams??[])if(edge.clean){
         const side=edge.upper===p.position?'bottom':'top'
         sheet.prompt+='\nStrip '+(i+1)+', '+side+' edge: remove all clipped source lettering, preserving the background. '+
-          (edge.published?'Erase the whole source line in the adjoining balloon, even when its letters are intact. Do not write anything in its place. ':'')+
+          (edge.published?'Erase the whole source line of the shared balloon, including intact letters. Leave only that fragment empty. Keep independent scripted clauses in their own lobes, even when connected. ':'')+
           (edge.inverse?'Remove the white letters and their glow. Preserve the underlying art and contrast. Never add a white patch. ':'')+
           (edge.owner===p.position?'Set its complete approved sentence wholly inside the visible part of this balloon. Reduce the type to fit. Leave a full line of empty paper between the text and the '+side+' edge.':
             'The other strip holds the whole sentence. Restore only the background under this fragment. Keep unrelated lettering as scripted.')
@@ -1100,6 +1102,79 @@ export class GptBatch {
     return true
   }
 
+  // The visible neighboring edition can differ from its script. Re-read
+  // only the failed continuation, preserving independent speech on it.
+  private async recheckLinked(c:Context,page:DirectPage,saved:Saved,recovered=false){
+    const {job}=c,id=job.chapter_id,db=this.store.db,n=page.position,m=saved.position
+    const edge=page.seams?.find(s=>s.clean&&s.owner===m&&!s.published)
+    if(!edge)return
+    const source=c.sources.get(n)!,below=n<m
+    const query=db.prepare('SELECT content FROM gpt_scripts WHERE chapter_id=? AND position=? AND source=?')
+    const content=query.get(id,n,source)?.content
+    const row=JSON.parse(String(content??'null')) as Lettering|null
+    if(row?.kind==='art')return
+    const reject=()=>new PageProblem('跨圖對白未能重新核對，已保留譯稿。')
+    if(row?.kind!=='letter')throw reject()
+    const link=row.aligned?.[0],owner=this.store.listPages(id)[m-1]
+    if((recovered?row.checkedAgainst!==saved.job_id:!this.reviewedCut.has(job))||
+       !owner||!saved.file||!saved.aligned||!row.lines.length||row.effects.length||
+       row.position!==n||row.aligned?.length!==1||!link?.clean||link.other!==m||link.owner!==m||link.publishedVersion||
+       link.source!==saved.source||(below?row.nextCut:row.previousCut)!=='continuation'||Math.abs(m-n)!==1||
+       page.seams?.length!==1||edge.aligned||edge.inverse||edge.repeated||edge.fixed)throw reject()
+    const reciprocal=JSON.parse(saved.aligned) as Lettering['aligned']
+    if(!reciprocal?.some(l=>l.other===n&&l.source===source&&l.owner===m&&l.clean&&!l.publishedVersion))throw reject()
+    const file=path.join(this.root,saved.file),stat=fs.statSync(file,{throwIfNoEntry:false})
+    const other=query.get(id,m,saved.source)?.content
+    const feedback=db.prepare('SELECT feedback FROM gpt_review WHERE chapter_id=? AND position=? AND source=?')
+    const previous=feedback.get(id,n,source)?.feedback
+    if(!stat||!other||!String(previous??'').trim())throw reject()
+    const unchanged=(expected:string,reviewed=false)=>{
+      const rows=this.store.listPages(id),manual=this.images.pageUrls(id,rows),record=this.records(id,rows).get(m)
+      const now=fs.statSync(file,{throwIfNoEntry:false})
+      return !!rows[n-1]&&identity(rows[n-1])===source&&record?.job_id===saved.job_id&&record.file===saved.file&&
+        record.source===saved.source&&now?.ino===stat.ino&&now.mtimeMs===stat.mtimeMs&&now.size===stat.size&&
+        !manual.has(n)&&!manual.has(m)&&!this.images.correcting(id)&&
+        query.get(id,m,saved.source)?.content===other&&query.get(id,n,source)?.content===expected&&
+        feedback.get(id,n,source)?.feedback===previous&&
+        !db.prepare(`SELECT 1 FROM gpt_pages WHERE chapter_id=? AND position=?
+          UNION ALL SELECT 1 FROM gpt_drafts WHERE chapter_id=? AND position IN (?,?) AND NOT(position=? AND job_id=?)
+          UNION ALL SELECT 1 FROM gpt_pending p JOIN gpt_jobs j ON p.job_id=j.id
+            WHERE j.chapter_id=? AND p.position IN (?,?) AND NOT(p.position=? AND p.job_id=?)`)
+          .get(id,n,id,n,m,reviewed?n:0,job.id,id,n,m,n,job.id)
+    }
+    if(!unchanged(String(content),recovered))throw reject()
+    const published=await this.publishedEdge(owner,saved,!below,true)
+    if(!published)throw reject()
+    const check={...edge,fixed:true,clean:false,published:{...published,lines:[] as string[]}}
+    const target={...page,seams:[check]}
+    const context={...this.before(c,await this.guide(c),n),edges:await this.nearby(c,page,below?'previous':'next')}
+    if(recovered){
+      if(!unchanged(String(content),true))throw reject()
+      page.seams=[{...check,clean:true}]
+      this.linkedProof.set(page,()=>unchanged(String(content),true))
+      return {context,rows:[row]}
+    }
+    const draft=await this.call(job,job.dialogue_model,key=>this.model.translate([target],context,key,fetch,true))
+    const valid=(r:Lettering)=>r?.position===n&&r.kind==='letter'&&r.lines.length&&!r.effects.length&&
+      r.lines.some(s=>/\p{Script=Han}/u.test(placedLine(s).text))&&
+      (below?r.nextCut:r.previousCut)==='continuation'
+    if(draft.pages.length!==1||!valid(draft.pages[0]))throw reject()
+    const proof=await this.call(job,job.dialogue_model,key=>this.model.proofread([target],draft.pages,context,key))
+    this.check(job)
+    verifyCuts([target],proof.pages,c.sources)
+    const result=proof.pages[0]
+    const words=(s:string)=>placedLine(s).text.normalize('NFKC').replace(/[\s\p{P}]/gu,'')
+    if(proof.pages.length!==1||!check.clean||!valid(result)||result.lines.some(hasDialect)||
+       result.lines.some(line=>published.lines.some(s=>words(s)===words(line)))||
+       result.journal?.length&&conflictingTerms(result,sceneContext(context).glossary).length)throw reject()
+    const revised={...result,aligned:row.aligned,checkedAgainst:saved.job_id},update=JSON.stringify(revised)
+    if(!unchanged(String(content))||!db.prepare('UPDATE gpt_scripts SET content=? WHERE chapter_id=? AND position=? AND source=? AND content=?')
+      .run(update,id,n,source,String(content)).changes)throw reject()
+    page.seams=target.seams
+    this.linkedProof.set(page,()=>unchanged(update,true))
+    return {context,rows:[revised]}
+  }
+
   // A misplaced independent balloon cannot be recovered by correcting an
   // existing line. Re-read both failed originals but never enqueue the sibling.
   private async recheckSplit(c:Context,page:DirectPage){
@@ -1108,7 +1183,8 @@ export class GptBatch {
     if(!edge)return
     const {upper,lower,owner}=edge,other=page.position===upper?lower:upper
     const original=this.store.listPages(id)
-    if(this.records(id,original).has(other))return
+    const saved=this.records(id,original).get(other)
+    if(saved)return this.recheckLinked(c,page,saved)
     const reject=()=>new PageProblem('跨圖對白未能重新核對，已保留譯稿。')
     if(!this.reviewedCut.has(job)||!edge.cut||edge.fixed||edge.aligned||edge.repeated||edge.reviewOnly||
        page.seams?.length!==1||lower!==upper+1||owner!==upper&&owner!==lower)throw reject()
@@ -1171,6 +1247,7 @@ export class GptBatch {
     // A paid image with a lost file or script is not a new page. A reader
     // can explicitly retry it, but an automatic resume must not pay twice.
     const recovered=new Map<number,string>()
+    const references=new Map<number,string>()
     if(!c.revision){
       const saved=this.store.db.prepare(`SELECT d.job_id,s.content FROM gpt_drafts d LEFT JOIN gpt_scripts s
         ON s.chapter_id=d.chapter_id AND s.position=d.position AND s.source=d.source
@@ -1179,7 +1256,12 @@ export class GptBatch {
         const row=saved.get(id,p.position,c.sources.get(p.position)!)
         if(!row)return true
         const file=this.draftFile(id,p.position,String(row.job_id))
-        if(file&&row.content){recovered.set(p.position,file);return true}
+        if(file&&row.content){
+          const reference=(JSON.parse(String(row.content)) as Lettering).checkedAgainst
+          if(reference)references.set(p.position,reference)
+          recovered.set(p.position,file)
+          return true
+        }
         if(job.target_page===p.position)return true
         this.flag(c,p.position,'已儲存的譯圖或譯稿遺失，請核對後再試。')
         return false
@@ -1190,6 +1272,15 @@ export class GptBatch {
     const last=this.writing.get(id)
     const draft=(async()=>{
       await last;this.check(job)
+      if(references.size){
+        const page=panels[0],owner=page.seams?.find(s=>s.clean&&s.owner!==page.position)?.owner
+        const saved=owner&&this.records(id,this.store.listPages(id)).get(owner)
+        if(panels.length===1&&saved&&saved.job_id===references.get(page.position)){
+          const linked=await this.recheckLinked(c,page,saved,true)
+          if(linked)return linked
+        }
+        throw new PageProblem(changedContinuation)
+      }
       if(!c.revision&&panels.length===1&&job.target_page===panels[0].position&&!recovered.size){
         const split=await this.recheckSplit(c,panels[0])
         if(split)return split
@@ -1225,7 +1316,7 @@ export class GptBatch {
       if(c.revision&&!fits(fresh))throw new PageProblem('譯圖尺寸不符，已保留原有版本。')
       // A failed edit can leave an approved script and a report. Scope the
       // feedback to an explicit single-page retry of the very same source.
-      const previous=fresh.length===1&&fresh[0].position===job.target_page&&!c.revision
+      const previous=fresh.length===1&&fresh[0].position===job.target_page&&!c.revision&&!this.linkedProof.has(fresh[0])
         ?this.store.db.prepare('SELECT feedback FROM gpt_review WHERE chapter_id=? AND position=? AND source=?')
           .get(id,job.target_page,c.sources.get(job.target_page)!)?.feedback:undefined
       const output=fits(fresh)?await this.render(c,fresh,text.filter((_,i)=>!staged[i]),context,
