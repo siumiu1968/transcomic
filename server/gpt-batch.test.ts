@@ -1070,6 +1070,95 @@ test('recheck a merged balloon only on a reviewed, unpublished pair and edit jus
   }
 })
 
+test('a failed short line beside a saved owner is checked and edited alone against the actual finished crop',async t=>{
+  for(const guard of ['ok','changed','duplicate','wrong-role','late-change','restart']){
+    const {store,batch,model,dir,config,images,sourcePages}=await cutCaption(t)
+    store.upsertPages(101,[1,2].map(n=>({...source(n),width:400,height:800})))
+    const db=store.db,report='先前的校對指出短句有誤。'
+    const script=(n:number)=>JSON.parse(String(db.prepare('SELECT content FROM gpt_scripts WHERE chapter_id=101 AND position=?').get(n)?.content)) as Lettering
+    const owner=()=>db.prepare('SELECT * FROM gpt_pages WHERE chapter_id=101 AND position=2').get()!
+    const reads:number[][]=[],proofs:number[][]=[],checks:number[][]=[],edits:number[]=[]
+    let retry=false,crop:Buffer
+    const checkReference=(pages:DirectPage[])=>{
+      assert.deepEqual(pages.map(p=>p.position),[1])
+      const edge=pages[0].seams?.[0]
+      assert.ok(edge?.fixed&&edge.owner===2&&edge.published?.image.equals(crop))
+      const parts:Record<string,unknown>[]=[]
+      addSeams(parts,pages)
+      const label=parts.find(p=>String(p.text).includes('publishedEdge'))
+      assert.ok(label)
+      assert.equal(JSON.parse(String(label.text)).checkedLines?.length??0,0)
+    }
+    const translate:typeof translatePanels=async pages=>{
+      reads.push(pages.map(p=>p.position))
+      if(retry)checkReference(pages)
+      return {...usage,pages:pages.map(({position})=>position===1?
+        {position,kind:'letter',lines:[retry?'中間・等等！':'中間・稍候。'],effects:[],nextCut:'continuation'}:
+        {position,kind:'letter',lines:['上緣・請把書還給我！'],effects:[],previousCut:'owner'})}
+    }
+    const proof:typeof proofread=async(pages,rows)=>{
+      proofs.push(pages.map(p=>p.position))
+      if(retry){
+        checkReference(pages)
+        if(guard==='changed')db.exec("UPDATE gpt_scripts SET content=json_set(content,'$.lines[0]','中間・較新譯稿。') WHERE chapter_id=101 AND position=1")
+        if(guard==='duplicate')rows[0].lines=['中間・請把書還給我！']
+        if(guard==='wrong-role')rows[0].nextCut='owner'
+      }
+      return {...usage,pages:rows}
+    }
+    Object.assign(model,{translate,proofread:proof})
+    model.edit=async(sheet,image)=>{
+      const rects=(sheet as unknown as {rects:{left:number;top:number}[]}).rects
+      edits.push(rects.length)
+      if(retry){
+        assert.match(sheet.prompt,/等等！/)
+        assert.doesNotMatch(sheet.prompt,/先前的校對|請把書還給我|稍候/)
+      }
+      const area=(text:string)=>Buffer.from(`<svg width="200" height="70"><rect width="100%" height="100%" fill="white"/><text x="12" y="42" font-size="21">${text}</text></svg>`)
+      const layers=[{left:rects[0].left+100,top:rects[0].top+485,input:area(retry?'等等！':'稍候。')},
+        {left:rects[0].left+100,top:rects[0].top+730,input:area('')}]
+      if(!retry)layers.push({left:rects[1].left+100,top:rects[1].top,input:area('請把書還給我！')})
+      return {...usage,image:await sharp(image).composite(layers).png().toBuffer()}
+    }
+    model.review=async pages=>{
+      checks.push(pages.map(p=>p.position))
+      if(retry)checkReference(pages)
+      if(guard==='restart'&&checks.length===2)throw new PageProblem('校對連線中斷。')
+      if(retry&&guard==='late-change')db.exec("UPDATE gpt_scripts SET content=json_set(content,'$.lines[0]','中間・較新譯稿。') WHERE chapter_id=101 AND position=1")
+      return {...usage,pages:pages.map(p=>({position:p.position,problem:!retry&&p.position===1?report:''}))}
+    }
+    const [job]=batch.enqueue([101]).jobs
+    await batch.idle()
+    assert.equal(job.status,'review')
+    const saved=owner(),finished=script(2),failed=script(1)
+    const file=path.join(dir,String(saved.file)),bytes=readFileSync(file)
+    crop=await sharp(bytes).extract({left:0,top:0,width:400,height:288}).jpeg({quality:92}).toBuffer()
+    retry=true
+    batch.retryPage(job.id,1)
+    await batch.idle()
+    if(guard==='restart'){
+      await batch.stop()
+      assert.ok(db.prepare('SELECT job_id FROM gpt_drafts WHERE position=1').get())
+      const resumed=new GptBatch(store,dir,sourcePages,images,config,model)
+      resumed.retryPage(job.id,1)
+      await resumed.idle()
+      await resumed.stop()
+    }
+    const ok=guard==='ok'||guard==='restart',edited=ok||guard==='late-change'
+    assert.deepEqual(reads,[[1,2],[1]],guard)
+    assert.deepEqual(proofs,[[1,2],[1]],guard)
+    assert.deepEqual(edits,edited?[2,1]:[2],guard)
+    assert.deepEqual(checks,guard==='restart'?[[1,2],[1],[1]]:edited?[[1,2],[1]]:[[1,2]],guard)
+    assert.deepEqual(owner(),saved)
+    assert.deepEqual(script(2),finished)
+    assert.ok(readFileSync(file).equals(bytes))
+    assert.deepEqual(script(1).aligned,[{other:2,source:saved.source,owner:2,clean:true}])
+    assert.deepEqual(script(1).lines,ok?['中間・等等！']:guard==='changed'||guard==='late-change'?['中間・較新譯稿。']:failed.lines,guard)
+    assert.equal(db.prepare('SELECT count(*) n FROM gpt_pages WHERE chapter_id=101 AND position=1').get()?.n,Number(ok),guard)
+    assert.equal(batch.pages(101,store.listPages(101)).size,ok?2:0,guard)
+  }
+})
+
 for(const decline of [false,true])test(decline?'a declined continuation cannot be retried on stale visual feedback':
   'one residual fragment holds back both outputs until the exact failed strip passes on retry',async t=>{
   const {store,batch,model,log,dir,sourcePages,config,images}=await cutCaption(t)

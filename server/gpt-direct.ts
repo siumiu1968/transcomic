@@ -1,5 +1,5 @@
 import sharp from 'sharp'
-import { addSeams, publishedRule, seamInstructions, type Seam } from './strip-seam.js'
+import { addEdges, addSeams, joinedReference, publishedRule, seamInstructions, seamRule, type Seam } from './strip-seam.js'
 import { glossary, writtenChinese, hasDialect, placedLine } from './gpt-continuity.js'
 import { changedMargins, type PageReport } from './gpt-repair.js'
 import { imageModel, type DialogueModel } from './image-api.js'
@@ -94,6 +94,8 @@ export async function reviewSpread(original:DirectPage[],edited:Buffer[],context
     'The supplied Traditional Chinese lines are the intended lettering; compare actual letters with the original image too. Flag any incorrect name, missing condition, material shift of meaning, new visible text invented from context or change of speaker. Return one entry per page. If any whole balloon was lost or duplicated, English dialogue remains, a name contradicts the glossary, a role or meaning is reversed, an important statement or negation is mistranslated, a figure or panel is missing, or labels are illegible, put a concise Traditional Chinese description of the specific issue and correction in problem. Otherwise problem must be empty. Be precise; ignore minor style, linework, typesetting and punctuation differences, page numbers, marks, credits and deliberately retained effects. Do not flag a name absent from the source.',
     'Retained sound effects never count as missing text. Do not supply glosses. Flag invented explanations of sound effects printed over the page as unwanted lettering.',
     'Only script text values should appear. Reject printed placement hints from at, retained source dialogue, new frames or detached translations. Check for text clipped by a page edge, including inside a connected balloon.',
+    ...(context.edges?.length?[seamRule]:[]),
+    ...(context.edges?.some(e=>e.joined)?[joinedReference]:[]),
     ...(proof?['The first pair shows the requested strip. The second pair (joinedProof) shows the same balloon across the centre seam BEFORE and AFTER, top to bottom. Judge completeness across that joined pair. The owner is read-only, not an extra output page. The requested strip has an intentionally empty script. Its blank half is correct only if the same balloon on the owner visibly contains the entire translation once, including speaker and negation. Verify the actual lettering against both original halves, not just checkedLines. Reject residual source strokes, missing or duplicate dialogue, new boxes, damage or any other lost text. Report only the requested position.']:original.some(p=>p.seams?.length)?[seamInstructions]:[]),
     ...(!proof&&original.some(p=>p.seams?.some(edge=>edge.published))?[publishedRule,
       'For a clean continuation, the entire source fragment must be gone. Check the matching published crop for the full translation. No second copy, detached text, added boxes or damage to the artwork.']:[]),
@@ -119,6 +121,7 @@ export async function reviewSpread(original:DirectPage[],edited:Buffer[],context
     content.push({type:'input_text',text:JSON.stringify({joinedProof:{upper,lower,owner,checkedLines:edge.published.lines.map(placedLine)}})},
       inputImage(proof.before),inputImage(proof.after))
   }else addSeams(content,original)
+  addEdges(content,context,original)
   if(previous)content.push({type:'input_text',text:JSON.stringify({previousConcern:previous.problem})},await preview(previous.image))
   const {result,inputTokens,outputTokens}=await vision(report,'review_spread',instructions,content,key,request,context.model)
   const rows=result.pages as PageReport[]

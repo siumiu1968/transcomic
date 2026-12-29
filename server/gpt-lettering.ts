@@ -4,7 +4,7 @@ import { sceneContext, type DirectPage, type StoryContext } from './gpt-direct.j
 import { inputImage, pageSchema, vision, type JournalEntry } from './gpt-story.js'
 import { PageProblem } from './gpt-errors.js'
 import { effectSchema, plotEffects, type PlotEffect } from './plot-effects.js'
-import { addSeams, publishedRule, seamInstructions } from './strip-seam.js'
+import { addEdges, addSeams, joinedReference, publishedRule, seamInstructions, seamRule } from './strip-seam.js'
 
 const text={type:'string'}
 const decision={type:'object',additionalProperties:false,required:['cue','use','scope','line','certain','category','aliases'],properties:{
@@ -23,21 +23,13 @@ export interface Lettering {
   previousCut?:CutRole;nextCut?:CutRole
   // A placeholder linking two unreadable fragments, never approved text.
   paired?:{other:number;source:string}
+  // Bind a pending single-strip correction to its read-only reference.
+  checkedAgainst?:string
   // Local edition metadata. Never let a model or a stale neighbor choose
   // which working copy is used to resume a checked script.
   aligned?:{other:number;source:string;owner:number;clean?:boolean;publishedVersion?:string}[]
 }
 
-export const seamRule='referenceOnly is original context outside the requested pages. Previous adjoins only the first requested strip, next only the last. Return only the requested positions. Never copy wording from neighborPosition or assume it was translated. In targetPosition, keep intact visible words of an unfinished clause as a separate unfinished line even if the sentence continues beyond the outer edge. Do not complete it from context. A tail or outline alone needs no translation. If an actual split word cannot be assigned safely, report uncertainty.'
-function addEdges(content:Record<string,unknown>[],context:StoryContext,pages:DirectPage[]){
-  for(const {side,image,joined} of context.edges??[]){
-    const targetPosition=(side==='previous'?pages[0]:pages.at(-1)!).position
-    const neighborPosition=targetPosition+(side==='previous'?-1:1)
-    content.push({type:'input_text',text:JSON.stringify({referenceOnly:side,targetPosition,neighborPosition,joined})},inputImage(image))
-  }
-}
-
-const joinedReference='For referenceOnly with joined=true the boundary is at the horizontal centre. Previous shows neighborPosition above targetPosition. Next shows targetPosition above neighborPosition. Inspect diagonal or vertical sounds across that edge. Only the target half belongs to the requested work. This is never the inner crossing.'
 const soundRule='Read the whole mark across the seam before classifying it. Keep a purely nonverbal breath, pant or grunt with no plot information unchanged, even in a balloon, as well as punctuation-only reactions. A spoken reply, meaningful interjection, negation, or a word attached to speech remains dialogue even if short. Never decide from spelling alone. If uncertain, do not classify as decoration.'
 
 export function joinedCut(pages:DirectPage[]){
