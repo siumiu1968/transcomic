@@ -17,7 +17,7 @@ import { mergeRepair, repairBox, type PageReport } from './gpt-repair.js'
 import { cachedOriginalPath, PremiumInputError } from './premium.js'
 import { plotEffects, type InlineNote } from './plot-effects.js'
 import type { PageRow } from './types.js'
-import { alignSeam, clippedDialogue, inspectSeam, repeatedMargin } from './strip-seam.js'
+import { alignSeam, clippedDialogue, continuationPaper, inspectSeam, repeatedMargin } from './strip-seam.js'
 import { inlineLettering, retainedDialogue } from './inline-lettering.js'
 
 type Status='queued'|'running'|'failed'|'review'|'cancelled'|'completed'
@@ -573,13 +573,13 @@ export class GptBatch {
       else this.slots++
     }
   }
-  private async save(c:Context,p:DirectPage,notes:InlineNote[],image?:Buffer){
+  private async save(c:Context,p:DirectPage,notes:InlineNote[],image?:Buffer,restored=false){
     const j=c.job,id=j.chapter_id,n=p.position
     this.check(j)
     // A shifted line is part of this edition only, never the raw source.
     // Keep the cleaned half even if it is now an art-only strip. In a
     // fallback, typeset onto the aligned page rather than the cut original.
-    const generated=!!image,printed=!image&&notes.length>0
+    const generated=!!image&&!restored,printed=!image&&notes.length>0
     if(!image){
       if(p.seams?.some(edge=>edge.clean)){
         this.flag(c,n,'跨圖原文尚未清除，已保留譯稿。')
@@ -819,13 +819,14 @@ export class GptBatch {
 
   // A whole line can sit just above a cut with no split glyphs. A cached
   // original alone cannot prove the opposite translation covers that line.
-  private async publishedEdge(neighbor:DirectPage,saved:Saved,above:boolean){
-    if(!saved.file||saved.aligned)return
+  private async publishedEdge(neighbor:Pick<DirectPage,'position'|'width'|'height'>,saved:Saved,above:boolean,linked=false){
+    if(!saved.file||saved.aligned&&!linked)return
     const data=this.store.db.prepare('SELECT content FROM gpt_scripts WHERE chapter_id=? AND position=? AND source=?')
       .get(saved.chapter_id,neighbor.position,saved.source)
     if(!data)return
     const row=JSON.parse(String(data.content)) as Lettering
     if(row.kind!=='letter'||row.position!==neighbor.position||!Array.isArray(row.lines)||row.lines.some(hasDialect))return
+    if(linked&&(above?row.nextCut:row.previousCut)!=='owner')return
     const lines=row.lines.filter(s=>(above?/下|底/u:/上|頂/u).test(s.split('・')[0]))
     if(!lines.length)return
     try{
@@ -1005,6 +1006,53 @@ export class GptBatch {
     }
   }
 
+  // An explicit retry may have a checked empty half and a finished owner.
+  // Review a strictly local paper repair against both originals and the
+  // existing owner. Never submit an empty script for another paid redraw.
+  private async restoreContinuation(c:Context,p:DirectPage,row:Lettering,context:StoryContext){
+    const link=row.aligned?.[0],id=c.job.chapter_id
+    if(row.kind!=='art'||row.lines.length||row.effects.length||row.aligned?.length!==1||
+       !link?.clean||link.owner!==link.other||Math.abs(p.position-link.other)!==1)return false
+    const bottom=p.position<link.other
+    const edge=p.seams?.find(s=>s.clean&&s.owner===link.other&&s.upper===(bottom?p.position:link.other)&&
+      s.lower===(bottom?link.other:p.position))
+    const reject=()=>{this.flag(c,p.position,'未能核對續頁或還原氣泡，已保留譯稿。');return true}
+    if(!edge||edge.inverse||edge.repeated||(bottom?row.nextCut:row.previousCut)!=='continuation')return reject()
+    const rows=this.store.listPages(id)
+    const owner=rows[link.other-1],saved=this.records(id,rows).get(link.other)
+    const manual=this.images.pageUrls(id,rows)
+    if(!saved?.file||!owner||manual.has(p.position)||manual.has(link.other)||saved.source!==link.source)return reject()
+    if(link.publishedVersion){
+      if(saved.job_id!==link.publishedVersion||edge.published?.version!==saved.job_id)return reject()
+    }else{
+      const other=saved.aligned&&JSON.parse(saved.aligned)
+      if(!Array.isArray(other)||!other.some(s=>s.clean&&s.owner===link.owner&&s.other===p.position&&
+          s.source===c.sources.get(p.position)&&!s.publishedVersion))return reject()
+    }
+    const restored=await continuationPaper(p,bottom)
+    if(!restored){
+      // Unframed captions still need the ordinary, user-requested edit.
+      // Only a completed visual review is evidence that the prior edit
+      // actually returned an image. Never replay a refusal or a lost reply.
+      if(!edge.published&&edge.cut&&this.store.db.prepare(
+        'SELECT 1 FROM gpt_review WHERE chapter_id=? AND position=? AND source=?'
+      ).get(id,p.position,c.sources.get(p.position)!))return false
+      return reject()
+    }
+    const published=edge.published??await this.publishedEdge(owner,saved,!bottom,true)
+    if(!published||published.version!==saved.job_id||await solidPage(restored)||await clippedDialogue(p,restored))return reject()
+    const check={...p,seams:[{...edge,published,fixed:true}]}
+    const result=await this.inspectDraft(c.job,[check],[restored],context,[[]])
+    this.check(c.job)
+    const current=this.store.listPages(id),records=this.records(id,current),verified=records.get(link.other)
+    if(result.pages.length!==1||result.pages[0].position!==p.position||result.pages[0].problem.trim()||
+       (result.pages[0].kind&&result.pages[0].kind!=='pass')||
+       records.has(p.position)||verified?.job_id!==saved.job_id||verified.source!==link.source||
+       verified.file!==saved.file||verified.aligned!==saved.aligned||this.images.correcting(id))return reject()
+    await this.save(c,p,[],restored,true)
+    return true
+  }
+
   private async group(c:Context,panels:DirectPage[]){
     const {job}=c,id=job.chapter_id
     this.check(job)
@@ -1045,6 +1093,8 @@ export class GptBatch {
         continue
       }
       if((row.kind==='art'||!row.lines.length)&&!page.seams?.some(edge=>edge.clean)){await this.save(c,page,notes(row));continue}
+      if(!c.revision&&panels.length===1&&job.target_page===page.position&&!recovered.has(page.position)&&
+         !this.checkPair.has(job)&&await this.restoreContinuation(c,page,row,context))continue
       edit.push(page);text.push(row)
     }
     if(!edit.length)return
@@ -1486,11 +1536,16 @@ export class GptBatch {
               const neighbor=upper===p?lower:upper
               const resume=locked.get(position)?.find(e=>e.other===neighbor.position&&e.publishedVersion)
               const saved=cache.get(neighbor.position)
+              // Locked scripts can refer to a cut between entire rows. Do
+              // not demand a glyph directly straddling the crop to inspect it.
+              const continuation=target===position&&!!saved?.file&&!!saved.aligned&&
+                locked.get(position)?.some(e=>e.clean&&e.owner===neighbor.position&&e.other===e.owner&&
+                  e.source===saved.source&&!e.publishedVersion)
               const compare=saved?.file&&!manual.has(position)&&!manual.has(neighbor.position)&&
                 (resume?.publishedVersion===saved.job_id||
                   target===position&&this.checkPair.has(job)&&!retryPair&&untouched(position))
               const published=compare?await this.publishedEdge(neighbor,saved,neighbor===upper):undefined
-              const seam=await inspectSeam(upper,lower,reviewPrevious||!!published)
+              const seam=await inspectSeam(upper,lower,reviewPrevious||!!published||!!continuation)
               if(!seam)continue
               if(published){
                 seam.ref.published=published
@@ -1507,7 +1562,7 @@ export class GptBatch {
                 const fresh=upper===last&&lower===p&&!locked.has(upper.position)&&!locked.has(lower.position)
                 // Resume the exact same working copy, even when only one
                 // side remains. Never rewrite a published sibling.
-                if(aMatch?.clean&&bMatch?.clean&&aMatch.owner===bMatch.owner&&seam.ref.cut){
+                if(aMatch?.clean&&bMatch?.clean&&aMatch.owner===bMatch.owner&&(seam.ref.cut||continuation)){
                   seam.ref.owner=aMatch.owner
                   seam.ref.clean=true
                 }else if(fresh||aMatch&&bMatch&&!aMatch.clean&&!bMatch.clean&&
