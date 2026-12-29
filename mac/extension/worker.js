@@ -130,8 +130,8 @@ chrome.runtime.onConnect.addListener(port=>{
       const tab=await chrome.tabs.get(slot.id).catch(()=>null)
       if(!owned(tab,slot)||!matches(tab.pendingUrl||tab.url,slot.target)){
         tabs.delete(type)
-        if(type!=='reader')return
-        dismissed=slot.target.key
+        if(type==='reader')dismissed=slot.target.key
+        else if(type!=='cover'||tab)return
       }else if(slot.target.key===target.key){slot.task=task;return slot}
       else if(type==='reader'||type==='cover'){
         if(!live())return
@@ -151,7 +151,12 @@ chrome.runtime.onConnect.addListener(port=>{
       const popup=await chrome.windows.create({url,type:'popup',focused:false,width:480,height:760})
       tab=popup?.tabs?.[0]
       if(!tab?.id)return
-    }else tab=await chrome.tabs.create({url,active:false,windowId:sender.tab.windowId})
+    }else{
+      // sender.tab is a snapshot from when the control port was opened.
+      const control=await chrome.tabs.get(sender.tab.id).catch(()=>null)
+      if(!live()||!control||control.incognito)return
+      tab=await chrome.tabs.create({url,active:false,windowId:control.windowId})
+    }
     slot={type,id:tab.id,windowId:tab.windowId,target,task}
     if(!live()){void release(slot);return}
     tabs.set(type,slot)
@@ -284,5 +289,8 @@ chrome.runtime.onConnect.addListener(port=>{
     if(msg.task?.op==='verification')void work()
     else chain=chain.then(work,work)
   })
-  send({kind:'ready'})
+  // Reloading the page alone can leave Chrome using the previous manifest.
+  const covers=chrome.runtime.getManifest().content_scripts?.some(script=>
+    script.matches.includes(origin+'/images/covers/*')&&script.js?.includes('reader.js'))
+  send({kind:'ready',covers})
 })

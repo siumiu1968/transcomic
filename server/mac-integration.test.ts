@@ -136,8 +136,27 @@ test('Mac reader lazy-loads in one unfocused window and respects verification, p
     await duplicate.getByText('另一個分頁正在轉接。').waitFor({timeout:4000})
     await duplicate.close()
     await ready()
+    const supportsCovers=()=>page.evaluate(async()=> (await (await fetch('/transcomic/api/mac/status')).json()).covers)
+    assert.equal(await supportsCovers(),true)
+    // One reconnect with the previous manifest. This also produces the
+    // old ready message, with no advertised cover support.
+    await relayWorker()!.evaluate(()=>{
+      const runtime=(globalThis as any).chrome.runtime
+      const getManifest=runtime.getManifest.bind(runtime)
+      runtime.getManifest=()=>{
+        runtime.getManifest=getManifest
+        return {}
+      }
+    })
     await page.reload()
     await ready()
+    assert.equal(await supportsCovers(),false)
+    assert.match(await page.locator('#detail').innerText(),/封面.*擴充功能.*重新載入/)
+    assert.deepEqual(await run(()=>relay.verificationState(false)),{pending:false,mac:true})
+    await page.reload()
+    await ready()
+    assert.equal(await supportsCovers(),true)
+    assert.doesNotMatch(await page.locator('#detail').innerText(),/重新載入/)
     await page.bringToFront()
     await page.keyboard.press('Tab')
     assert.equal(await page.evaluate(()=>document.activeElement?.tagName),'A')
@@ -190,13 +209,29 @@ test('Mac reader lazy-loads in one unfocused window and respects verification, p
       const [active]=await api.tabs.query({windowId:window.id,active:true})
       return {window:window.id,tab:active.id}
     })
+    // A connected control tab can move without reconnecting its runtime port.
+    // Chrome's sender.tab still points to the window it was originally in.
+    const original=await focused()
+    await worker.evaluate(async({tab,window})=>{
+      const api=(globalThis as any).chrome
+      await api.windows.create({tabId:tab,focused:true})
+      await api.windows.remove(window)
+    },original)
+    await page.bringToFront()
     const main=await focused()
+    assert.notEqual(main.window,original.window)
+    assert.equal(main.tab,original.tab)
+    await ready()
     phase='cover'
     const firstCover=await run(()=>relay.downloadSource(cover))
     const bounds=await sharp(firstCover.body).metadata()
     assert.deepEqual([bounds.width,bounds.height],[60,100])
     assert.deepEqual(covers,[coverPath])
     assert.deepEqual(await focused(),main)
+    // Closing an idle background cover must not swallow the next request.
+    const closedCover=chrome.pages().find(tab=>tab.url()===cover)
+    assert.ok(closedCover)
+    await closedCover.close()
     phase='cover verification'
     const bigCover=cover.replace('@280','@560')
     await assert.rejects(run(()=>relay.downloadSource(bigCover)),{message:verificationMessage})
