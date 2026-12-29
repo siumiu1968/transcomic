@@ -17,7 +17,7 @@ import { mergeRepair, repairBox, type PageReport } from './gpt-repair.js'
 import { cachedOriginalPath, PremiumInputError } from './premium.js'
 import { plotEffects, type InlineNote } from './plot-effects.js'
 import type { PageRow } from './types.js'
-import { alignSeam, clippedDialogue, inspectSeam } from './strip-seam.js'
+import { alignSeam, clippedDialogue, inspectSeam, repeatedMargin } from './strip-seam.js'
 import { inlineLettering, retainedDialogue } from './inline-lettering.js'
 
 type Status='queued'|'running'|'failed'|'review'|'cancelled'|'completed'
@@ -70,6 +70,7 @@ function verifyCuts(pages:DirectPage[],rows:Lettering[],sources:Map<number,strin
     const a=rows.find(r=>r.position===edge.upper),b=rows.find(r=>r.position===edge.lower)
     const x=a?.nextCut,y=b?.previousCut
     if(x==='decoration'&&y==='decoration')continue
+    if(edge.repeated&&(!a&&y==='decoration'||!b&&x==='decoration'))continue
     const owner=x==='owner'&&y==='continuation'?a:x==='continuation'&&y==='owner'?b:undefined
     const line=owner?.lines.find(s=>(owner===a?/下|底/u:/上|頂/u).test(s.split('・')[0]))
     const duplicate=(owner===a?b:a)?.lines.some(s=>s.split('・')[1]===line?.split('・')[1])
@@ -87,7 +88,7 @@ function verifyCuts(pages:DirectPage[],rows:Lettering[],sources:Map<number,strin
     }
   }
 }
-type Context={job:Job;hid:string;number:number;terms:[string,string][];sources:Map<number,string>;warnings:Set<number>;mac?:boolean;
+type Context={job:Job;hid:string;number:number;terms:[string,string][];sources:Map<number,string>;warnings:Set<number>;mac?:boolean;preview?:Story;
   revision?:{pages:Map<number,Saved>;scripts:Map<number,Lettering>}}
 type BatchLimits={chapters:number;requests:number;stepMs?:number}
 export type ReaderBinding={current:()=>string|undefined;run:<T>(id:string,fn:()=>T)=>T;connected?:(chapter?:number)=>boolean;paired?:<T>(fn:()=>T)=>T}
@@ -100,6 +101,7 @@ export function batchLimits(env:NodeJS.ProcessEnv=process.env):BatchLimits{
   return {chapters,requests:bounded(env.TRANSCOMIC_PARALLEL_REQUESTS,Math.min(12,chapters+1),12),stepMs:120_000}
 }
 const interrupted='處理中斷，已保留已完成的頁面。'
+const incompleteDialogue='未能完整核對對白，請檢查跨頁或細字。'
 
 export class GptBatch {
   private guides=new Map<string,Promise<Story>>()
@@ -115,6 +117,7 @@ export class GptBatch {
   private pauseUntil=0
   private sourceHolds=new Map<string,{until:number;wait:SourceWait}>()
   private timeouts=new WeakMap<Job,number>()
+  private checkPair=new WeakSet<Job>()
   private unavailable=new Map<string,number>()
   private writing=new Map<number,Promise<void>>()
   private listeners=new Set<(id:string)=>void>()
@@ -285,7 +288,7 @@ export class GptBatch {
       return [n,{
         version:r.job_id,
         url:r.file?'/transcomic/api/premium/batch/'+id+'/'+n+'?v='+r.job_id:undefined,
-        inlineUrl:notes.length?'/transcomic/api/premium/lettering/'+id+'/'+n+'?v='+r.job_id+'&layout=3':undefined,
+        inlineUrl:notes.length?'/transcomic/api/premium/lettering/'+id+'/'+n+'?v='+r.job_id+'&layout=4':undefined,
         notes,
       }] as const
     }))
@@ -357,8 +360,9 @@ export class GptBatch {
   }
   retryPage(id:string,position:number){
     const j=this.store.db.prepare('SELECT * FROM gpt_jobs WHERE id=?').get(id) as unknown as Job|undefined
+    const problem=this.problems(id).find(p=>p.position===position)
     if(!j||this.images.correcting(j.chapter_id)||!Number.isSafeInteger(position)||position<1||position>j.total_pages||j.retranslate||this.closed||
-      !['review','cancelled'].includes(j.status)||!this.problems(id).some(p=>p.position===position)||
+      !['review','cancelled'].includes(j.status)||!problem||
       this.store.db.prepare('SELECT id FROM gpt_jobs WHERE chapter_id=? ORDER BY rowid DESC LIMIT 1').get(j.chapter_id)?.id!==id||
       this.records(j.chapter_id,this.store.listPages(j.chapter_id)).has(position))
       throw new PremiumInputError('頁面已更新或正在處理，請重新載入。')
@@ -368,6 +372,7 @@ export class GptBatch {
       throw new PremiumInputError('GPT 本期額度已用完或尚未啟用。')
     this.store.db.exec('BEGIN IMMEDIATE')
     try{
+      if(j.status==='review'&&problem.reason===incompleteDialogue)this.checkPair.add(j)
       j.status='queued';j.target_page=position;j.attempts=j.retry_at=0;j.error=''
       this.rememberReader([j])
       this.store.db.prepare('DELETE FROM gpt_problems WHERE job_id=? AND position=?').run(id,position)
@@ -593,8 +598,13 @@ export class GptBatch {
     const saved=this.store.db.prepare('SELECT content FROM gpt_story WHERE hid=?').get(c.hid) as {content:string}|undefined
     if(saved)return JSON.parse(saved.content)
     if(c.job.target_page)return {summary:'',terms:[],chapters:[]}
+    if(c.mac&&c.preview)return c.preview
     const pending=this.guides.get(c.hid)
-    if(pending)try{return await pending}catch(e){
+    if(pending)try{
+      const story=await pending
+      if(c.mac)c.preview=story
+      return story
+    }catch(e){
       if(!(e instanceof PremiumInputError&&e.message===interrupted))throw e
       this.check(c.job)
       return this.guide(c)
@@ -602,11 +612,13 @@ export class GptBatch {
     const task=this.createGuide(c).catch(error=>{
       if(!(error instanceof PageProblem))throw error
       const empty:Story={summary:'',terms:[],chapters:[]}
-      this.store.db.prepare('INSERT OR IGNORE INTO gpt_story(hid,content) VALUES (?,?)').run(c.hid,JSON.stringify(empty))
+      if(!c.mac)this.store.db.prepare('INSERT OR IGNORE INTO gpt_story(hid,content) VALUES (?,?)').run(c.hid,JSON.stringify(empty))
       return empty
     }).finally(()=>this.guides.delete(c.hid))
     this.guides.set(c.hid,task)
-    return task
+    const story=await task
+    if(c.mac)c.preview=story
+    return story
   }
 
   private async createGuide(c:Context){
@@ -620,6 +632,20 @@ export class GptBatch {
     })??this.store.listChapters(c.hid)
     const ordered=[...new Map(available.map(ch=>[ch.number,ch])).values()].sort((a,b)=>a.number-b.number)
     const chapters=(ordered.some(ch=>ch.number===1)?ordered.filter(ch=>ch.number>=1):ordered).slice(0,3)
+    // A source may list several scanlations of the same chapter. Prefer the
+    // edition requested by this reader; an empty alternative is not an opening.
+    const selected=new Set(local?this.store.db.prepare(`SELECT DISTINCT j.chapter_id
+      FROM gpt_jobs j JOIN gpt_job_owners o ON o.job_id=j.id JOIN chapters ch ON ch.id=j.chapter_id
+      WHERE ch.series_hid=? AND j.status IN ('queued','running','review','completed')
+        AND o.account_id=(SELECT account_id FROM gpt_job_owners WHERE job_id=?)`)
+      .all(c.hid,c.job.id).map(row=>Number(row.chapter_id)):[])
+    const candidates=(chapter:{id:number;number:number})=>{
+      if(!local)return [chapter]
+      if(chapter.number===c.number)return [{id:c.job.chapter_id,number:c.number}]
+      const editions=available.filter(ch=>ch.number===chapter.number)
+      const preferred=editions.filter(ch=>selected.has(ch.id))
+      return preferred.length?preferred:editions
+    }
     const previews:ChapterPreview[]=[]
     const read=async(chapter:{id:number;number:number})=>{
       this.check(c.job)
@@ -650,10 +676,14 @@ export class GptBatch {
     // A missing opening chapter must not block a cached chapter. A later
     // chapter's local context never becomes the book's permanent opening.
     for(const chapter of chapters){
-      try{await read(chapter)}catch(error){
-        this.check(c.job)
-        const wait=sourcePause(error)
-        if(wait)throw wait
+      const count=previews.length
+      for(const edition of candidates(chapter)){
+        try{await read(edition)}catch(error){
+          this.check(c.job)
+          const wait=sourcePause(error)
+          if(wait)throw wait
+        }
+        if(previews.length>count)break
       }
     }
     const opening=previews.length>0&&previews[0].number===chapters[0].number&&chapters[0].number<=1
@@ -902,7 +932,7 @@ export class GptBatch {
       const row=rows[i]
       const dialect=row.lines.some(hasDialect)
       if(row.kind==='unclear'||dialect){
-        if(!c.warnings.has(page.position))this.flag(c,page.position,dialect?'譯文仍含粵語口語。':'未能完整核對對白，請檢查跨頁或細字。')
+        if(!c.warnings.has(page.position))this.flag(c,page.position,dialect?'譯文仍含粵語口語。':incompleteDialogue)
         continue
       }
       if((row.kind==='art'||!row.lines.length)&&!page.seams?.some(edge=>edge.clean)){await this.save(c,page,notes(row));continue}
@@ -1151,26 +1181,58 @@ export class GptBatch {
       }
       // Retrying a genuinely unreadable split requires both original halves.
       // A completed edit, source change or manual override vetoes expansion.
-      const target=job.target_page,link=pendingCuts.get(target),other=link?.other
+      const target=job.target_page
       if(!job.retranslate)for(const row of this.store.db.prepare("SELECT position,source FROM gpt_pages WHERE chapter_id=? AND file<>''").all(id)){
         const n=Number(row.position)
         if(!cache.has(n)&&!c.warnings.has(n)&&!target&&c.sources.get(n)===row.source)
           this.flag(c,n,'已儲存的譯圖遺失，請核對後再試。')
       }
-      const reciprocal=other&&pendingCuts.get(other)
-      const retryPair=other&&link&&reciprocal&&reciprocal.other===target&&Math.abs(other-target)===1&&
-        c.sources.get(other)===link.source&&c.sources.get(target)===reciprocal.source&&
-        !cache.has(other)&&!cache.has(target)&&!manual.has(other)&&!manual.has(target)?other:0
-      if(retryPair)c.warnings.delete(retryPair)
-      const todo=rows.filter(p=>!cache.has(p.position)&&!c.warnings.has(p.position)&&(!target||target===p.position||retryPair===p.position))
-      const requested=new Set(todo.map(p=>p.position))
-      const cachedNeighbor=async(n:number)=>{
-        if(requested.has(n))return
+      const cachedPage=async(n:number)=>{
         const row=rows[n-1]
         const file=row&&cachedOriginalPath(this.root,row.original_path)
         if(!file||identity(row)!==c.sources.get(n))return
         try{return await inspectPage(n,await fs.promises.readFile(file))}catch{return}
       }
+      // A previous read may have failed before the two sides were linked.
+      // Reconstruct a pair only for two unedited, unbilled dialogue failures
+      // and only if both local originals prove a safe in-balloon alignment.
+      const untouched=(n:number)=>!cache.has(n)&&!locked.has(n)&&!manual.has(n)&&
+        !this.store.db.prepare(`SELECT 1 FROM gpt_pages WHERE chapter_id=? AND position=?
+          UNION ALL SELECT 1 FROM gpt_drafts WHERE chapter_id=? AND position=?
+          UNION ALL SELECT 1 FROM gpt_review WHERE chapter_id=? AND position=?
+          UNION ALL SELECT 1 FROM gpt_pending WHERE job_id=? AND position=?
+          UNION ALL SELECT 1 FROM gpt_scripts WHERE chapter_id=? AND position=? AND source<>?`)
+          .get(id,n,id,n,id,n,job.id,n,id,n,c.sources.get(n)!)
+      const recoveredPair=new Map<number,Buffer>()
+      if(target&&!pendingCuts.has(target)&&this.checkPair.has(job)){
+        const candidates=this.problems(job.id).filter(p=>Math.abs(p.position-target)===1&&p.reason===incompleteDialogue&&
+          !pendingCuts.has(p.position)&&untouched(p.position))
+        const page=candidates.length&&untouched(target)?await cachedPage(target):undefined
+        if(page)for(const {position} of candidates){
+          const neighbor=await cachedPage(position)
+          if(!neighbor)continue
+          const [a,b]=target<position?[page,neighbor]:[neighbor,page]
+          const seam=await inspectSeam(a,b)
+          if(!seam?.target||!fits([a,b])||!await alignSeam({...a},{...b},seam))continue
+          // Replay exactly the original bytes just checked, not a second
+          // source fetch or the temporarily adjusted working copies.
+          recoveredPair.set(a.position,a.image)
+          recoveredPair.set(b.position,b.image)
+          pendingCuts.set(target,{other:position,source:c.sources.get(position)!})
+          pendingCuts.set(position,{other:target,source:c.sources.get(target)!})
+          break
+        }
+      }
+      const link=pendingCuts.get(target),other=link?.other
+      const reciprocal=other&&pendingCuts.get(other)
+      const retryPair=other&&link&&reciprocal&&reciprocal.other===target&&Math.abs(other-target)===1&&
+        this.problems(job.id).some(p=>p.position===other&&p.reason===incompleteDialogue)&&
+        c.sources.get(other)===link.source&&c.sources.get(target)===reciprocal.source&&
+        untouched(other)&&untouched(target)?other:0
+      if(retryPair)c.warnings.delete(retryPair)
+      const todo=rows.filter(p=>!cache.has(p.position)&&!c.warnings.has(p.position)&&(!target||target===p.position||retryPair===p.position))
+      const requested=new Set(todo.map(p=>p.position))
+      const cachedNeighbor=(n:number)=>requested.has(n)?undefined:cachedPage(n)
       let group:DirectPage[]=[]
       const check=()=>{
         this.check(job)
@@ -1185,7 +1247,7 @@ export class GptBatch {
         const pending=ready.filter(p=>{
           const pair=pendingCuts.get(p.position)
           if(pair&&(pair.source!==c.sources.get(pair.other)||!ready.some(other=>other.position===pair.other)||
-            !p.seams?.some(s=>!s.fixed&&s.cut&&(s.upper===pair.other||s.lower===pair.other)))){
+            !p.seams?.some(s=>!s.fixed&&(s.cut||s.aligned)&&(s.upper===pair.other||s.lower===pair.other)))){
             this.flag(c,p.position,'跨圖來源已變更或缺少另一頁。')
             return false
           }
@@ -1215,7 +1277,8 @@ export class GptBatch {
           const chunk=todo.slice(i,i+(mac?3:6))
           // One Chrome snapshot can supply adjacent pages at once. Process
           // them in reading order, irrespective of the network result order.
-          const burst=mac?await Promise.allSettled(chunk.map(p=>this.source.original(id,p.position))):undefined
+          const read=(n:number)=>recoveredPair.get(n)??this.source.original(id,n)
+          const burst=mac?await Promise.allSettled(chunk.map(p=>read(p.position))):undefined
           // Refusals take priority over an earlier timeout in the same burst.
           for(const result of burst??[])if(result.status==='rejected'){
             const wait=sourcePause(result.reason)
@@ -1226,7 +1289,7 @@ export class GptBatch {
             try{
               const fetched=burst?.[index]
               if(fetched?.status==='rejected')throw fetched.reason
-              const image=fetched?.value??await this.source.original(id,position)
+              const image=fetched?.value??await read(position)
               batch.push(...missing.splice(0),{position,image})
               i++
             }catch(e){
@@ -1276,7 +1339,8 @@ export class GptBatch {
               if(!upper||!lower)continue
               const seam=await inspectSeam(upper,lower)
               if(!seam)continue
-              if(upper===last&&group.length===2&&fits([upper,lower])&&!group[0].adjusted)await flush(true)
+              if(seam.ref.inverse&&await repeatedMargin(seam,upper.width,cachedPage))seam.ref.repeated=true
+              if(!seam.ref.repeated&&upper===last&&group.length===2&&fits([upper,lower])&&!group[0].adjusted)await flush(true)
               if(!manual.has(upper.position)&&!manual.has(lower.position)){
                 const previous=(one:DirectPage,other:DirectPage)=>locked.get(one.position)?.find(s=>
                   s.other===other.position&&s.source===c.sources.get(other.position))

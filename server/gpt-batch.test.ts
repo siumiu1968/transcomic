@@ -15,7 +15,7 @@ import { changedMargins, repairBox, mergeRepair, type PageReport } from './gpt-r
 import { editImage, InvalidEdit, ImageContentDeclined, imageModel, imageSettings } from './image-api.js'
 import { ImageJobs } from './image-jobs.js'
 import { PremiumStore } from './premium.js'
-import { addSeams, alignSeam, clippedDialogue, inspectSeam } from './strip-seam.js'
+import { addSeams, alignSeam, clippedDialogue, inspectSeam, repeatedMargin } from './strip-seam.js'
 import { pagePixels } from './balloons.js'
 
 const source=(n:number)=>({url:'https://example.org/'+n+'.webp',width:680,height:920})
@@ -225,6 +225,8 @@ test('a refusal in a Mac burst takes precedence over an earlier timeout and neve
 test('story context on the Mac only uses saved pages, never navigating to another chapter',async t=>{
   const {store,batch,images,config,model,dir,page,sourcePages,log}=await setup(t)
   await batch.stop()
+  // These alternate editions sort last and have no files on disk.
+  store.upsertChapters('captain',[1,2,3].map(n=>({id:50+n,number:n,mangaId:10,volume:1,name:'',language:'en',url:'/alt/'+n})),false)
   for(const id of [101,102,103])for(const n of [1,2]){
     writeFileSync(path.join(dir,id+'-'+n+'.png'),page)
     store.updatePage(id,n,{original_path:id+'-'+n+'.png'})
@@ -238,8 +240,32 @@ test('story context on the Mac only uses saved pages, never navigating to anothe
     reader.enqueue([103]);await reader.idle()
     assert.deepEqual(visited,[103,103,103,103])
     assert.equal(log.guides,1)
+    assert.equal(store.db.prepare('SELECT COUNT(*) n FROM gpt_story').get()?.n,1)
     assert.equal(log.reads,1)
     assert.equal(store.db.prepare("SELECT status FROM gpt_jobs").get()?.status,'completed')
+  }finally{await reader.stop()}
+})
+
+test('a local preview is reused within the chapter without committing a late opening',async t=>{
+  const {store,batch,images,config,model,dir,page,sourcePages,log}=await setup(t)
+  await batch.stop()
+  store.upsertPages(102,[1,2,3,4,5].map(source))
+  writeFileSync(path.join(dir,'first.png'),page)
+  store.updatePage(102,1,{original_path:'first.png'})
+  const previews:number[][]=[]
+  const reader=new GptBatch(store,dir,sourcePages,images,config,{...model,
+    readStory:async(_title,_about,chapters)=>{
+      previews.push(chapters.map(p=>p.number))
+      return {story,...usage}
+    },
+  },{chapters:1,requests:2},{current:()=>'test',connected:()=>true,run:(_,fn)=>fn()})
+  try{
+    const [job]=reader.enqueue([102]).jobs
+    await reader.idle()
+    assert.equal(job.status,'completed')
+    assert.ok(log.reads>1)
+    assert.deepEqual(previews,[[2]])
+    assert.equal(store.db.prepare('SELECT COUNT(*) n FROM gpt_story').get()?.n,0)
   }finally{await reader.stop()}
 })
 
@@ -320,6 +346,75 @@ test('a cut word is moved intact to one side, without changing page geometry or 
     }
     assert.ok(i?glyphs>500:glyphs===0)
   }
+})
+
+test('a balloon outline and irregular hatching across an edge cannot lock unrelated dialogue',async()=>{
+  const strokes=[40,48,55,63,75,85,98,109,114].map(x=>
+    `<path d="M${x-15} 711L${x+15} 889" stroke="black" stroke-width="3"/>`)
+  const [a,b]=await cutWord(1,`<rect width="400" height="1600" fill="white"/>
+    <ellipse cx="245" cy="867" rx="110" ry="109" fill="white" stroke="black" stroke-width="3"/>
+    <text x="245" y="868" text-anchor="middle" font-size="20">WAIT!</text>${strokes.join('')}`)
+  assert.equal(await inspectSeam(a,b),undefined)
+})
+
+test('a paragraph split between lines can move within its own lobe, preserving the other speech and border',async()=>{
+  const [a,b]=await cutWord(1,`<rect width="400" height="1600" fill="#8ca"/>
+    <ellipse cx="238" cy="650" rx="82" ry="74" fill="black"/>
+    <ellipse cx="200" cy="795" rx="106" ry="104" fill="black"/>
+    <ellipse cx="238" cy="650" rx="78" ry="70" fill="white"/>
+    <ellipse cx="200" cy="795" rx="102" ry="100" fill="white"/>
+    <g text-anchor="middle" font-size="16">
+      <text x="238" y="660">HELLO</text>
+      <text x="200" y="758">HERE IS</text>
+      <text x="200" y="785">OUR NEW</text>
+      <text x="200" y="813">HOME</text>
+    </g>`)
+  const seam=await inspectSeam(a,b)
+  assert.ok(seam?.target?.linked)
+  assert.equal(seam.ref.cut,undefined)
+  const original=await pagePixels(a.image)
+  assert.ok(await alignSeam(a,b,seam))
+  const moved=await pagePixels(a.image)
+  assert.ok(moved.subarray(0,725*400*4).equals(original.subarray(0,725*400*4)))
+  assert.equal(seam.ref.owner,1)
+  for(const p of [a,b])assert.equal(await clippedDialogue({...p,seams:[seam.ref]},p.image),false)
+})
+
+test('a clipped white margin credit needs a matching earlier local imprint and explicit decoration on retry',async t=>{
+  const margin=`<rect width="400" height="1600" fill="#1f2f3f"/>
+    <rect y="756" width="112" height="88" fill="#de5906"/>
+    <path d="${glyphs}" transform="translate(-96 200) scale(.75)" stroke="white" stroke-width="4" fill="none"/>`
+  const [a,b]=await cutWord(2,margin)
+  const seam=await inspectSeam(a,b)
+  assert.ok(seam?.ref.inverse)
+  const [other]=await cutWord(1,`<g transform="translate(0 -450)">${margin}</g>`)
+  assert.equal(await repeatedMargin(seam,a.width,async n=>n===1?other:undefined),true)
+  const [different]=await cutWord(1,`<g transform="translate(0 -450)">${margin.replace('stroke="white"','stroke="none"')}</g>`)
+  assert.equal(await repeatedMargin(seam,a.width,async()=>different),false)
+  const {batch,store,dir,model,sourcePages,log}=await setup(t)
+  const pages=[other,a,b]
+  sourcePages.original=async(_,n)=>pages[n-1].image
+  store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+  for(const p of pages){
+    writeFileSync(path.join(dir,p.position+'.png'),p.image)
+    store.db.prepare('UPDATE pages SET original_path=? WHERE chapter_id=101 AND position=?').run(p.position+'.png',p.position)
+  }
+  let pass=0
+  const translate:typeof translatePanels=async panels=>{
+    if(pass)assert.deepEqual(panels.map(p=>p.position),[3])
+    return {...usage,pages:panels.map(p=>({position:p.position,lines:[],effects:[],
+      kind:p.position===3&&!pass?'unclear':'art',previousCut:pass===1?'unreadable':'decoration',nextCut:'decoration'}))}
+  }
+  Object.assign(model,{translate})
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle()
+  assert.equal(job.status,'review')
+  for(pass=1;pass<=2;pass++){
+    batch.retryPage(job.id,3)
+    await batch.idle()
+    assert.equal(batch.pages(101,store.listPages(101)).size,pass===1?2:3)
+  }
+  assert.equal(log.edits+log.proof,0)
 })
 
 test('unrelated short strokes on opposite sides do not request extra vision context',async()=>{
@@ -427,6 +522,50 @@ test('a manual neighbor is reference only, never a candidate for rearranging the
   assert.equal(images.pageUrls(101,store.listPages(101)).get(1),'/trusted/manual')
 })
 
+test('a requested retry can recover an unlinked cut only from two untouched dialogue failures',async t=>{
+  for(const guard of ['none','draft','uncertain','manual']){
+    const {batch,store,dir,sourcePages,model,images,log,blank}=await setup(t,{decline:1})
+    const strips=await cutWord(1)
+    store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+    for(const p of strips){
+      writeFileSync(path.join(dir,p.position+'.png'),p.image)
+      store.db.prepare('UPDATE pages SET original_path=? WHERE chapter_id=101 AND position=?').run(p.position+'.png',p.position)
+    }
+    sourcePages.original=async(_,n)=>strips[n-1]?.image??blank
+    const requested:number[][]=[]
+    let retry=false
+    const translate:typeof translatePanels=async pages=>{
+      if(retry)requested.push(pages.map(p=>p.position))
+      return {...usage,pages:pages.map(p=>!retry||guard!=='none'?
+        {position:p.position,kind:'unclear',lines:[],effects:[]}:
+        {position:p.position,kind:p.position===2?'letter':'art',lines:p.position===2?['上方・船長，出發吧！']:[],effects:[]})}
+    }
+    Object.assign(model,{translate})
+    const [job]=batch.enqueue([101]).jobs
+    await batch.idle()
+    assert.equal(job.status,'review')
+    assert.equal(store.db.prepare('SELECT count(*) AS n FROM gpt_scripts').get()?.n,0)
+    if(guard==='uncertain')store.db.prepare("UPDATE gpt_problems SET reason='服務中斷，請核對後再試。' WHERE position=1").run()
+    if(guard==='draft')store.db.prepare("INSERT INTO gpt_drafts(chapter_id,position,source,job_id) VALUES(101,1,'lost',?)").run(job.id)
+    if(guard==='manual')images.pageUrls=()=>new Map([[1,'/trusted/manual']])
+    if(guard==='none')sourcePages.original=async()=>{throw Error('retry must use only the checked local originals')}
+    retry=true
+    batch.retryPage(job.id,2)
+    await batch.idle()
+    if(guard==='none'){
+      assert.deepEqual(requested,[[1,2]])
+      assert.equal(log.edits,1)
+      assert.equal(log.proof,1)
+      assert.equal(batch.pages(101,store.listPages(101)).size,3)
+    }else{
+      assert.deepEqual(requested.flat(),[2,2])
+      assert.equal(log.edits+log.proof,0)
+      assert.equal(batch.pages(101,store.listPages(101)).size,1)
+    }
+    for(const p of strips)assert.ok(readFileSync(path.join(dir,p.position+'.png')).equals(p.image))
+  }
+})
+
 async function cutCaption(t:TestContext) {
   const data=await setup(t)
   const {store,sourcePages,blank}=data
@@ -470,6 +609,33 @@ test('an unresolved cut cannot silently pass as two art pages, while decorative 
       assert.deepEqual(groups,[[1,2],[1,2]])
       assert.equal(batch.pages(101,store.listPages(101)).size,3)
       assert.equal(batch.recent(new Map([[job.id,true]]))[0].problems.length,0)
+    }
+  }
+})
+
+test('an explicit seam with both halves supplied can use a single read but contradictory owners still fail',async t=>{
+  for(const conflict of [false,true]){
+    const {batch,store,model,log}=await cutCaption(t)
+    const groups:number[][]=[]
+    const translate:typeof translatePanels=async(pages,ctx,key)=>translatePanels(pages,ctx,key,async()=>{
+      groups.push(pages.map(p=>p.position))
+      const result={pages:pages.map(({position:n})=>({
+        position:n,kind:n===1||conflict?'letter':'art',effects:[],decisions:[],seam:n===1?'next':'previous',
+        lines:n===1?['上方・稍等一下。','下緣・船長，出發吧！']:conflict?['上緣・船長，出發吧！']:[],
+        previousCut:n===1?'none':conflict?'owner':'continuation',nextCut:n===1?'owner':'none',
+      }))}
+      return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(result)}]}]})
+    })
+    Object.assign(model,{translate})
+    model.edit=async()=>{log.edits++;throw new ImageContentDeclined()}
+    const [job]=batch.enqueue([101]).jobs
+    await batch.idle()
+    assert.deepEqual(groups,[[1,2]])
+    assert.equal(log.proof,1)
+    assert.equal(log.edits,conflict?0:1)
+    if(conflict){
+      assert.equal(job.status,'review')
+      assert.equal(batch.pages(101,store.listPages(101)).size,1)
     }
   }
 })
@@ -733,7 +899,7 @@ test('a declined spread uses checked text once, including when adopted or resume
   for(const n of [1,2]){
     assert.equal(pages.get(n)?.url,undefined)
     assert.deepEqual(pages.get(n)?.notes,[{source:'',position:'右上',translation:'船長，出發吧！'}])
-    assert.equal(pages.get(n)?.inlineUrl,'/transcomic/api/premium/lettering/101/'+n+'?v='+job.id+'&layout=3')
+    assert.equal(pages.get(n)?.inlineUrl,'/transcomic/api/premium/lettering/101/'+n+'?v='+job.id+'&layout=4')
     assert.equal(batch.lettering(101,n,job.id)?.dialogue,1)
     assert.equal(batch.lettering(101,n,'outdated'),undefined)
   }
@@ -833,7 +999,12 @@ test('translation, proof and review constrain output to the actual batch, includ
       assert.match(body.instructions,/vernacular Cantonese/)
       if(name!=='review_spread')assert.match(JSON.stringify(body.input),/referenceOnly/)
       const {minItems,maxItems,items}=schema.properties.pages
-      if(name==='review_spread')assert.equal(items.properties.notes,undefined)
+      if(name==='review_spread'){
+        assert.equal(items.properties.notes,undefined)
+        const script=body.input[0].content.filter((p:{type:string})=>p.type==='input_text')
+          .map((p:{text:string})=>JSON.parse(p.text)).find((p:{position:number})=>p.position===positions[0]).script
+        assert.deepEqual(script,[{at:'右上',text:'你好'}])
+      }
       assert.equal(minItems,positions.length)
       assert.equal(maxItems,positions.length)
       assert.deepEqual(items.properties.position.enum,positions)
@@ -845,10 +1016,31 @@ test('translation, proof and review constrain output to the actual batch, includ
     }
     const draft=await translatePanels(originals,context,settings.key,send)
     const proof=await proofread(originals,draft.pages,context,settings.key,send)
-    const checked=await reviewSpread(originals,originals.map(p=>p.image),context,settings.key,send)
+    const prompt=letteringPrompt(proof.pages,true,context)
+    assert.match(prompt,/"at":"右上","text":"你好"/)
+    assert.doesNotMatch(prompt,/右上・你好/)
+    const checked=await reviewSpread(originals,originals.map(p=>p.image),context,settings.key,send,proof.pages.map(p=>p.lines))
     assert.ok(checked.pages.every(row=>row.kind==='pass'))
     for(const {pages} of [draft,proof,checked])assert.deepEqual(pages.map(p=>p.position),positions)
   }
+})
+
+test('only an independently verified, intact punctuation-only page keeps its original',async()=>{
+  const image=await sharp({create:{width:90,height:135,channels:3,background:'white'}}).png().toBuffer()
+  const page={position:5,image,width:90,height:135,blank:false}
+  const draft:Lettering={position:5,kind:'letter',lines:['上方・⋮！？'],effects:[]}
+  const check=async(row=draft,p:DirectPage=page,complete=true,changes:{line:number;translation:string}[]=[],feedback='')=>{
+    const send=async()=>Response.json({status:'completed',output:[{content:[{type:'output_text',
+      text:JSON.stringify({pages:[{position:5,complete,changes}]})}]}]})
+    return (await proofread([p],[row],{story,number:3,terms:[]},settings.key,send,feedback)).pages[0]
+  }
+  assert.deepEqual(await check(),{position:5,kind:'art',lines:[],effects:[],journal:[]})
+  assert.equal((await check(draft,page,false)).kind,'unclear')
+  assert.equal((await check({...draft,lines:['中央・等……','左方・！？']})).kind,'letter')
+  assert.equal((await check({...draft,previousCut:'owner'})).kind,'letter')
+  assert.equal((await check(draft,{...page,adjusted:true})).kind,'letter')
+  assert.equal((await check(draft,page,true,[{line:1,translation:'……'}])).kind,'letter')
+  assert.equal((await check(draft,page,true,[],'請檢查原文')).kind,'letter')
 })
 
 test('wrong, missing and repeated review positions never pass as a matched pair',async()=>{

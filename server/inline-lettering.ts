@@ -1,33 +1,13 @@
 import sharp,{type OverlayOptions} from 'sharp'
 import { balloons, pagePixels, replaceDialogue, type Balloon } from './balloons.js'
-import { balanceTranslationLines, normalizeDisplayText } from './renderer.js'
 import { plotEffects, type InlineNote, type PlotEffect } from './plot-effects.js'
 import type { DirectPage } from './gpt-direct.js'
 import { cutStrokes } from './strip-seam.js'
 
 interface Box {x:number;y:number;w:number;h:number}
-interface Label extends Box {lines:string[];size:number;effect:boolean;origin?:Box}
+interface Label extends Box {text:string;size:number;origin:Box}
 
 const xml=(s:string)=>s.replace(/[\u0000-\u001f]/gu,'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
-
-// Find quiet areas near the original letterer's location hint. Use an integral
-// map of local contrast, so trying another placement doesn't rescan the art.
-function texture(data:Buffer,width:number,height:number){
-  const stride=width+1,map=new Float64Array(stride*(height+1))
-  for(let y=0;y<height;y++){
-    let total=0
-    for(let x=0;x<width;x++){
-      const i=y*width+x
-      total+=(data[i]<238?.35:0)+Math.min(1,((x?Math.abs(data[i]-data[i-1]):0)+(y?Math.abs(data[i]-data[i-width]):0))/60)
-      map[(y+1)*stride+x+1]=total+map[y*stride+x+1]
-    }
-  }
-  return (box:Box,w:number,h:number)=>{
-    const l=Math.floor(box.x*width/w),r=Math.ceil((box.x+box.w)*width/w)
-    const t=Math.floor(box.y*height/h),b=Math.ceil((box.y+box.h)*height/h)
-    return (map[b*stride+r]+map[t*stride+l]-map[b*stride+l]-map[t*stride+r])/((r-l)*(b-t))
-  }
-}
 
 function overlaps(a:Box,b:Box){
   return a.x<b.x+b.w&&a.x+a.w>b.x&&a.y<b.y+b.h&&a.y+a.h>b.y
@@ -40,10 +20,11 @@ function pixels([x,y,width,height]:number[],w:number,h:number):Box{
 
 // A sound must fit the nominated blank patch beside its own lettering.
 // Never search another panel or move/shrink dialogue to make room for it.
-function soundLabels(effects:PlotEffect[],placed:Label[],w:number,h:number,reserved:Box[]){
+export function soundLabels(effects:PlotEffect[],w:number,h:number,reserved:Box[]=[]){
+  const placed:Label[]=[]
   const originals=effects.map(e=>pixels(e.bounds,w,h))
   const size=Math.min(32,Math.round(w*.017))
-  if(size<10)return
+  if(size<10)return placed
   for(const [i,e] of effects.entries()){
     const area=pixels(e.space,w,h),origin=originals[i]
     const width=Math.ceil(size*([...e.translation].length+1)),height=Math.ceil(size*1.9)
@@ -53,58 +34,9 @@ function soundLabels(effects:PlotEffect[],placed:Label[],w:number,h:number,reser
     const dx=Math.max(0,x-origin.x-origin.w,origin.x-x-width)
     const dy=Math.max(0,y-origin.y-origin.h,origin.y-y-height)
     if(Math.hypot(dx,dy)>size*3||[...originals,...placed,...reserved].some(o=>overlaps(o,box)))continue
-    placed.push({...box,lines:[e.translation],size,effect:true,origin})
+    placed.push({...box,text:e.translation,size,origin})
   }
-}
-
-export function layoutLabels(notes:InlineNote[],dialogue:number,w:number,h:number,cost:(b:Box,w:number,h:number)=>number,reserved:Box[]=[]){
-  const entries=notes.slice(0,dialogue).flatMap(note=>'position' in note?
-    [{position:note.position,text:normalizeDisplayText(note.translation)}]:[]).filter(n=>n.text)
-  const effects=plotEffects(notes.slice(dialogue))
-  const preferred=Math.max(1,Math.min(42,Math.round(w*.028)))
-  let best:Label[]=[],bestScore=Infinity
-  // A slightly smaller label on blank paper is preferable to touching art.
-  for(let size=preferred;size>=1;size--){
-    const placed:Label[]=[]
-    let busy=0
-    for(const {position,text} of entries){
-      const font=size
-      const lines=balanceTranslationLines(text,w*(text.length>38?.74:.44),font)
-      const bw=Math.ceil((Math.max(...lines.map(line=>[...line].length))*1.04+1.1)*font)
-      const bh=Math.ceil((lines.length*1.28+.72)*font)
-      const gap=Math.ceil(font*.27),rx=w-bw-gap*2,ry=h-bh-gap*2
-      if(rx<0||ry<0)break
-      const ax=/左/.test(position)?.19:/右/.test(position)?.81:.5
-      const ay=/上|頂/.test(position)?.15:/下|底/.test(position)?.85:.5
-      let score=Infinity,chosen:Label|undefined
-      for(let yi=0;yi<=24;yi++)for(let xi=0;xi<=16;xi++){
-        const x=gap+Math.round(rx*xi/16),y=gap+Math.round(ry*yi/24)
-        if(placed.some(p=>x<p.x+p.w+gap&&x+bw+gap>p.x&&y<p.y+p.h+gap&&y+bh+gap>p.y))continue
-        const box={x,y,w:bw,h:bh}
-        if(reserved.some(other=>overlaps(other,box)))continue
-        const detail=cost(box,w,h)
-        // Give an empty patch absolute priority for old, unlocated text.
-        // On a full-bleed page prefer quiet outer margins over the focal area.
-        const edge=Math.min(x/w,(w-x-bw)/w,y/h,(h-y-bh)/h)
-        const candidate=(detail>.006?2+edge:0)+detail*9+((x+bw/2)/w-ax)**2+((y+bh/2)/h-ay)**2*1.7
-        if(candidate<score){score=candidate;chosen={...box,lines,size:font,effect:false}}
-      }
-      if(!chosen)break
-      const detail=cost(chosen,w,h)
-      if(detail>.006)busy+=1+detail
-      placed.push(chosen)
-    }
-    if(placed.length===entries.length){
-      const penalty=busy+(preferred-size)/preferred
-      if(penalty<bestScore){best=placed;bestScore=penalty}
-      if(!busy||size<=preferred*.77){
-        soundLabels(effects,best,w,h,reserved)
-        return best
-      }
-    }
-  }
-  if(best.length){soundLabels(effects,best,w,h,reserved);return best}
-  throw new Error('譯文字數超出畫面可放置範圍。')
+  return placed
 }
 
 // Match in both directions. Two scripts pointing at one bubble, two plausible
@@ -183,7 +115,7 @@ export async function inlineLettering(file:string|Buffer,notes:InlineNote[],dial
     const targets=balloons(data,w,h)
     if(!targets.length)targets.push(...balloons(data,w,h,true))
     for(const {room:{x,y,width,height}} of targets)reserved.push({x,y,w:width,h:height})
-    const speech=notes.slice(0,dialogue),rest:InlineNote[]=[]
+    const speech=notes.slice(0,dialogue)
     const mapping=matchDialogue(speech,targets,w,h)
     // A detached fragment at a strip boundary can be closer to the location
     // cue than the only complete balloon. Never erase that other balloon.
@@ -199,50 +131,39 @@ export async function inlineLettering(file:string|Buffer,notes:InlineNote[],dial
     for(const [i,note] of speech.entries()){
       const target=mapping[i]
       const layer=target&&await replaceDialogue(data,w,target,note.translation)
-      if(!layer&&target?.linked!==undefined){
-        // Discard the entire working copy if either linked text cannot fit.
-        layers.length=0
-        break
-      }
-      if(!layer||!target){rest.push(note);continue}
+      if(!layer)break
       layers.push(layer)
     }
-    if(layers.length){
+    if(layers.length===dialogue){
       const edited=sharp(data,{raw:{width:w,height:h,channels:4}}).composite(layers).png({compressionLevel:2})
-      if(!rest.length&&notes.length===dialogue)return edited.toBuffer()
+      if(notes.length===dialogue)return edited.toBuffer()
       base=sharp(await edited.toBuffer())
-      notes=[...rest,...notes.slice(dialogue)]
-      dialogue=rest.length
+      notes=notes.slice(dialogue)
+      dialogue=0
     }
   }
-  if(strict&&dialogue)return
-  const preview=dialogue?await base.clone().resize(300,600,{fit:'inside'}).removeAlpha().greyscale().raw().toBuffer({resolveWithObject:true}):null
-  const labels=layoutLabels(notes,dialogue,w,h,preview?texture(preview.data,preview.info.width,preview.info.height):()=>0,reserved)
+  // Never put failed dialogue in a detached label. Reject a new draft or
+  // show the original for a saved edition, including partial matches.
+  if(dialogue)return strict?undefined:base.png({compressionLevel:2}).toBuffer()
+  const labels=soundLabels(plotEffects(notes),w,h,reserved)
   const safe:Label[]=[]
   for(const label of labels){
-    if(label.origin){
-      // Check every pixel, including padding, on the actual reading image.
-      // Even a hairline, screen tone or coloured background vetoes the overlay.
-      const patch=await base.clone().extract({left:label.x,top:label.y,width:label.w,height:label.h})
-        .toColourspace('srgb').ensureAlpha().raw().toBuffer()
-      if(patch.some(channel=>channel<242))continue
-      // A misplaced source box on plain paper is not evidence of a sound.
-      const {x,y,w,h}=label.origin
-      const ink=await base.clone().extract({left:x,top:y,width:w,height:h})
-        .resize(96,96,{fit:'inside',withoutEnlargement:true}).flatten({background:'white'}).greyscale().raw().toBuffer()
-      if(Math.max(...ink)-Math.min(...ink)<50)continue
-    }
+    // Check every pixel, including padding, on the actual reading image.
+    // Even a hairline, screen tone or coloured background vetoes the overlay.
+    const patch=await base.clone().extract({left:label.x,top:label.y,width:label.w,height:label.h})
+      .toColourspace('srgb').ensureAlpha().raw().toBuffer()
+    if(patch.some(channel=>channel<242))continue
+    // A misplaced source box on plain paper is not evidence of a sound.
+    const {x,y,w,h}=label.origin
+    const ink=await base.clone().extract({left:x,top:y,width:w,height:h})
+      .resize(96,96,{fit:'inside',withoutEnlargement:true}).flatten({background:'white'}).greyscale().raw().toBuffer()
+    if(Math.max(...ink)-Math.min(...ink)<50)continue
     safe.push(label)
   }
   if(!safe.length)return base.png({compressionLevel:2}).toBuffer()
-  const overlay=safe.map(({x,y,w:width,h:height,size,lines,effect})=>{
-    const cx=x+width/2,cy=y+height/2
-    return lines.map((line,i)=>{
-      const tag='<text x="'+cx+'" y="'+(cy+size*(.355+(i-(lines.length-1)/2)*1.28))+'" text-anchor="middle" font-size="'+size+'" font-weight="'+(effect?500:600)+'"'
-      const halo=effect?'':tag+' stroke="#fff" stroke-width="'+(size*.15)+'" stroke-linejoin="round">'+xml(line)+'</text>'
-      return halo+tag+' fill="#18141c">'+xml(line)+'</text>'
-    }).join('')
-  }).join('')
+  const overlay=safe.map(({x,y,w:width,h:height,size,text})=>
+    '<text x="'+(x+width/2)+'" y="'+(y+height/2+size*.355)+'" text-anchor="middle" font-size="'+size+'" font-weight="500" fill="#18141c">'+xml(text)+'</text>'
+  ).join('')
   const input=Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="'+w+'" height="'+h+'" font-family="Noto Sans CJK HK, sans-serif">'+overlay+'</svg>')
   return base.composite([{input}]).png({compressionLevel:2}).toBuffer()
 }
