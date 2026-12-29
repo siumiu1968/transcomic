@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import test, { type TestContext } from 'node:test'
 import sharp from 'sharp'
 import { Catalogues } from './catalogues.js'
+import { ChineseBooks } from './chinese-books.js'
 import { Atsumaru } from './atsumaru.js'
 import { MangaDex } from './mangadex.js'
 import { MangaDot } from './mangadot.js'
@@ -145,6 +146,40 @@ async function setup(t: TestContext) {
   }
   return { root, registry, media, store, calls, state, open, expire: () => { time += 16 * 60_000 } }
 }
+
+test('the same search in every catalogue translates each title and supplied synopsis across pages once', async t => {
+  const { registry, store } = await setup(t)
+  const translated: string[] = []
+  const chinese = new ChineseBooks(store, { key: 'test', end: Infinity, until: 'period', limit: null }, async tasks => {
+    translated.push(...tasks.map(item => item.hid))
+    return { books: tasks.map(item => ({
+      title: '日出', synopsis: item.synopsis ? '太陽升起了。' : '',
+    })), input: 1, output: 1 }
+  })
+  const results = await Promise.all(names.map(async name => {
+    const books = registry.forSource(name)
+    const first = await books.results(title, 1)
+    const item = { ...first.items[0], synopsis: 'The sun rises.' }
+    const next = { ...item, hid: item.hid.slice(0, -1) + (item.hid.endsWith('0') ? '1' : '0') }
+    const pages = t.mock.method(books, 'searchPages', async function* () { yield [item, next] })
+    return { books, pages, item, next, first: { ...first, items: [item], meta: { ...first.meta, lastPage: 2, total: 29 } } }
+  }))
+  for (const { first, books } of results) {
+    chinese.pretranslate(title, first, books)
+    chinese.pretranslate(title, first, books)
+  }
+  await chinese.idle()
+  for (const { pages, item, next } of results) {
+    assert.equal(pages.mock.callCount(), 1)
+    for (const original of [item, next]) {
+      const complete = chinese.card(original, true, false)
+      assert.equal(complete.originalTitle, title)
+      assert.equal(complete.title, '日出')
+      assert.equal(complete.synopsis, '太陽升起了。')
+    }
+  }
+  assert.deepEqual(translated.sort(), results.flatMap(r => [r.item.hid, r.next.hid]).sort())
+})
 
 test('each catalogue owns its snapshots, search requests, previews and offline results for the same title', async t => {
   const { registry, state, expire, root } = await setup(t)

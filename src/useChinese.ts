@@ -1,5 +1,5 @@
 import { useEffect, useState, type RefObject } from 'react'
-import { api, waitForRetry } from './api'
+import { api, ConnectionError, waitForRetry } from './api'
 
 export interface Localizable {
   hid:string;title:string;originalTitle?:string;localizing?:boolean;sourceDigest?:string;synopsis?:string
@@ -13,14 +13,23 @@ const key=(id:string,details:boolean)=> (details?'d':'t')+id
 let timer:number|undefined
 
 async function load(ids:string[],details:boolean) {
+  let failures=0
   try{
     for(let round=0;ids.length&&round<46;round++){
       if(round)await waitForRetry(Math.min(1300+round*180,3600))
       ids=ids.filter(id=>listeners.get(key(id,details))?.size)
       if(!ids.length)return
-      const {items}=await api<{items:Label[]}>('/catalogue/chinese',{
+      const result=await api<{items:Label[]}>('/catalogue/chinese',{
         method:'POST',body:JSON.stringify({ids,details,poll:round>0}),
+      }).catch(async (error:unknown)=>{
+        // The first POST may already have queued paid work. Only poll after a lost reply.
+        if(!(error instanceof ConnectionError)||++failures>2)throw error
+        const delay=(error.retryAt??0)-Date.now()
+        if(delay>30_000)throw error
+        if(delay>0)await waitForRetry(delay)
       })
+      if(!result)continue
+      const {items}=result
       for(const item of items)if(item.title){
         const k=key(item.hid,details)
         const group=listeners.get(k)

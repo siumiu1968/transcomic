@@ -138,7 +138,7 @@ async function request(path:string, init?: RequestInit) {
   const metadata=/^\/chapters\/\d+\/pages(?:\?content_rating=[a-z,%0-9A-F]+)?$/.test(path)
   const source=chapterImage(path)
   const reader=metadata||source
-  const local=path==='/library'||path==='/translation-status'||path==='/reading'||path==='/comix/verification'||path.includes('?local=1')
+  const local=path==='/library'||path==='/translation-status'||path==='/reading'||path==='/catalogue/chinese'||path==='/comix/verification'||path.includes('?local=1')
   const timeout=source?24_000:metadata?18_000:local?12_000:
     path.startsWith('/premium/submissions/')?5000:
     path==='/premium/translate'||path==='/premium/prepare'||path.endsWith('/result')?120_000:
@@ -204,7 +204,7 @@ async function readResponse(path:string, init:RequestInit|undefined, reader:bool
     setAccount(response.headers.get('X-Transcomic-Scope')??'',response.status===409&&reason?.error===changedAccount)
     throw new SourceWait(typeof reason?.error==='string'&&reason.error||'來源暫時無法提供圖片。',until)
   }
-  const catalogue=!reader&&(init?.method??'GET')==='GET'&&/^\/(?:library|translation-status|jobs|discover|search|books\/[a-z0-9]+|premium\/chapters\/\d+|chapters\/\d+\/previews)(?:\?|$)/.test(path)
+  const catalogue=path==='/catalogue/chinese'||!reader&&(init?.method??'GET')==='GET'&&/^\/(?:library|translation-status|jobs|discover|search|books\/[a-z0-9]+|premium\/chapters\/\d+|chapters\/\d+\/previews)(?:\?|$)/.test(path)
   if (!response.headers.get('content-type')?.includes('application/json')) {
     void response.body?.cancel().catch(()=>{})
     const message='未能連接漫畫服務，請稍後再試。'
@@ -243,7 +243,7 @@ async function readResponse(path:string, init:RequestInit|undefined, reader:bool
     const book=data.book as {series?:{hid?:string}}|undefined
     if(path.startsWith('/books/')&&book&&book.series?.hid!==path.slice(7).split('?')[0])
       throw new Error('作品識別碼不符，請重試。')
-    if((path==='/library'||path.startsWith('/jobs')||path.startsWith('/search'))&&!Array.isArray(data.items)
+    if((path==='/library'||path==='/catalogue/chinese'||path.startsWith('/jobs')||path.startsWith('/search'))&&!Array.isArray(data.items)
         ||path==='/translation-status'&&typeof (data.premium as {allowed?:unknown}|null)?.allowed!=='boolean'
         ||path.startsWith('/premium/chapters/')&&!Array.isArray(data.jobs)
         ||/^\/premium\/chapters\/\d+$/.test(path)&&(!Array.isArray(data.sheets)||!data.premium)
