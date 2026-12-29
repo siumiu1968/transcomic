@@ -127,3 +127,53 @@ test('incomplete frames, ornaments and unrelated lines cannot be moved on open p
     if(seam)assert.equal(await alignSeam(a,b,seam),false)
   }
 })
+
+async function tintedPair(flip=false,extra='',text=line(-30)+line(4,true)+line(38,true)+line(72)){
+  const svg=Buffer.from(`<svg width="800" height="3200"><rect width="800" height="3200" fill="#77695e"/>
+    <g transform="translate(0 1600) scale(1 ${flip?-1:1})">
+      <ellipse cx="400" cy="24" rx="182" ry="244" fill="#fae9d3" stroke="black" stroke-width="5"/>
+      ${text.replaceAll('#111','#665528')}${extra}
+    </g></svg>`)
+  return Promise.all([0,1].map(async i=>({position:i+3,width:800,height:1600,blank:false,
+    image:await sharp(svg).extract({left:0,top:i*1600,width:800,height:1600}).png().toBuffer()})))
+}
+
+test('a clipped paragraph on uniform tinted paper stays inside its outline with its original colour',async()=>{
+  for(const flip of [false,true]){
+    const [a,b]=await tintedPair(flip)
+    const before=Buffer.concat(await Promise.all([pagePixels(a.image),pagePixels(b.image)]))
+    const seam=await inspectSeam(a,b)
+    assert.ok(seam?.target)
+    assert.equal(seam.ref.owner,flip?3:4)
+    assert.deepEqual(seam.target.paper,[250,233,211,255])
+    assert.ok(await alignSeam(a,b,seam))
+    const after=Buffer.concat(await Promise.all([pagePixels(a.image),pagePixels(b.image)]))
+    for(const p of [a,b])assert.equal(await clippedDialogue({...p,seams:[seam.ref]},p.image),false)
+    const {x,y,width,height}=seam.target.room
+    const top=1600-seam.depth+y
+    let moved=0
+    for(let i=0;i<after.length;i+=4){
+      if(before.readUInt32LE(i)===after.readUInt32LE(i))continue
+      const row=Math.floor(i/3200),col=(i/4)%800
+      assert.ok(row>=top&&row<top+height&&col>=x&&col<x+width)
+      assert.ok(after[i]<=250&&after[i+2]<=211)
+      if(after[i]<165){assert.ok(flip?row<1596:row>=1604);moved++}
+    }
+    assert.ok(moved>250)
+  }
+})
+
+test('tinted art, an open outline or unconnected lines are never moved as a split balloon',async()=>{
+  for(const [extra,text] of [
+    ['<rect x="245" y="110" width="310" height="9" fill="#ead0a4"/>'],
+    ['<rect x="210" y="-6" width="22" height="12" fill="#77695e"/>'],
+    ['<rect x="398" y="-224" width="9" height="10" fill="#77695e"/>'],
+    ['',line(-25,true)+line(25,true)],
+    ['',line(5,true)]
+  ]){
+    const [a,b]=await tintedPair(false,extra,text)
+    const seam=await inspectSeam(a,b,true)
+    assert.equal(seam?.target,undefined)
+    if(seam)assert.equal(await alignSeam(a,b,seam),false)
+  }
+})

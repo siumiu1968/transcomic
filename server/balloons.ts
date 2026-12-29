@@ -44,8 +44,15 @@ export function balloons(rgba:Buffer,w:number,h:number,tint=false,cut?:Cut){
   const found:Balloon[]=[]
   if(w*h>4_000_000||rgba.length!==w*h*4)return found
   const available=new Uint8Array(w*h),queue=new Uint32Array(w*h)
+  // A colour change alone is not an outline. For a tinted seam let the
+  // flood continue through light artwork until it meets a dark contour.
+  const tintedCut=tint&&cut
   for(let i=0;i<available.length;i++){
     const j=i*4
+    if(tintedCut){
+      if(rgba[j+3]!==255||Math.max(rgba[j],rgba[j+1],rgba[j+2])>=96)available[i]=1
+      continue
+    }
     const low=Math.min(rgba[j],rgba[j+1],rgba[j+2])
     if(rgba[j+3]===255&&(low>=white||tint&&low>=196&&rgba[j]+rgba[j+1]+rgba[j+2]>=660))available[i]=1
   }
@@ -66,6 +73,7 @@ export function balloons(rgba:Buffer,w:number,h:number,tint=false,cut?:Cut){
     }
     const bw=x1-x0+1,bh=y1-y0+1
     const margin=x0===0||x1===w-1
+    if(tintedCut&&(y0===0||y1===h-1||y0>=tintedCut.y||y1<=tintedCut.y))continue
     if(margin&&(tint||!cut||cut.y<=y0||cut.y>=y1||bw<w*.22))continue
     if(y0===0&&y1===h-1||bw<Math.max(48,w*.07)||bw>w*.85||bh<40||
        bh>bw*3||end<bw*bh*.38)continue
@@ -77,9 +85,11 @@ export function balloons(rgba:Buffer,w:number,h:number,tint=false,cut?:Cut){
     }
     if(margin&&!marginFrame(rgba,w,y0,left,right))continue
     const candidate=lettering(rgba,w,y0,left,right,tint)
-    if(margin){
-      // Do not infer lobes or join separate lines on an open page edge.
-      if(!candidate||!cut||candidate.paper.some(v=>v!==255))continue
+    if(margin||tintedCut){
+      // Require the entire crossing to belong to one measured text row.
+      if(!candidate||!cut)continue
+      if(margin&&candidate.paper.some(v=>v!==255))continue
+      if(tintedCut&&Math.min(...candidate.paper)>=white)continue
       const row=candidate.rows.find(r=>r.y<cut.y-2&&r.y+r.height>cut.y+2)
       if(row&&cut.marks.every(x=>x>=row.x&&x<row.x+row.width)&&
         Math.max(...cut.marks)-Math.min(...cut.marks)>=row.width*.5)found.push(candidate)
