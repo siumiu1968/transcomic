@@ -186,7 +186,9 @@ export function Explore({route,go,library,canVerify}:{route:Route;go:Go;library:
     {!searching && !key && <Continue marks={resumeMarks(library).filter(m=>bookCatalogue(m.hid)===source).slice(0,3)} splash={splash} origin={route} go={go}/>}
     {offline?.cached && (!error||error instanceof ConnectionError) && <div className="saved-note" role="status"><span>只顯示已儲存的{searching?'搜尋結果':'書目'}{cacheDate(offline.updated)?' · '+cacheDate(offline.updated):''}</span><button disabled={loading} onClick={reload}>{loading?'更新中…':'重新連接'}</button></div>}
     {!!error && !(offline?.cached&&error instanceof ConnectionError) && (source==='comix'&&canVerify&&errorText(error)===verificationMessage
-      ?<VerifyComix retry={reload}>{problem}</VerifyComix>:problem)}
+      ?searching?<VerifyComix retry={reload}>{problem}</VerifyComix>
+        :<Message retry={reload}>Comix 首頁暫時無法載入。仍可搜尋作品或閱讀已儲存的章節。</Message>
+      :problem)}
     {searching && <h1 className="results-title">{q?'「'+q+'」的搜尋結果':'篩選結果'}
       {results?.meta.total!==undefined&&<small>{results.meta.total.toLocaleString('zh-HK')} 套</small>}</h1>}
     {loading && !offline && <><Loading>{searching?'正在搜尋 '+catalogue.name+'…':'正在載入漫畫…'}</Loading><div aria-hidden="true" className="book-grid placeholders">{Array.from({length:6},(_,i)=><span key={i}/>)}</div></>}

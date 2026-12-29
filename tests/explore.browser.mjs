@@ -11,10 +11,10 @@ const items=['冬夜','星光','夏日','遠方','霧雨','海岸'].map((title,i
 const marks=items.slice(0,3).map(({hid,title},i)=>({hid,title,id:41+i,number:1,page:3,total:10,time:Date.now()-i,cover:''}))
 const poster=await readFile(new URL('../src/reading.webp',import.meta.url))
 
-async function open(t,browser,{width=320,height=568,reduced=false,query='',stale=false,responses,cover,admin=false,android=true}){
+async function open(t,browser,{width=320,height=568,reduced=false,query='',stale=false,responses,cover,admin=false,android=true,mac=false}){
   const page=await browser.newPage({viewport:{width,height},isMobile:true,hasTouch:true,
     reducedMotion:reduced?'reduce':'no-preference',colorScheme:reduced?'light':'dark',
-    userAgent:android?'Mozilla/5.0 (Android) TransComicAndroid/1.0':undefined,serviceWorkers:'block'})
+    userAgent:android?'Mozilla/5.0 (Android) TransComicAndroid/1.0':mac?'Mozilla/5.0 (Macintosh) Chrome/141.0':undefined,serviceWorkers:'block'})
   page.setDefaultTimeout(5000)
   const library=Promise.withResolvers(),refresh=Promise.withResolvers(),errors=[],queries=[]
   if(responses){
@@ -87,7 +87,7 @@ test('private verification only checks the connector and reloads the book once o
     assert.equal(req.method(),'POST')
     assert.equal(req.headers()['x-transcomic-scope'],'reader')
     focus.push(req.postDataJSON().focus)
-    return route.fulfill({json:completed?{pending:false,completed:true}:{pending:true}})
+    return route.fulfill({json:completed?{pending:false,completed:true,mac:true}:{pending:true,mac:true}})
   })
   await page.route('**/api/books/tc0?*',route=>{
     if(new URL(route.request().url()).searchParams.has('local'))return route.fulfill({json:{book:null}})
@@ -97,7 +97,7 @@ test('private verification only checks the connector and reloads the book once o
       chapters:[{id:41,series_hid:series.hid,number:1,status:'ready'}]}}})
   })
   await page.locator('.card[data-hid=tc0]').first().tap()
-  const button=page.getByRole('button',{name:'顯示驗證視窗'})
+  const button=page.getByRole('button',{name:'顯示驗證分頁'})
   await button.waitFor()
   const openSource=page.getByRole('link',{name:'開啟 Comix'})
   assert.equal(await openSource.getAttribute('target'),'_self')
@@ -124,7 +124,7 @@ test('private verification only checks the connector and reloads the book once o
 test('switching to Chrome during a pending verification stops polling and keeps the selected title',async t=>{
   const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})
   t.after(()=>browser.close())
-  const {page}=await open(t,browser,{responses:[{}],admin:true,android:false,width:1024,height:768})
+  const {page}=await open(t,browser,{responses:[{}],admin:true,android:false,mac:true,width:1024,height:768})
   let reads=0,checks=0
   await page.route('**/api/comix/verification',route=>{
     checks++
@@ -137,7 +137,14 @@ test('switching to Chrome during a pending verification stops polling and keeps 
   })
   await page.locator('.card[data-hid=tc0]').first().click()
   const alternative=page.getByRole('button',{name:'改用 Chrome'})
-  await page.getByRole('button',{name:'顯示驗證視窗'}).waitFor()
+  await page.getByText(/請在 Mac 的 Chrome 開啟轉接/).waitFor()
+  assert.equal(await page.getByRole('button',{name:/顯示驗證/}).count(),0)
+  const relay=page.getByRole('link',{name:'開啟 Mac 轉接'})
+  assert.equal(await relay.getAttribute('href'),'/transcomic/mac.html')
+  assert.equal(await relay.getAttribute('target'),'_blank')
+  await relay.focus()
+  await page.keyboard.press('Tab')
+  assert.equal(await alternative.evaluate(el=>el.getRootNode().activeElement===el&&getComputedStyle(el).outlineStyle==='solid'),true)
   await alternative.click()
   assert.equal(await page.getByRole('link',{name:'開啟 Comix'}).getAttribute('href'),'https://comix.li/title/tc0')
   await page.evaluate(()=>document.documentElement.dataset.transcomicChrome='1')
@@ -145,6 +152,45 @@ test('switching to Chrome during a pending verification stops polling and keeps 
   assert.equal(await button.getAttribute('data-comix-hid'),'tc0')
   await page.clock.fastForward(16_000)
   assert.deepEqual([reads,checks],[1,1])
+})
+
+test('Android never raises a remote desktop or treats a reconnected Mac as proof of verification',async t=>{
+  const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})
+  t.after(()=>browser.close())
+  const {page}=await open(t,browser,{responses:[{}],admin:true,reduced:true})
+  let reads=0
+  const checks=[]
+  const states=[{pending:true},{pending:true,mac:true},{pending:false,completed:true},{pending:false,mac:true}]
+  await page.route('**/api/comix/verification',route=>{
+    checks.push(route.request().postDataJSON().focus)
+    return route.fulfill({json:states.shift()})
+  })
+  await page.route('**/api/books/tc0?*',route=>{
+    if(new URL(route.request().url()).searchParams.has('local'))return route.fulfill({json:{book:null}})
+    if(++reads===1)return route.fulfill({status:503,json:{error:'Comix 需要人機驗證。'}})
+    return route.fallback()
+  })
+  const poll=()=>page.evaluate(()=>window.dispatchEvent(new Event('transcomic:resume')))
+  await page.locator('.card[data-hid=tc0]').first().tap()
+  const notice=page.locator('.verify-comix')
+  await notice.getByText(/請在 Mac 的 Chrome 開啟轉接/).waitFor()
+  assert.equal(await notice.getByRole('button').count(),0)
+  assert.equal(await notice.getByRole('link',{name:/Mac/}).count(),0)
+  assert.equal(await notice.evaluate(el=>el.scrollWidth<=el.clientWidth&&el.getBoundingClientRect().right<=innerWidth),true)
+  await poll()
+  await notice.getByRole('button',{name:'顯示驗證分頁'}).waitFor()
+  await poll()
+  await notice.getByText(/已中斷/).waitFor()
+  assert.equal(await notice.getByRole('button').count(),0)
+  await poll()
+  const retry=notice.getByRole('button',{name:'繼續載入'})
+  await retry.waitFor()
+  await page.clock.fastForward(12000)
+  assert.equal(reads,1)
+  assert.deepEqual(checks,[false,false,false,false])
+  await retry.tap()
+  await page.locator('.chapter-list .chapter').first().waitFor()
+  assert.equal(reads,2)
 })
 
 test('a refused Android catalogue keeps saved chapters usable and picks up a completed import on return',async t=>{

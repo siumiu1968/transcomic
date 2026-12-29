@@ -217,8 +217,22 @@ export class MacRelay implements ComicSource {
     })
   }
   async verificationState(focus:boolean){
-    if(!this.connected())return this.source.verificationState?.(focus)??{pending:false}
-    return publicVerification(await this.request({op:'verification',focus}) as {pending:boolean})
+    // A stale button must never focus the server's browser or report another
+    // connection's result as a completed challenge.
+    const owner=this.current()??''
+    const link=this.links.get(owner)
+    if(!link){
+      const state=await this.source.verificationState?.(false)
+      return this.links.has(owner)||focus?{pending:true}:publicVerification(state)
+    }
+    try{
+      const state=await this.request({op:'verification',focus}) as {pending:boolean}
+      if(this.links.get(owner)!==link)return {pending:true}
+      return {...publicVerification(state),mac:true}
+    }catch(error){
+      if(this.links.get(owner)!==link)return {pending:true}
+      throw error
+    }
   }
   discover(){return this.source.discover()}
   suggest(type:TermType,text:string){return this.source.suggest(type,text)}

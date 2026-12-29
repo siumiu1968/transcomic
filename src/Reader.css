@@ -41,7 +41,7 @@
 .double .page:first-child>img{object-position:right}.double .page:nth-child(2)>img{object-position:left}
 .double .rtl .page:first-child>img{object-position:left}.double .rtl .page:nth-child(2)>img{object-position:right}
 .page-state{position:absolute;inset:0;justify-content:center;flex-direction:column;gap:12px;color:var(--muted);font-size:14px;pointer-events:none}
-.page-state button{pointer-events:auto}
+.page-state button,.page-state .verify-comix a{pointer-events:auto}
 .page.error .page-state{padding:8px 14px;gap:8px;text-align:center}
 .page.error .page-state span{max-width:26em;line-height:1.5}
 .long .page.error{min-height:190px}

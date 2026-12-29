@@ -125,11 +125,11 @@ test('Mac reader lazy-loads in one unfocused window and respects verification, p
     await assert.rejects(run(()=>relay.book('ab')),{message:verificationMessage})
     await page.getByText('等待驗證',{exact:true}).waitFor({timeout:3000})
     phase='manual verification'
-    assert.deepEqual(await run(()=>relay.verificationState(true)),{pending:true})
+    assert.deepEqual(await run(()=>relay.verificationState(true)),{pending:true,mac:true})
     const auth=chrome.pages().find(tab=>tab.url()==='https://comix.li/title/ab')
     assert.ok(auth)
     await auth.setContent(book)
-    assert.deepEqual(await run(()=>relay.verificationState(false)),{pending:false,completed:true})
+    assert.deepEqual(await run(()=>relay.verificationState(false)),{pending:false,completed:true,mac:true})
     phase='catalogue'
     assert.equal((await run(()=>relay.book('ab'))).chapters[0].id,45)
     await page.bringToFront()
