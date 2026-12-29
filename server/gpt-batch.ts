@@ -763,10 +763,13 @@ export class GptBatch {
 
   // Only a focused reread needs neighboring pixels. Never load another chapter
   // or make a network request for these optional strips.
-  private async nearby(c:Context,position:number){
+  private async nearby(c:Context,page:DirectPage){
+    const {position}=page
     const edges:NonNullable<StoryContext['edges']>=[]
     for(const row of this.store.listPages(c.job.chapter_id)){
       if(Math.abs(row.position-position)!==1||identity(row)!==c.sources.get(row.position))continue
+      // The raw neighbor still contains the fragment moved on our working copy.
+      if(page.seams?.some(s=>s.aligned&&(s.upper===row.position||s.lower===row.position)))continue
       const file=cachedOriginalPath(this.root,row.original_path)
       if(!file)continue
       const previous=row.position<position
@@ -833,7 +836,7 @@ export class GptBatch {
         const updated=row.journal?.length&&page.position!==panels[0].position?this.before(c,story,page.position,scripts):context
         if(row.kind==='unclear'||row.lines.some(hasDialect)||
           row.journal?.length&&conflictingTerms(row,sceneContext(updated).glossary).length){
-          const focus={...this.before(c,story,page.position,scripts),edges:await this.nearby(c,page.position)}
+          const focus={...this.before(c,story,page.position,scripts),edges:await this.nearby(c,page)}
           try{
             const retry=await this.call(job,job.dialogue_model,key=>this.model.translate([page],focus,key,fetch,true))
             row=retry.pages[0]
@@ -1042,7 +1045,7 @@ export class GptBatch {
     if(issue&&p.seams?.some(edge=>edge.clean)){
       this.flag(c,p.position,'跨圖譯文未能核對，已保留譯稿。')
     }else if(issue){
-      const focus={...context,position:p.position,edges:await this.nearby(c,p.position)}
+      const focus={...context,position:p.position,edges:await this.nearby(c,p)}
       // A verified script stays locked for a purely visual defect. A reported
       // omission needs a fresh read: line-by-line proof cannot create a missing row.
       if(detection.kind==='missing'){
@@ -1213,8 +1216,14 @@ export class GptBatch {
         // The unreadable half has no script. Its completed sibling still
         // determines how to reconstruct the exact same cut after a restart.
         const scripted=new Set(locked.keys())
-        for(const position of scripted)for(const {other,owner,clean} of locked.get(position)!){
+        for(const position of scripted)for(const {other,owner,clean,source} of locked.get(position)!){
           if(scripted.has(other))continue
+          // One half of a formerly unreadable pair may now have a checked
+          // alignment. Replay that geometry instead of demanding both pages
+          // again. A stale link must never unlock a different original.
+          const pair=pendingCuts.get(other)
+          if(!clean&&pair?.other===position&&pair.source===c.sources.get(position)&&source===c.sources.get(other))
+            pendingCuts.delete(other)
           const links=locked.get(other)??[]
           links.push({other:position,source:c.sources.get(position)!,owner,clean})
           locked.set(other,links)

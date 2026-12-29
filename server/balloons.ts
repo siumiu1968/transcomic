@@ -5,11 +5,42 @@ type Rect={x:number;y:number;width:number;height:number}
 export type Balloon={ink:Rect;room:Rect;paper:number[];rows:Rect[];linked?:number;color?:string}
 const white=237
 const guard=4
+type Cut={y:number;marks:number[]}
+
+// A rectangular caption can terminate at the edge of a long strip. Require
+// three continuous dark rules and a straight, open fourth side. A white
+// gutter, an interrupted outline or a bend in the drawing is not a frame.
+function marginFrame(data:Buffer,w:number,offset:number,left:Int32Array,right:Int32Array){
+  const openLeft=left[0]===0
+  const inner=openLeft?right:left
+  const x=inner[0],bottom=offset+left.length
+  const dark=(x:number,y:number)=>{
+    const i=(y*w+x)*4
+    return data[i+3]===255&&Math.max(data[i],data[i+1],data[i+2])<160
+  }
+  for(let i=0;i<left.length;i++){
+    if((openLeft?left[i]!==0:right[i]!==w-1)||Math.abs(inner[i]-x)>2)return false
+  }
+  // Allow a narrow antialiased transition between the paper and each rule.
+  const distances=[1,2,3]
+  const horizontal=(side:number,y:number)=>{
+    for(let col=openLeft?0:side;col<=(openLeft?side:w-1);col++)if(!dark(col,y))return false
+    return true
+  }
+  return distances.some(d=>{
+    const side=openLeft?x+d:x-d
+    const top=distances.find(v=>horizontal(side,offset-v))
+    const base=distances.find(v=>horizontal(side,bottom-1+v))
+    if(!top||!base)return false
+    for(let y=offset-top;y<bottom+base;y++)if(!dark(side,y))return false
+    return true
+  })
+}
 
 // A position hint is not an erasure mask. Recover the paper inside a single
 // outlined balloon. Keep its contour separately for each scanline, including
 // inward bends and tails. Never treat the exterior of a page as a balloon.
-export function balloons(rgba:Buffer,w:number,h:number,tint=false){
+export function balloons(rgba:Buffer,w:number,h:number,tint=false,cut?:Cut){
   const found:Balloon[]=[]
   if(w*h>4_000_000||rgba.length!==w*h*4)return found
   const available=new Uint8Array(w*h),queue=new Uint32Array(w*h)
@@ -34,7 +65,9 @@ export function balloons(rgba:Buffer,w:number,h:number,tint=false){
       if(available[p+w]){available[p+w]=0;queue[end++]=p+w}
     }
     const bw=x1-x0+1,bh=y1-y0+1
-    if(x0===0||x1===w-1||y0===0&&y1===h-1||bw<Math.max(48,w*.07)||bw>w*.85||bh<40||
+    const margin=x0===0||x1===w-1
+    if(margin&&(tint||!cut||cut.y<=y0||cut.y>=y1||bw<w*.22))continue
+    if(y0===0&&y1===h-1||bw<Math.max(48,w*.07)||bw>w*.85||bh<40||
        bh>bw*3||end<bw*bh*.38)continue
     const left=new Int32Array(bh).fill(w),right=new Int32Array(bh)
     for(let k=0;k<end;k++){
@@ -42,7 +75,16 @@ export function balloons(rgba:Buffer,w:number,h:number,tint=false){
       if(x<left[y])left[y]=x
       if(x>right[y])right[y]=x
     }
+    if(margin&&!marginFrame(rgba,w,y0,left,right))continue
     const candidate=lettering(rgba,w,y0,left,right,tint)
+    if(margin){
+      // Do not infer lobes or join separate lines on an open page edge.
+      if(!candidate||!cut||candidate.paper.some(v=>v!==255))continue
+      const row=candidate.rows.find(r=>r.y<cut.y-2&&r.y+r.height>cut.y+2)
+      if(row&&cut.marks.every(x=>x>=row.x&&x<row.x+row.width)&&
+        Math.max(...cut.marks)-Math.min(...cut.marks)>=row.width*.5)found.push(candidate)
+      continue
+    }
     if(candidate){found.push(candidate);continue}
     if(tint)continue
     // Linked balloons can share their paper through a narrow neck. A dark

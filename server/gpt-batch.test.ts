@@ -533,6 +533,74 @@ test('a seam spanning a reader chunk and render batch resumes one failed side fr
   }
 })
 
+test('a historical paired cut resumes only the unreadable strip after its sibling aligned',async t=>{
+  for(const failed of [1,2]){
+    const {store,dir,batch,sourcePages,model,log,images,config}=await setup(t,{decline:1})
+    const strips=await cutWord(1)
+    store.upsertPages(101,strips.map(p=>({...source(p.position),width:p.width,height:p.height})))
+    store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+    const rows=store.listPages(101)
+    for(const p of strips){
+      writeFileSync(path.join(dir,p.position+'.png'),p.image)
+      store.updatePage(101,p.position,{original_path:p.position+'.png'})
+    }
+    sourcePages.original=async(_,n)=>strips[n-1].image
+    const reads:number[][]=[],edges:string[]=[]
+    let pass=0
+    const translate:typeof translatePanels=async(pages,ctx)=>{
+      reads.push(pages.map(p=>p.position))
+      edges.push(...(ctx.edges??[]).map(e=>e.side))
+      return {...usage,pages:pages.map((p):Lettering=>!pass||pass===1&&p.position===failed?
+        {position:p.position,kind:'unclear',lines:[],effects:[]}:
+        {position:p.position,kind:p.position===2?'letter':'art',lines:p.position===2?['上方・船長，出發吧！']:[],effects:[]})}
+    }
+    Object.assign(model,{translate})
+    const [job]=batch.enqueue([101]).jobs
+    await batch.idle()
+    for(const p of strips){
+      const other=3-p.position
+      store.db.prepare('INSERT INTO gpt_scripts VALUES(101,?,?,?)').run(p.position,identity(rows[p.position-1]),JSON.stringify({
+        position:p.position,kind:'unclear',lines:[],effects:[],paired:{other,source:identity(rows[other-1])}}))
+    }
+    reads.length=edges.length=0
+    batch.retryPage(job.id,failed)
+    await batch.idle()
+    assert.deepEqual(reads,[[1,2],[1],[2]])
+    assert.equal(log.edits,0)
+    const sibling=3-failed
+    pass=1
+    batch.retryPage(job.id,sibling)
+    await batch.idle()
+    assert.deepEqual(reads.slice(3),[[1,2],[failed]])
+    assert.equal(batch.pages(101,rows).size,0)
+    const file=store.db.prepare('SELECT file FROM gpt_pages WHERE chapter_id=101 AND position=?').get(sibling)!.file as string
+    const before=readFileSync(path.join(dir,file))
+    await batch.stop()
+    const resumed=new GptBatch(store,dir,sourcePages,images,config,model)
+    t.after(()=>resumed.stop())
+    pass=2
+    // A missing original and an equally sized but different edge are both unsafe.
+    const requests=()=>store.db.prepare('SELECT count(*) n FROM gpt_requests').get()!.n
+    const spent=requests()
+    for(const original_path of ['',failed+'.png']){
+      store.updatePage(101,sibling,{original_path})
+      resumed.retryPage(job.id,failed)
+      await resumed.idle()
+      assert.equal(requests(),spent)
+      assert.equal(resumed.pages(101,rows).size,0)
+    }
+    store.updatePage(101,sibling,{original_path:sibling+'.png'})
+    resumed.retryPage(job.id,failed)
+    await resumed.idle()
+    assert.deepEqual(reads.slice(5),[[failed]])
+    assert.equal(resumed.pages(101,rows).size,2)
+    assert.equal(resumed.file(101,sibling,job.id),file)
+    assert.ok(before.equals(readFileSync(path.join(dir,file))))
+    assert.equal(log.edits,1)
+    assert.deepEqual(edges,[])
+  }
+})
+
 test('a manual neighbor is reference only, never a candidate for rearranging the seam',async t=>{
   const {store,batch,images,sourcePages,model,blank}=await setup(t)
   const [a,b]=await cutWord(1)
