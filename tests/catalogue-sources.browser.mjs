@@ -23,7 +23,7 @@ let browser
 before(async()=>{browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})})
 after(async()=>browser?.close())
 
-async function open(t,{width=1360,height=860,android=false,touch=false,query='',library=[],admin=true,motion=false,labels}={}){
+async function open(t,{width=1360,height=860,android=false,touch=false,query='',library=[],admin=true,motion=false,labels,waitForPreviewLabel}={}){
   const page=await browser.newPage({viewport:{width,height},isMobile:touch,hasTouch:touch,serviceWorkers:'block',
     reducedMotion:motion?'no-preference':'reduce',colorScheme:android?'dark':'light',userAgent:android?'Mozilla/5.0 (Android) TransComicAndroid/1.0':undefined})
   page.setDefaultTimeout(5000)
@@ -63,6 +63,10 @@ async function open(t,{width=1360,height=860,android=false,touch=false,query='',
     for(const [details,row] of [[dex,chapter],[atsu,atsuChapter],[dot,dotChapter]]){
       const series={...details,poster_url:details.poster.medium,chapter_count:1}
       if(labels)Object.assign(series,{originalTitle:'Star',synopsis:'A traveller.',localizing:true,sourceDigest:'digest'})
+      if(api==='books/'+details.hid&&waitForPreviewLabel){
+        if(url.searchParams.has('local'))return json({book:null,preview:{...series,title:'Star',synopsis:'',sourceDigest:''}})
+        await waitForPreviewLabel
+      }
       if(api==='books/'+details.hid)return json({book:{series,details,complete:true,refreshed:Date.now(),chapters:[row]}})
       if(api==='chapters/'+row.id+'/pages')return json({chapter:row,series,pages:[{position:1,width:640,height:960,
         originalUrl:'/transcomic/api/source-image?chapterId='+row.id+'&position=1',translatedUrl:null}]})
@@ -98,6 +102,30 @@ test('a lost title reply and an interrupted synopsis poll recover without submit
   await page.locator('.synopsis-text').getByText('一名旅人。',{exact:true}).waitFor({timeout:10000})
   assert.deepEqual(queries,[[false,false],[false,true],[true,false],[true,true],[true,true]]
     .map(([details,poll])=>({ids:[dot.hid],details,poll})))
+})
+
+test('a late preview reply cannot replace the translated MangaDot synopsis',async t=>{
+  const preview=Promise.withResolvers(),releasePreview=Promise.withResolvers(),queries=[]
+  t.after(()=>{preview.resolve();releasePreview.resolve()})
+  const {page}=await open(t,{query:'?source=mangadot&book='+dot.hid,waitForPreviewLabel:preview.promise,
+    async labels({ids,details,poll},json){
+      queries.push({ids,details,poll})
+      const item={hid:dot.hid,title:'星光',originalTitle:'Star',pending:false}
+      if(queries.length===1){
+        preview.resolve()
+        await releasePreview.promise
+        return json({items:[{...item,synopsis:'',sourceDigest:''}]})
+      }
+      return json({items:[{...item,synopsis:'一名旅人。',sourceDigest:'digest'}]})
+    }})
+  const synopsis=page.locator('.synopsis-text')
+  await synopsis.getByText('一名旅人。',{exact:true}).waitFor()
+  const lateReply=page.waitForResponse(r=>r.url().endsWith('/catalogue/chinese'))
+  releasePreview.resolve()
+  await (await lateReply).finished()
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve()))))
+  assert.equal(await synopsis.textContent(),'一名旅人。')
+  assert.deepEqual(queries,Array.from({length:2},()=>({ids:[dot.hid],details:true,poll:false})))
 })
 
 test('source selection retains search, discards unsupported filters and keeps book history and credits',async t=>{

@@ -155,7 +155,8 @@ export class ChineseBooks {
     if(info.localizing){
       const previous=this.seen.get(item.hid)
       this.seen.delete(item.hid)
-      this.seen.set(item.hid,{hid:item.hid,title:item.title,synopsis:details?item.synopsis:previous?.title===item.title?previous.synopsis:undefined})
+      const synopsis=details&&summary(item)?item.synopsis:previous?.title===item.title?previous.synopsis:undefined
+      this.seen.set(item.hid,{hid:item.hid,title:item.title,synopsis})
       if(this.seen.size>2000)this.seen.delete(this.seen.keys().next().value!)
     }
     return {...item,...info}
@@ -226,7 +227,12 @@ export class ChineseBooks {
           const {title,synopsis}=translated.books[i]
           if(!title || t.synopsis&&!synopsis)this.failed.set(t.hid,Date.now()+3600_000)
           else this.failed.delete(t.hid)
-          if(title)this.save({hid:t.hid,original:t.title,title,digest:synopsis?t.digest:'',synopsis})
+          // An empty reply must not destroy a verified translation of the previous text.
+          if(title){
+            const prior=!synopsis&&this.read(t.hid)
+            if(prior&&prior.original===t.title&&prior.synopsis)continue
+            this.save({hid:t.hid,original:t.title,title,digest:synopsis?t.digest:'',synopsis})
+          }
         }
       }catch(error){
         for(const t of tasks)this.failed.set(t.hid,Date.now()+600_000)

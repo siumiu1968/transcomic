@@ -81,6 +81,24 @@ test('opening a book requests the introduction only once, source changes invalid
   assert.equal(calls[2][0].existing,'月之城')
   assert.equal(catalogue.card({...book,title:'Another book'}).title,'Another book')
 })
+test('empty previews and failed updates preserve a matching introduction only',async t=>{
+  const {create,calls,store}=setup(t),catalogue=create()
+  catalogue.card(book,true)
+  catalogue.card({...book,synopsis:''},true)
+  catalogue.request([book.hid],true)
+  await catalogue.idle()
+  assert.equal(calls[0][0].synopsis,book.synopsis)
+  const changed={...book,synopsis:'A new story.'}
+  const retry=new ChineseBooks(store,{key:'test',end:Date.now()+120000,limit:5,until:'period'},async()=>{
+    return {books:[{title:'月之城',synopsis:''}],input:10,output:0}
+  })
+  retry.card(changed,true)
+  retry.request([book.hid],true)
+  await retry.idle()
+  assert.equal(retry.card(changed,true).synopsis,changed.synopsis)
+  assert.equal(retry.card(book,true).synopsis,'迷路的旅人。')
+  assert.equal(retry.card({...book,synopsis:''},true).synopsis,'')
+})
 test('free Chinese originals, no invented synopsis, and shared budget on restart',async t=>{
   const {create,calls}=setup(t,1),c=create()
   assert.equal(c.card({hid:'tx',title:'魔法书'}).title,'魔法書')
