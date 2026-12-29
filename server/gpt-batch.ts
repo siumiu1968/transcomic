@@ -795,6 +795,19 @@ export class GptBatch {
       try{
         const original=sharp(file,{limitInputPixels:40_000_000}).rotate()
         const {width,height}= (await original.metadata()).autoOrient
+        // A tall diagonal effect may span most of the next strip. Keep
+        // equal depths on both sides so the boundary is always the centre.
+        if(width===page.width&&width>=240&&width<=2400&&Math.min(height,page.height)>width*1.65&&
+          !page.seams?.some(s=>s.upper===row.position||s.lower===row.position)){
+          const depth=Math.min(Math.round(width*1.1),Math.floor(.6*Math.min(height,page.height)),Math.floor(2_000_000/width))
+          const half=(src:typeof original,top:number)=>src.extract({left:0,top,width,height:depth})
+            .flatten({background:'#fff'}).resize({width:780,withoutEnlargement:true}).png().toBuffer()
+          const parts=await Promise.all([half(original,previous?height-depth:0),
+            half(sharp(page.image,{limitInputPixels:40_000_000}).rotate(),previous?0:page.height-depth)])
+          const image=await sharp(previous?parts:parts.reverse(),{join:{across:1}}).jpeg({quality:92}).toBuffer()
+          edges.push({side:previous?'previous':'next',image,joined:true})
+          continue
+        }
         const h=Math.min(340,Math.ceil(height*.28))
         const image=await original.extract({left:0,top:previous?height-h:0,width,height:h})
           .resize({width:780,withoutEnlargement:true}).jpeg({quality:90}).toBuffer()
@@ -867,10 +880,10 @@ export class GptBatch {
       const edges=focusRetry?await this.nearby(c,missing[0]):undefined
       const reading=edges?.length?{...context,edges}:context
       const draft=await this.call(job,job.dialogue_model,key=>this.model.translate(missing,reading,key,fetch,!!edges?.length||retryCut))
-      const needsProof=(row:Lettering)=>row.kind==='letter'&&row.lines.length||
+      const needsProof=(row:Lettering,readingContext:StoryContext)=>row.kind==='letter'&&row.lines.length||
         row.previousCut==='continuation'||row.nextCut==='continuation'||
-        row.kind==='art'&&missing.some(p=>p.position===row.position&&p.seams?.some(s=>s.published))
-      const written=retryCut?draft.pages:draft.pages.filter(needsProof)
+        row.kind==='art'&&(readingContext.edges?.some(e=>e.joined)||missing.some(p=>p.position===row.position&&p.seams?.some(s=>s.published)))
+      const written=retryCut?draft.pages:draft.pages.filter(row=>needsProof(row,reading))
       const verified=written.length?await this.call(job,job.dialogue_model,key=>this.model.proofread(
         missing.filter(p=>written.some(r=>r.position===p.position)),written,reading,key)):undefined
       const save=this.store.db.prepare('INSERT OR REPLACE INTO gpt_scripts(chapter_id,position,source,content) VALUES (?,?,?,?)')
@@ -891,7 +904,7 @@ export class GptBatch {
           try{
             const retry=await this.call(job,job.dialogue_model,key=>this.model.translate([page],focus,key,fetch,true))
             row=retry.pages[0]
-            if(needsProof(row)){
+            if(needsProof(row,focus)){
               const check=await this.call(job,job.dialogue_model,key=>this.model.proofread([page],retry.pages,focus,key))
               row=check.pages[0]
             }
@@ -938,7 +951,7 @@ export class GptBatch {
         sheet.prompt+='\nStrip '+(i+1)+', '+side+' edge: remove all clipped source lettering, preserving the background. '+
           (edge.published?'Erase the whole source line in the adjoining balloon, even when its letters are intact. Do not write anything in its place. ':'')+
           (edge.inverse?'Remove the white letters and their glow. Preserve the underlying art and contrast. Never add a white patch. ':'')+
-          (edge.owner===p.position?'Set its complete approved sentence inside the source text area clear of the cut.':
+          (edge.owner===p.position?'Set its complete approved sentence wholly inside the visible part of this balloon. Reduce the type to fit. Leave a full line of empty paper between the text and the '+side+' edge.':
             'The other strip holds the whole sentence. Restore only the background under this fragment. Keep unrelated lettering as scripted.')
       }
     }

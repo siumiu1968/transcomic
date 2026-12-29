@@ -3,7 +3,7 @@ import { addSeams, publishedRule, seamInstructions, type Seam } from './strip-se
 import { glossary, writtenChinese, hasDialect, placedLine } from './gpt-continuity.js'
 import { changedMargins, type PageReport } from './gpt-repair.js'
 import { imageModel, type DialogueModel } from './image-api.js'
-import { bestLayout } from './image-layout.js'
+import { bestLayout, outputEstimate } from './image-layout.js'
 import { PageProblem } from './gpt-errors.js'
 import { solidPage } from './page-plan.js'
 import { inputImage, pageSchema, vision, type Story, type ScenePage } from './gpt-story.js'
@@ -12,7 +12,7 @@ export interface DirectPage extends ScenePage {
   width:number;height:number;blank:boolean
   adjusted?:boolean;seams?:Seam[]
 }
-export interface StoryContext {model?:DialogueModel;story:Story; number:number; terms:[string,string][];position?:number;recent?:string[];edges?:{side:'previous'|'next';image:Buffer}[]}
+export interface StoryContext {model?:DialogueModel;story:Story; number:number; terms:[string,string][];position?:number;recent?:string[];edges?:{side:'previous'|'next';image:Buffer;joined?:boolean}[]}
 export async function inspectPage(position:number,image:Buffer):Promise<DirectPage>{
   const {width,height}=(await sharp(image,{limitInputPixels:40_000_000}).metadata()).autoOrient
   return {position,width,height,image,blank:await solidPage(image)}
@@ -32,8 +32,15 @@ export function sceneContext({story,number,terms,position=1,recent}:StoryContext
 }
 
 export async function prepareSpread(pages:DirectPage[]){
-  const size=bestLayout(pages.map(plan))
+  const plans=pages.map(plan)
+  let size=bestLayout(plans)
   if(!size)throw new PageProblem('原頁超出合圖尺寸，未有送出。')
+  // An uninterrupted canvas can place the new lettering across the cut.
+  // Keep the gutter outside both output rectangles and bound any extra padding.
+  if(size.continuous&&pages[0].seams?.some(s=>s.clean&&s.owner&&s.upper===pages[0].position&&s.lower===pages[1].position)){
+    const spaced=bestLayout(plans,true)
+    if(spaced&&outputEstimate(spaced)<=outputEstimate(size)*1.05)size=spaced
+  }
   const {width,height,rects}=size
   const parts=await Promise.all(pages.map(async(p,i)=>({
     input:await sharp(p.image).rotate().flatten({background:'#fff'}).png().toBuffer(),
