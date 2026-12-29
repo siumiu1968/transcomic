@@ -131,7 +131,7 @@ export class GptBatch {
   private ramp?:NodeJS.Timeout
   private pauseUntil=0
   private sourceHolds=new Map<string,{until:number;wait:SourceWait}>()
-  private timeouts=new WeakMap<Job,number>()
+  private timeouts=new WeakMap<Job,{count:number;warm:boolean}>()
   private checkPair=new WeakSet<Job>()
   private unavailable=new Map<string,number>()
   private writing=new Map<number,Promise<void>>()
@@ -519,7 +519,7 @@ export class GptBatch {
         if(mac)this.readers.delete(key)
         this.active.delete(j.id);this.cancelled.delete(j.id)
         if(j.status==='queued'&&!this.closed){
-          if((this.timeouts.get(j)??0)>=2)this.waiting.push(j)
+          if(this.timeouts.get(j)?.warm===false)this.waiting.push(j)
           else this.waiting.unshift(j)
         }
         this.start()
@@ -1532,11 +1532,14 @@ export class GptBatch {
       if(job.status!=='cancelled'&&!job.retranslate&&e instanceof SourceWait){
         job.retry_at=this.holdSource(key,e)
         if(e.pageTimeout){
-          // Keep the first retry on this tab. A persistently bad page yields
-          // to other chapters while its own delay grows, capped at five minutes.
-          const count=(this.timeouts.get(job)??0)+1
-          this.timeouts.set(job,count)
-          job.retry_at=Math.max(job.retry_at,Date.now()+Math.min(300_000,e.delay*2**Math.min(count-1,5)))
+          // On regaining a shared tab, allow one retry on the same chapter.
+          // Use the exact reader deadline so a second clock read cannot let
+          // the next chapter take the tab first. Keep the cumulative backoff.
+          const prior=this.timeouts.get(job)
+          const count=(prior?.count??0)+1
+          const warm=!prior||!prior.warm&&mac&&this.waiting.some(j=>this.reader(j).key===key)
+          this.timeouts.set(job,{count,warm})
+          if(!warm)job.retry_at=Math.max(job.retry_at,Date.now()+Math.min(300_000,e.delay*2**Math.min(count-1,5)))
         }
         job.status='queued'
         job.error=e.message+'稍後自動繼續。'
