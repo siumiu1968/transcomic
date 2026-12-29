@@ -1,8 +1,8 @@
 /// <reference types="node" />
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { hrefFor, parseRoute, searchParams } from './api'
-import { bookCatalogue, catalogueFilters, catalogueId, chapterCatalogue, defaultSort, titleLink, titleQuery } from './catalogue'
+import { hrefFor, parseRoute, searchParams, sourceImage } from './api'
+import { bookCatalogue, catalogueFilters, catalogueId, catalogues, chapterCatalogue, defaultSort, titleLink, titleQuery } from './catalogue'
 import { seriesStatusLabel } from './workbench'
 
 test('a shared search link keeps the applied filters through a book and back to the same page',t=>{
@@ -66,5 +66,44 @@ test('Atsumaru keeps case-sensitive titles and only its supported filters',()=>{
   assert.equal(titleQuery(url,'atsumaru'),url)
   assert.equal(titleLink(book,'https://example.test/manga/jRidO'),'https://atsu.moe/')
   assert.deepEqual(catalogueFilters('atsumaru',{sort:'views_total:desc',content_rating:'safe',types:'manga'}),{sort:'views_total:desc',content_rating:'safe'})
-  assert.deepEqual(catalogueFilters('atsumaru',{sort:'chapter_updated_at:desc',content_rating:'erotica'}),{})
+  assert.deepEqual(catalogueFilters('atsumaru',{sort:'chapter_updated_at:desc',content_rating:'erotica'}),{content_rating:'erotica'})
+})
+
+test('MangaDot title, chapter and cover links stay on their own registered source',t=>{
+  const book='dot1234567890abcdef1234',read=60_000_000_000_012
+  const title='https://mangadot.net/manga/41',chapter='https://mangadot.net/chapter/3673680'
+  const cover='https://mangadot.net/uploads/4b177e850b17c341b700fee6.webp'
+  const location=new URL('https://example.test/transcomic/?book='+book)
+  Object.defineProperty(globalThis,'location',{configurable:true,value:location})
+  t.after(()=>Reflect.deleteProperty(globalThis,'location'))
+  assert.equal(parseRoute().source,'mangadot')
+  location.search='?read='+read
+  assert.equal(parseRoute().source,'mangadot')
+  assert.equal(defaultSort('mangadot'),'chapter_updated_at:desc')
+  assert.equal(defaultSort('mangadot','sky'),'relevance:desc')
+  assert.equal(titleLink(book,title),title)
+  assert.equal(titleQuery(title,'mangadot'),title)
+  assert.ok(catalogues.mangadot.chapterLink.test(chapter))
+  assert.equal(sourceImage(cover),'/transcomic/api/source-image?url='+encodeURIComponent(cover))
+  const foreign=(link:string)=>link.replace('.net/','.net.example.org/')
+  assert.equal(titleLink(book,foreign(title)),'https://mangadot.net/')
+  assert.equal(catalogues.mangadot.chapterLink.test(foreign(chapter)),false)
+  assert.equal(sourceImage(foreign(cover)),'')
+})
+
+test('switching catalogues preserves explicit rating selections and keeps account defaults out of shared links',t=>{
+  const location=new URL('https://example.test/transcomic/')
+  Object.defineProperty(globalThis,'location',{configurable:true,value:location})
+  t.after(()=>Reflect.deleteProperty(globalThis,'location'))
+  for(const source of ['comix','mangadex','atsumaru','mangadot'] as const){
+    const route={area:'explore' as const,source,q:'sky'}
+    assert.equal(new URLSearchParams(searchParams(route)).has('content_rating'),false)
+    for(const content_rating of ['safe,suggestive','erotica,pornographic','safe,suggestive,erotica,pornographic']){
+      location.href=new URL(hrefFor({...route,filters:{content_rating}}),location).href
+      assert.deepEqual(parseRoute().filters,{content_rating})
+      assert.equal(new URLSearchParams(searchParams(parseRoute())).get('content_rating'),content_rating)
+    }
+  }
+  assert.deepEqual(catalogueFilters('mangadot',{sort:'score:desc',types:'manga',content_rating:'safe,suggestive'}),{sort:'score:desc',content_rating:'safe,suggestive'})
+  assert.deepEqual(catalogueFilters('mangadot',{sort:'year:asc',content_rating:'constructor'}),{})
 })

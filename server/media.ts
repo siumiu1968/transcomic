@@ -110,7 +110,7 @@ export class LibraryMedia {
     } catch { return false }
   }
 
-  async original(chapterId: number, position: number, verify = false) {
+  async original(chapterId: number, position: number, verify = false, repair = true): Promise<Buffer> {
     const page = this.store.getPage(chapterId,position)
     const chapter = this.store.getChapter(chapterId)
     if (!page || !chapter) throw new Error('找不到來源頁面')
@@ -146,6 +146,13 @@ export class LibraryMedia {
       if(saved.changes)return buffer
     }catch(error){failure=error}
     const latest=this.store.getPage(chapterId,position)
+    if (repair && 'forBook' in source) {
+      // Another prefetch may already have replaced this URL during the disk lookup.
+      const replaced = latest && latest.source_url !== page.source_url && source.validPage(chapter, latest)
+      const missing = failure instanceof Error && 'status' in failure && (failure.status === 404 || failure.status === 410)
+      if (replaced || (missing && await source.repairMissingPage(chapter, page)))
+        return this.original(chapterId, position, verify, false)
+    }
     if(latest?.source_url===page.source_url&&latest.original_path!==page.original_path &&
       (!('forBook' in this.source) || this.source.validPage(chapter, latest))){
       const current=cachedOriginalPath(this.root,latest.original_path)

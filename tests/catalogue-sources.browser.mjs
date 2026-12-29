@@ -15,14 +15,17 @@ const dex={...comix,hid:'mdx1234567890abcdef1234',title:'星光',url:original,po
 const chapter={id:80_000_000_000_001,series_hid:dex.hid,number:1,group:'Sora / Moon',source_url:chapterUrl,page_count:1,status:'ready'}
 const atsu={...dex,hid:'ats1234567890abcdef1234',url:'https://atsu.moe/manga/jRidO',poster:{medium:'https://cdn.atsu.moe/static/posters/yZ9yqlvHZc9JCmbH-large.avif'}}
 const atsuChapter={...chapter,id:70_000_000_000_001,series_hid:atsu.hid,source_url:'https://atsu.moe/read/jRidO/NzJ9BDTU',group:'Snow'}
+const dot={...dex,hid:'dot1234567890abcdef1234',url:'https://mangadot.net/manga/41',poster:{medium:'https://mangadot.net/uploads/4b177e850b17c341b700fee6.webp'}}
+const dotChapter={...chapter,id:60_000_000_000_001,series_hid:dot.hid,source_url:'https://mangadot.net/chapter/3673680?source=user',group:'Star'}
+const titles={comix,mangadex:dex,atsumaru:atsu,mangadot:dot}
 const poster=await readFile(new URL('../src/reading.webp',import.meta.url))
 let browser
 before(async()=>{browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})})
 after(async()=>browser?.close())
 
-async function open(t,{width=1360,height=860,android=false,touch=false,query='',library=[]}={}){
+async function open(t,{width=1360,height=860,android=false,touch=false,query='',library=[],admin=true,motion=false}={}){
   const page=await browser.newPage({viewport:{width,height},isMobile:touch,hasTouch:touch,serviceWorkers:'block',
-    reducedMotion:'reduce',colorScheme:android?'dark':'light',userAgent:android?'Mozilla/5.0 (Android) TransComicAndroid/1.0':undefined})
+    reducedMotion:motion?'no-preference':'reduce',colorScheme:android?'dark':'light',userAgent:android?'Mozilla/5.0 (Android) TransComicAndroid/1.0':undefined})
   page.setDefaultTimeout(5000)
   const calls=[],errors=[],account={scope:'reader'}
   const paused=Promise.withResolvers()
@@ -45,17 +48,17 @@ async function open(t,{width=1360,height=860,android=false,touch=false,query='',
     if(request.method()!=='GET')errors.push(request.method()+' '+api)
     if(api==='library')return json({items:library.map(({hid,title,status,poster})=>({hid,title,status,poster_url:poster.medium,chapter_count:1})),marks:[]})
     if(api==='jobs')return json({items:[]})
-    if(api==='translation-status')return json({premium:{allowed:true,automatic:true}})
+    if(api==='translation-status')return admin==='offline'?json({error:'服務暫時無法連線'},503):json({premium:{allowed:admin,automatic:admin}})
     if(api==='source-image')return route.fulfill({body:poster,contentType:'image/webp'})
     if(api==='discover'||api==='search'){
       const q=url.searchParams.get('q'),source=url.searchParams.get('source')
       if(q==='slow'&&!source)await paused.promise
       if(q==='offline')return json({error:'MangaDex 暫時拒絕存取。'},503)
-      const list=q==='empty'?[]:[q==='wrong'?comix:source==='atsumaru'?atsu:source==='mangadex'?dex:comix]
+      const list=q==='empty'?[]:[q==='wrong'?comix:titles[source??'comix']]
       return api==='search'?json({items:list,meta:{page:Number(url.searchParams.get('page')),lastPage:3,total:3}}):
-        json({trending:list,updates:list,newTitles:list,updated:Date.now()})
+        json({trending:list,updates:list,newTitles:list,updated:Date.now(),defaultRatings:admin?'safe,suggestive,erotica,pornographic':'safe,suggestive'})
     }
-    for(const [details,row] of [[dex,chapter],[atsu,atsuChapter]]){
+    for(const [details,row] of [[dex,chapter],[atsu,atsuChapter],[dot,dotChapter]]){
       const series={...details,poster_url:details.poster.medium,chapter_count:1}
       if(api==='books/'+details.hid)return json({book:{series,details,complete:true,refreshed:Date.now(),chapters:[row]}})
       if(api==='chapters/'+row.id+'/pages')return json({chapter:row,series,pages:[{position:1,width:640,height:960,
@@ -103,7 +106,9 @@ test('source selection retains search, discards unsupported filters and keeps bo
   assert.equal(await page.getByRole('option',{name:/最多瀏覽/}).count(),0)
   await page.keyboard.press('Escape')
   await page.getByRole('button',{name:/內容分級/}).click()
-  assert.equal(await page.getByRole('checkbox').count(),2)
+  assert.equal(await page.getByRole('checkbox').count(),4)
+  assert.equal(await page.getByRole('checkbox',{checked:true}).count(),1)
+  assert.equal(await page.getByRole('checkbox',{name:'安全'}).isChecked(),true)
   await page.keyboard.press('Escape')
   await page.getByRole('button',{name:/^篩選/}).click()
   await card(dex).click()
@@ -114,6 +119,10 @@ test('source selection retains search, discards unsupported filters and keeps bo
   await page.locator('.chapter').first().click()
   await page.locator('.reader-header').waitFor()
   assert.match(await page.locator('.reader-title').textContent(),/MangaDex.*Sora \/ Moon/)
+  const detailCalls=calls.filter(url=>url.pathname.endsWith('/books/'+dex.hid))
+  assert.ok(detailCalls.length>=2)
+  assert.ok(detailCalls.every(url=>url.searchParams.get('content_rating')==='safe'))
+  assert.equal(calls.find(url=>url.pathname.endsWith('/chapters/'+chapter.id+'/pages'))?.searchParams.get('content_rating'),'safe')
   await page.getByRole('button',{name:'閱讀設定'}).click()
   assert.equal(await page.getByRole('link',{name:'MangaDex'}).getAttribute('href'),chapterUrl)
   assert.match(await page.getByRole('dialog').textContent(),/Sora \/ Moon/)
@@ -209,9 +218,86 @@ test('same title, different releases: returning to Atsumaru reopens the same res
   assert.equal(new URL(page.url()).searchParams.get('q'),atsu.url)
 })
 
+test('MangaDot opens its own cover, title and reader release from a pasted link',async t=>{
+  const {page,card,choose,calls}=await open(t,{width:390,height:844,touch:true,android:true})
+  await card(comix).waitFor()
+  await choose('MangaDot')
+  await card(dot).locator('img.loaded').waitFor()
+  assert.ok(calls.some(url=>url.searchParams.get('url')===dot.poster.medium))
+  const input=page.getByRole('searchbox',{name:/MangaDot/})
+  await input.fill(dot.url+'?ref=test')
+  await input.press('Enter')
+  await page.locator('.search-results .card').first().waitFor()
+  assert.equal(new URL(page.url()).searchParams.get('q'),dot.url)
+  assert.equal(calls.findLast(url=>url.pathname.endsWith('/search')).searchParams.get('source'),'mangadot')
+  await card(dot).tap()
+  const row=page.locator('.chapter').first()
+  await row.waitFor()
+  assert.equal(await page.locator('.source-link').getAttribute('href'),dot.url)
+  assert.match(await row.textContent(),/Star/)
+  await row.tap()
+  await page.locator('.reader-header').waitFor()
+  assert.equal(new URL(page.url()).searchParams.get('read'),String(dotChapter.id))
+  await page.getByRole('button',{name:'閱讀設定'}).tap()
+  assert.equal(await page.getByRole('link',{name:'MangaDot'}).getAttribute('href'),dotChapter.source_url)
+  assert.doesNotMatch(await page.getByRole('dialog').textContent(),/Chrome|Comix|MangaDex|Atsumaru/)
+})
+
+test('an explicit two-rating selection survives a source change and resets to the verified admin default',async t=>{
+  const {page,card,choose,calls}=await open(t,{width:768,height:1024,touch:true,query:'?source=mangadot'})
+  const selected=async()=>{
+    await page.locator('.filter-toggle').tap()
+    await page.getByRole('button',{name:/內容分級/}).tap()
+    return page.getByRole('checkbox',{checked:true}).allTextContents()
+  }
+  const ratings=['安全','暗示性','情色','色情']
+  await card(dot).waitFor()
+  assert.deepEqual(await selected(),ratings)
+  for(const name of ratings.slice(2))await page.getByRole('checkbox',{name,exact:true}).tap()
+  await page.keyboard.press('Escape')
+  await page.getByRole('button',{name:'套用篩選'}).tap()
+  await page.locator('.search-results .card').first().waitFor()
+  await choose('Atsumaru')
+  await card(atsu).waitFor()
+  const searches=calls.filter(url=>url.pathname.endsWith('/search'))
+  assert.deepEqual(searches.map(url=>url.searchParams.get('content_rating')),['safe,suggestive','safe,suggestive'])
+  assert.deepEqual(await selected(),ratings.slice(0,2))
+  await page.keyboard.press('Escape')
+  await page.getByRole('button',{name:'重設篩選'}).tap()
+  await page.locator('.splash').waitFor()
+  assert.equal(new URL(page.url()).searchParams.has('content_rating'),false)
+  assert.deepEqual(await selected(),ratings)
+  assert.ok(calls.filter(url=>url.pathname.endsWith('/discover')).every(url=>!url.searchParams.has('content_rating')))
+})
+
+test('without verified admin access the first click during entry opens the filter and only two ratings are selected',async t=>{
+  const {page,card}=await open(t,{admin:false,motion:true,query:'?source=mangadot'})
+  await card(dot).waitFor()
+  await page.locator('.filter-toggle').click()
+  await page.getByRole('button',{name:/內容分級/}).click()
+  assert.deepEqual(await page.getByRole('checkbox',{checked:true}).allTextContents(),['安全','暗示性'])
+})
+
+test('a pasted MangaDot link switches by title, and the feed supplies ratings while translation status is offline',async t=>{
+  const {page,card,choose,calls}=await open(t,{admin:'offline',query:'?source=mangadot'})
+  await card(dot).waitFor()
+  await page.locator('.filter-toggle').click()
+  await page.getByRole('button',{name:/內容分級/}).click()
+  assert.equal(await page.getByRole('checkbox',{checked:true}).count(),4)
+  await page.keyboard.press('Escape')
+  await page.locator('.filter-toggle').click()
+  const input=page.getByRole('searchbox',{name:/MangaDot/})
+  await input.fill(dot.url)
+  await input.press('Enter')
+  await page.locator('.search-results .card').first().waitFor()
+  await choose('Atsumaru')
+  await card(atsu).waitFor()
+  assert.equal(calls.findLast(url=>url.pathname.endsWith('/search')).searchParams.get('q'),dot.title)
+})
+
 test('a mixed library credits each edition and returns to the chosen catalogue',async t=>{
-  const {page,card,picker}=await open(t,{query:'?view=library&source=atsumaru',library:[comix,dex,atsu]})
-  for(const [item,name] of [[comix,'Comix'],[dex,'MangaDex'],[atsu,'Atsumaru']]){
+  const {page,card,picker}=await open(t,{query:'?view=library&source=atsumaru',library:[comix,dex,atsu,dot]})
+  for(const [item,name] of [[comix,'Comix'],[dex,'MangaDex'],[atsu,'Atsumaru'],[dot,'MangaDot']]){
     await card(item).waitFor()
     assert.ok((await card(item).locator('.card-meta').textContent()).startsWith(name))
   }

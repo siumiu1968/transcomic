@@ -23,6 +23,8 @@ test('the reader receives the actual upstream cooldown across the private connec
 })
 
 test('private connector rejects arbitrary destinations, mismatched identifiers and unbounded requests',()=>{
+  assert.equal(allowedOperation({op:'discover',filters:{content_rating:'safe,suggestive,erotica,pornographic'}}),true)
+  assert.equal(allowedOperation({op:'discover',filters:{content_rating:'unknown'}}),false)
   assert.equal(allowedOperation({op:'verification',focus:false}),true)
   assert.equal(allowedOperation({op:'verification',focus:'true' as unknown as boolean}),false)
   assert.equal(allowedOperation({...{url:'https://example.org'},op:'verification',focus:true}),false)

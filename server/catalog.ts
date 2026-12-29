@@ -104,14 +104,15 @@ export interface SearchPage {
   meta: { page?: number; lastPage?: number; total?: number; hasNext?: boolean }
 }
 
-export function discoverFrom(queries: Record<string, unknown>): Discover {
+export function discoverFrom(queries: Record<string, unknown>, filters: Filters = {}): Discover {
+  const ratings = ratingsFor(parseFilters(filters))
   const result: Discover = { trending: [], updates: [], newTitles: [] }
   for (const [key, value] of Object.entries(queries)) {
     if (!key.startsWith('["manga",')) continue
     const dest = key.includes('"trending"') ? 'trending' : key.includes('"chapter_updated_at"') ? 'updates' : key.includes('"created_at"') ? 'newTitles' : null
     if (!dest) continue
     const entries = Array.isArray(value) ? value : (value as {items?: unknown})?.items
-    if (entries) result[dest] = parseShelf(entries).slice(0, 36)
+    if (entries) result[dest] = parseShelf(entries,ratings).slice(0, 36)
   }
   if (!Object.values(result).some(items => items.length)) throw new Error('Comix 暫時未能提供熱門作品')
   return result

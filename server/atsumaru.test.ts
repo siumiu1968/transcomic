@@ -103,10 +103,61 @@ test('ratings are checked twice and a pasted URL only matches the exact title', 
   assert.deepEqual((await source.search(titleUrl)).items.map(item => item.url), [titleUrl])
   assert.ok(calls[1].searchParams.get('filter_by')?.includes('id:=[`BcD4e`]'))
   assert.equal((await source.search('https://invalid.example/manga/BcD4e')).items.length, 0)
-  await assert.rejects(source.search('', 1, { content_rating: 'pornographic' }))
+  await assert.rejects(source.search('', 1, { content_rating: 'unknown' }), /篩選/)
   await assert.rejects(source.search('', 1, { sort: 'chapter_updated_at:desc' }))
   await assert.rejects(source.search('', 0))
   assert.equal(calls.length, 2)
+})
+
+test('Atsumaru uses exact MangaBaka ratings, including mixed and single selections, without changing defaults', async t => {
+  const rows = [title, { ...title, id: 'other', mbContentRating: 'Suggestive' },
+    { ...title, id: 'adult', mbContentRating: 'Erotica' },
+    { ...title, id: 'explicit', mbContentRating: 'Pornographic', isAdult: true },
+    { ...title, id: 'wrong', isAdult: true }, { ...title, id: 'unknown', mbContentRating: 'Other' },
+    { ...title, id: 'badflag', isAdult: undefined }, { ...title, id: 'hidden', hidden: true }]
+  const { source, calls } = fixture(t, () => results(rows))
+  const content_rating = 'safe,suggestive,erotica,pornographic'
+  const all = await source.search('Sky', 1, { content_rating })
+  assert.deepEqual(all.items.map(item => item.contentRating), content_rating.split(','))
+  const filter = calls[0].searchParams.get('filter_by')!
+  assert.ok(filter.includes('mbContentRating:=[`Safe`,`Suggestive`,`Erotica`,`Pornographic`]'))
+  assert.ok(!filter.includes('isAdult:=false'))
+  for (const rating of content_rating.split(',')) {
+    const list = await source.search('Sky', 1, { content_rating: rating })
+    assert.deepEqual(list.items.map(item => item.contentRating), [rating])
+    assert.ok(calls.at(-1)?.searchParams.get('filter_by')?.includes('mbContentRating:=[`' + rating[0].toUpperCase() + rating.slice(1) + '`]'))
+  }
+  assert.deepEqual((await source.search('Sky')).items.map(item => item.contentRating), ['safe', 'suggestive'])
+  assert.ok(calls.at(-1)?.searchParams.get('filter_by')?.includes('isAdult:=false'))
+})
+
+test('Atsumaru applies opt-in to pasted URLs, book details and recent feed, rechecking classifications', async t => {
+  const explicit = { ...title, mbContentRating: 'Pornographic', isAdult: true }
+  const other = { ...title, id: 'other' }
+  let changed = false
+  const { source, calls } = fixture(t, url => {
+    if (url.pathname === search) return results([explicit, other])
+    if (url.pathname === '/api/home2/recentlyUpdated') return Response.json({ items: [explicit, other] })
+    if (url.pathname === '/api/manga/page') return Response.json({ mangaPage: { ...detail, ...explicit,
+      mbContentRating: changed ? 'Erotica' : explicit.mbContentRating } })
+  })
+  const only = { content_rating: 'pornographic' }
+  assert.deepEqual((await source.search(titleUrl)).items, [])
+  const hid = (await source.search(titleUrl, 1, only)).items[0].hid
+  await assert.rejects(source.book(hid), /可閱讀範圍/)
+  assert.equal((await source.book(hid, 1, '', only)).chapters.length, 1)
+  assert.equal(calls.filter(url => url.pathname === chapters).length, 1)
+  changed = true
+  await assert.rejects(source.book(hid, 1, '', only), /可閱讀範圍/)
+  assert.equal(calls.filter(url => url.pathname === chapters).length, 1)
+  const shelf = await source.discover(only)
+  for (const items of [shelf.trending, shelf.updates, shelf.newTitles]) assert.deepEqual(items.map(item => item.hid), [hid])
+  const mixed = await source.discover({ content_rating: 'safe,pornographic' })
+  assert.deepEqual(mixed.updates.map(item => item.contentRating), ['safe', 'pornographic'])
+  const standard = await source.discover()
+  for (const items of [standard.trending, standard.updates, standard.newTitles]) assert.deepEqual(items.map(item => item.contentRating), ['safe'])
+  assert.deepEqual(calls.filter(url => url.pathname === '/api/home2/recentlyUpdated')
+    .map(url => url.searchParams.get('adult')), ['1', null, '1', null])
 })
 
 test('discover uses real updates in feed order, with a single bounded rating lookup', async t => {
@@ -219,6 +270,20 @@ test('a changed rating revokes old covers and pages without reassigning the titl
   visible = true
   assert.equal((await source.book(hid)).chapters[0].id, c.id)
   await assert.rejects(source.downloadSource(pageUrl, imageRequest))
+})
+
+test('a narrower lookup cannot revoke another reader’s registered chapters or covers', async t => {
+  const { source, store } = fixture(t)
+  const hid = source.resolveTitle(titleUrl)!
+  const book = await source.book(hid)
+  store.upsertSeries(book.series)
+  store.db.prepare('INSERT INTO book_state(hid,details) VALUES(?,?)').run(hid, JSON.stringify(book.series))
+  const chapter = book.chapters[0]
+  await source.getChapterPages(chapter)
+  await assert.rejects(source.book(hid, 1, '', { content_rating: 'suggestive' }), /可閱讀範圍/)
+  assert.ok(source.acceptsCover(cover))
+  assert.ok(source.validChapter(chapter.url, chapter.id, hid))
+  assert.equal(source.dimensions(pageUrl)?.width, pages[0].width)
 })
 
 test('manifest rejects wrong ownership, dimensions, page order, unexpected lengths and promo barriers', async t => {

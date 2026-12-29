@@ -134,7 +134,7 @@ export class MangaDex implements ComicSource {
   private series(row: Title, ratings: string[]): SourceSeries | undefined {
     const a = row?.attributes
     if (!a || row.type !== 'manga' || !mangaDexUuid.test(row.id) || !Array.isArray(row.relationships) ||
-      !['safe', 'suggestive'].includes(a.contentRating) || !ratings.includes(a.contentRating)) return
+      !ratings.includes(a.contentRating)) return
     const title = clean(labels(a.title)[0], 400)
     if (!title) return
     const hid = this.registerTitle(row.id)
@@ -160,11 +160,12 @@ export class MangaDex implements ComicSource {
     }
   }
 
-  async discover(): Promise<Discover> {
+  async discover(filters: Filters = {}): Promise<Discover> {
+    const { content_rating } = parseFilters(filters)
     const [trending, updates, newTitles] = await Promise.all([
-      this.search('', 1, { sort: 'follows_total:desc' }),
-      this.search('', 1, { sort: 'chapter_updated_at:desc' }),
-      this.search('', 1, { sort: 'created_at:desc' }),
+      this.search('', 1, { sort: 'follows_total:desc', content_rating }),
+      this.search('', 1, { sort: 'chapter_updated_at:desc', content_rating }),
+      this.search('', 1, { sort: 'created_at:desc', content_rating }),
     ])
     return { trending: trending.items, updates: updates.items, newTitles: newTitles.items }
   }
@@ -175,8 +176,9 @@ export class MangaDex implements ComicSource {
     const selected = parseFilters(filters)
     const sort = selected.sort ?? (query.trim() ? 'relevance:desc' : 'chapter_updated_at:desc')
     const ratings = ratingsFor(selected)
-    if (!mangaDexSorts.some(sortName => sortName === sort) || Object.keys(selected).some(k => !['sort', 'content_rating'].includes(k)) ||
-      ratings.some(r => !['safe', 'suggestive'].includes(r))) throw Error('MangaDex 不支援這組篩選條件。')
+    if (!mangaDexSorts.some(sortName => sortName === sort) || Object.keys(selected).some(k => !['sort', 'content_rating'].includes(k))) {
+      throw Error('MangaDex 不支援這組篩選條件。')
+    }
     const [field, order] = sort.split(':')
     const params = includes()
     for (const [key, value] of Object.entries(pagination(page, 28))) params.set(key, value)
@@ -218,7 +220,7 @@ export class MangaDex implements ComicSource {
     }
   }
 
-  async book(hid: string, page = 1, query = ''): Promise<BookPage> {
+  async book(hid: string, page = 1, query = '', filters: Filters = {}): Promise<BookPage> {
     if (!isMangaDexHid(hid) || (query && !numberPattern.test(query))) throw invalid()
     const uuid = this.store.db.prepare('SELECT uuid FROM mdx_titles WHERE hid=?').get(hid)?.uuid
     if (typeof uuid !== 'string' || !mangaDexUuid.test(uuid)) throw Error('找不到 MangaDex 作品，請重新搜尋。')
@@ -227,7 +229,7 @@ export class MangaDex implements ComicSource {
       'order[chapter]': 'desc', 'order[volume]': 'desc', includeEmptyPages: '0', includeFutureUpdates: '0',
       includeFuturePublishAt: '0', includeExternalUrl: '0', includeUnavailable: '0',
     })
-    const ratings = ['safe', 'suggestive']
+    const ratings = ratingsFor(parseFilters(filters))
     for (const rating of ratings) params.append('contentRating[]', rating)
     if (query) params.set('chapter', query)
     const detail = await this.network.json('/manga/' + uuid, includes())

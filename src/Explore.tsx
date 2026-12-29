@@ -1,4 +1,4 @@
-import { filterKey, parseFilters, type Filters } from '../server/filters'
+import { allRatings, filterKey, parseFilters, type Filters } from '../server/filters'
 import { SearchFilters } from './SearchFilters'
 import { GlassSelect } from './GlassSelect'
 import { Component, useEffect, useRef, useState, type RefObject } from 'react'
@@ -56,10 +56,11 @@ class Continue extends Component<ContinueProps,unknown,Anchor|null> {
     </section>
   }
 }
-export function Explore({route,go,library,canVerify}:{route:Route;go:Go;library:Series[];canVerify?:boolean}) {
+export function Explore({route,go,library,isAdmin}:{route:Route;go:Go;library:Series[];isAdmin?:boolean}) {
   const splash=useRef<HTMLElement>(null)
   const {q='',page=1,shelf,source='comix',filters={}} = route
   const catalogue=catalogues[source]
+  const labels=source==='mangadot'?{...shelves,newTitles:'高評分'}:shelves
   const [feed,setFeed] = useState<Feed | undefined>(()=>feeds.get(source))
   const filterParams=filterKey(filters)
   const searching=!!(q||filterParams)
@@ -78,9 +79,9 @@ export function Explore({route,go,library,canVerify}:{route:Route;go:Go;library:
   const open=(hid:string)=>go({...route,book:hid})
   const submit=(text:string,options:Filters=draft)=>{
     const match=source==='comix'&&text.match(/^(?:https?:\/\/)?(?:www\.)?comix\.(?:ws|to|li|st)\/title\/([a-z0-9]{2,24})(?:-|\/|\?|#|$)/i)
-    if (match) { go({area:'explore',book:match[1].toLowerCase()});return }
     try {
       const selected=catalogueFilters(source,parseFilters(options))
+      if (match) { go({area:'explore',book:match[1].toLowerCase(),filters:selected});return }
       if(!text&&!Object.keys(selected).length)selected.sort=defaultSort(source)
       setExpanded(false)
       setInvalid('')
@@ -92,7 +93,11 @@ export function Explore({route,go,library,canVerify}:{route:Route;go:Go;library:
     const next=catalogueId(value)
     if(next===source)return
     writeLocal('catalogue',next)
-    const term=titleQuery(text,next)
+    // Pasted work links belong to a single source. Look up the original
+    // title on the new source without forwarding a foreign link.
+    const id='titleId' in catalogue && catalogue.titleId(text)
+    const hit=id && 'titleId' in catalogue ? results?.items.find(item=>item.url&&catalogue.titleId(item.url)===id) : undefined
+    const term=titleQuery(id ? hit?.originalTitle||hit?.title||'' : text,next)
     go({area:'explore',source:next,q:term,shelf:term?undefined:key,filters:catalogueFilters(next,filters)})
   }
   const reset=()=>{
@@ -180,12 +185,13 @@ export function Explore({route,go,library,canVerify}:{route:Route;go:Go;library:
         </div>
       </section>}
     <Fold open={expanded} className="filter-fold">
-      <SearchFilters source={source} value={draft} labels={results?.labels} change={patch=>{setDraft(prev=>({...prev,...patch}));setInvalid('')}}
+      <SearchFilters source={source} isAdmin={offline?.defaultRatings?offline.defaultRatings===allRatings:isAdmin}
+        value={draft} labels={results?.labels} change={patch=>{setDraft(prev=>({...prev,...patch}));setInvalid('')}}
         keyword={text.trim()} apply={()=>submit(text.trim())} reset={reset} error={invalid}/>
     </Fold>
     {!searching && !key && <Continue marks={resumeMarks(library).filter(m=>bookCatalogue(m.hid)===source).slice(0,3)} splash={splash} origin={route} go={go}/>}
     {offline?.cached && (!error||error instanceof ConnectionError) && <div className="saved-note" role="status"><span>只顯示已儲存的{searching?'搜尋結果':'書目'}{cacheDate(offline.updated)?' · '+cacheDate(offline.updated):''}</span><button disabled={loading} onClick={reload}>{loading?'更新中…':'重新連接'}</button></div>}
-    {!!error && !(offline?.cached&&error instanceof ConnectionError) && (source==='comix'&&canVerify&&errorText(error)===verificationMessage
+    {!!error && !(offline?.cached&&error instanceof ConnectionError) && (source==='comix'&&isAdmin&&errorText(error)===verificationMessage
       ?searching?<VerifyComix retry={reload}>{problem}</VerifyComix>
         :<Message retry={reload}>Comix 首頁暫時無法載入。仍可搜尋作品或閱讀已儲存的章節。</Message>
       :problem)}
@@ -195,8 +201,8 @@ export function Explore({route,go,library,canVerify}:{route:Route;go:Go;library:
     {searching && results && (!results.items.length ? <div className="empty"><Search/><h2>找不到這套漫畫</h2>{filterParams?<button type="button" className="secondary" onClick={reset}>重設篩選</button>:<p>試試原文書名、英文名，或貼上 {catalogue.name} 作品連結。</p>}</div> :
       <><div className="book-grid search-results">{results.items.map((s,i)=><Card key={s.hid} item={s} open={open} eager={i<6}/>)}</div>
       <Pager page={page} last={Math.min(results.meta.lastPage||1,1000)} move={n=>go({...route,page:n})}/></>)}
-    {!searching && feed && (key ? <><h1 className="results-title">{shelves[key]}</h1><div className="book-grid">{feed[key].map(s=><Card key={s.hid} item={s} open={open}/>)}</div></> :
-      sections.filter(k=>feed[k]?.length).map((k,i)=><Shelf key={k} title={shelves[k]} items={feed[k]} first={i===0} open={open} all={()=>go({area:'explore',shelf:k})}/>))}
+    {!searching && feed && (key ? <><h1 className="results-title">{labels[key]}</h1><div className="book-grid">{feed[key].map(s=><Card key={s.hid} item={s} open={open}/>)}</div></> :
+      sections.filter(k=>feed[k]?.length).map((k,i)=><Shelf key={k} title={labels[k]} items={feed[k]} first={i===0} open={open} all={()=>go({area:'explore',shelf:k})}/>))}
     {(!searching&&!key||source!=='comix')&&<footer className="credit">漫畫來源 <a href={catalogue.home} target="_blank" rel="noreferrer">{catalogue.name}</a></footer>}
   </>
 }

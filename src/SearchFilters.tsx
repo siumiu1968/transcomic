@@ -4,7 +4,7 @@ import { api, errorText } from './api'
 import { GlassSelect } from './GlassSelect'
 import { useMenuPosition } from './useMenuPosition'
 import { Segments } from './Shared'
-import { baseRatings, formats, genres, menus, sorts, split, type Filters, type Term, type TermLabels, type TermType } from '../server/filters'
+import { allRatings, baseRatings, formats, genres, menus, sorts, split, type Filters, type Term, type TermLabels, type TermType } from '../server/filters'
 import { catalogues, defaultSort, type Catalogue } from './catalogue'
 
 const categories={...genres,...formats}
@@ -164,16 +164,18 @@ function Range({year,value,change}:Editor&{year?:boolean}){
     {input(to,year?'結束年份':'最多話數',year?'至':'最多')}
   </div></Field>
 }
-export function SearchFilters({value,change,keyword,apply,reset,error,labels,source}:Editor&{
+export function SearchFilters({value,change,keyword,apply,reset,error,labels,source,isAdmin}:Editor&{
   source:Catalogue
+  isAdmin?:boolean
   labels?:TermLabels
   keyword:string;apply:()=>void;reset:()=>void;error:string
 }){
+  const defaultRatings=isAdmin?allRatings:baseRatings
   const multi=(key:keyof typeof menus,title:string)=>{
-    const labels:Record<string,string>=source!=='comix'&&key==='content_rating'?
-      {safe:menus.content_rating.safe,suggestive:menus.content_rating.suggestive}:menus[key]
-    const selected=split(value[key]??(key==='content_rating'?baseRatings:''))
-    return <Menu title={title} value={summary(selected.map(id=>labels[id]))}>
+    const labels:Record<string,string>=menus[key]
+    const selected=split(value[key]??(key==='content_rating'?defaultRatings:''))
+    const all=key==='content_rating'&&selected.length===Object.keys(labels).length
+    return <Menu title={title} value={all?'全部':summary(selected.map(id=>labels[id]))}>
       {Object.entries(labels).map(([id,label])=><Choice label={label} key={id} state={selected.includes(id)}
         disabled={key==='content_rating'&&selected.length===1&&selected[0]===id}
         onClick={()=>change({[key]:toggle(selected,id).join(',')})}/>)}

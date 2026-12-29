@@ -5,7 +5,7 @@ import { checkAccess, imageType, SourcePause, type ComicSource, type Verificatio
 import type { SourcePage, SourceChapter } from './types.js'
 
 type ChapterKey = Pick<SourceChapter,'id'|'url'>
-export type Operation = { op:'verification'; focus:boolean } | { op:'discover' } | { op:'search'; query:string; page:number; filters?:Filters } |
+export type Operation = { op:'verification'; focus:boolean } | { op:'discover'; filters?:Filters } | { op:'search'; query:string; page:number; filters?:Filters } |
   { op:'suggest'; type:TermType; text:string } |
   { op:'book'; hid:string; page:number; query:string } | { op:'pages'; chapter:ChapterKey } |
   { op:'cover'; url:string } | { op:'page'; chapter:string; position:number }
@@ -15,7 +15,7 @@ export function allowedOperation(op: Operation) {
   if (!op || typeof op !== 'object') return false
   switch(op.op){
     case 'verification': return typeof op.focus==='boolean'&&Object.keys(op).length===2
-    case 'discover': return true
+    case 'discover': return op.filters===undefined||validFilters(op.filters)
     case 'suggest': return isTermType(op.type) && validTerm(op.text)
     case 'search': return typeof op.query==='string' && op.query.length<=100 && validNumber(op.page,1000) &&
       (op.filters===undefined||validFilters(op.filters)) && !!(op.query.trim()||filterKey(op.filters))
@@ -57,7 +57,7 @@ export function connectorServer(source:ComicSource) {
         res.writeHead(200,{'Content-Type':imageType(data.contentType),'Content-Length':data.body.length}).end(data.body)
         return
       }
-      const data=op.op==='discover'?await source.discover():op.op==='search'?await source.search(op.query,op.page,op.filters):
+      const data=op.op==='discover'?await source.discover(op.filters):op.op==='search'?await source.search(op.query,op.page,op.filters):
         op.op==='suggest'?await source.suggest(op.type,op.text):
         op.op==='book'?await source.book(op.hid,op.page,op.query):await source.getChapterPages({id:op.chapter.id,url:op.chapter.url})
       res.writeHead(200,{'Content-Type':'application/json'}).end(JSON.stringify(data))
@@ -124,7 +124,7 @@ export class LinkedSource implements ComicSource {
     if(raise)this.nextFocus=Date.now()+2_000
     return this.send<VerificationState>({op:'verification',focus:raise})
   }
-  discover(){return this.catalogue?.discover()??this.send<Discover>({op:'discover'})}
+  discover(filters?:Filters){return this.catalogue?.discover(filters)??this.send<Discover>({op:'discover',filters})}
   search(query:string,page=1,filters?:Filters){return this.catalogue?.search(query,page,filters)??this.send<SearchPage>({op:'search',query,page,filters})}
   suggest(type:TermType,text:string){return this.catalogue?.suggest(type,text)??this.send<Term[]>({op:'suggest',type,text})}
   book(hid:string,page=1,query=''){return this.send<BookPage>({op:'book',hid,page,query},this.catalogue?()=>this.catalogue!.book(hid,page,query):undefined)}
