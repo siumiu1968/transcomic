@@ -6,6 +6,12 @@ import { SourcePause } from './comix.js'
 export class PageProblem extends PremiumInputError {
   constructor(message:string,readonly unavailable=false){super(message)}
 }
+// A provider billing rejection may also use HTTP 429. It needs a budget
+// change, not a timer, and must not trigger another paid language pass.
+export class ProviderQuota extends PremiumInputError {}
+export function quotaRejected(status:number,code:unknown) {
+  return status===402||code==='insufficient_quota'||code==='billing_hard_limit_reached'||code==='credit_balance_exhausted'
+}
 export class RetryLater extends PremiumInputError {
   constructor(message:string,readonly delay=0,readonly shared=false){super(message)}
 }
