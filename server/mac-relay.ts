@@ -224,9 +224,20 @@ export class MacRelay implements ComicSource {
     if(link.jobs.size>=(task.op==='verification'?28:24))throw new Error('Comix 正在載入其他頁面，請稍後再試。')
     return new Promise((resolve,reject)=>{
       const id=randomUUID(),timeout=task.op==='verification'?6000:task.op==='pages'?16_000:remaining
+      const pairedPage=task.op==='page'&&this.pairedReader.getStore()
+      const expires=Date.now()+timeout
       const done=()=>{clearTimeout(timer);link.jobs.delete(id);link.wake?.()}
-      const timer=setTimeout(()=>{done();reject(new PageTimeout())},timeout).unref()
-      link.jobs.set(id,{id,task,expires:Date.now()+timeout,sent:false,
+      const expire=()=>{done();reject(new PageTimeout())}
+      let timer=setTimeout(()=>{
+        // A paired translation may still be uploading a decoded image. Keep
+        // its existing ID for one upload window without extending Chrome's
+        // read TTL, the retry budget, the device lease or any foreground read.
+        const left=expires+24_000-Date.now()
+        if(pairedPage&&link.jobs.get(id)?.sent&&left>0)
+          timer=setTimeout(expire,left).unref()
+        else expire()
+      },timeout).unref()
+      link.jobs.set(id,{id,task,expires,sent:false,
         finish:value=>{done();resolve(value)},fail:error=>{done();reject(error)}})
       link.wake?.()
     })
