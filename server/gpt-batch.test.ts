@@ -1000,6 +1000,76 @@ test('a short middle slice keeps the next tall neighbor for a split line, and du
   assert.deepEqual([...batch.pages(101,store.listPages(101)).keys()],[1])
 })
 
+test('recheck a merged balloon only on a reviewed, unpublished pair and edit just the requested strip',async t=>{
+  for(const guard of ['upper','lower','separate','disagree','merged','unchanged','draft','pending','manual','stale','race','changed','decline']){
+    const {store,batch,model,images,log}=await cutCaption(t)
+    store.upsertPages(101,[1,2].map(n=>({...source(n),width:400,height:800})))
+    const db=store.db
+    const saved=()=>db.prepare('SELECT content FROM gpt_scripts WHERE chapter_id=101 ORDER BY position')
+      .all().map(r=>JSON.parse(String(r.content)) as Lettering)
+    let retry=false
+    const translate:typeof translatePanels=async(pages,_ctx,_key,_request,focus)=>{
+      assert.deepEqual(pages.map(p=>p.position),[1,2])
+      if(retry){
+        assert.equal(focus,true)
+        assert.equal(pages[0].seams?.[0],pages[1].seams?.[0])
+        assert.ok(!pages[0].seams?.[0].clean&&pages[0].seams?.[0].owner===2)
+      }
+      log.reads++
+      const split=retry&&guard!=='merged'
+      const lines=guard==='separate'?['上緣・請把書還給我！','下方・這是我的書。']:
+        [!split?'上緣・拜託……請把書還給我！':guard==='unchanged'?'頂部・拜託，請把書還給我。':'上緣・請把書還給我！']
+      return {...usage,pages:[
+        {position:1,kind:split?'letter':'art',lines:split?['上方・拜託……']:[],effects:[],nextCut:'continuation'},
+        {position:2,kind:'letter',lines,effects:[],previousCut:'owner'},
+      ]}
+    }
+    const proof:typeof proofread=async(pages,rows)=>{
+      assert.deepEqual(pages.map(p=>p.position),[1,2])
+      log.proof++
+      if(retry&&guard==='race')db.prepare("INSERT INTO gpt_pages VALUES(101,2,?,'','[]','new')").run(identity(store.listPages(101)[1]))
+      if(retry&&guard==='changed')db.exec("UPDATE gpt_scripts SET content=json_set(content,'$.lines[0]','上緣・另一版本！') WHERE position=2")
+      return {...usage,pages:rows.map(r=>retry&&guard==='disagree'&&r.position===2?{...r,kind:'unclear' as const}:r)}
+    }
+    Object.assign(model,{translate,proofread:proof})
+    model.review=async pages=>({...usage,pages:pages.map(p=>({position:p.position,problem:'覆核分開的對白。'}))})
+    const target=guard==='lower'||guard==='separate'?2:1
+    model.edit=async(sheet,image)=>{
+      log.edits++
+      if(retry){
+        assert.equal((sheet as unknown as {rects:unknown[]}).rects.length,1)
+        assert.match(sheet.prompt,target===1?/拜託/:/請把書還給我/)
+        assert.doesNotMatch(sheet.prompt,target===1?/請把書還給我/:/拜託/)
+        if(guard==='decline')throw new ImageContentDeclined()
+      }
+      return {...usage,image}
+    }
+    const [job]=batch.enqueue([101]).jobs
+    await batch.idle()
+    assert.equal(job.status,'review')
+    const before=saved()
+    assert.deepEqual(before.map(p=>p.lines),[[],guard==='separate'?['上緣・請把書還給我！','下方・這是我的書。']:['上緣・拜託……請把書還給我！']])
+    if(guard==='pending')db.prepare('INSERT INTO gpt_pending VALUES(?,2)').run(job.id)
+    if(guard==='draft')db.prepare("INSERT INTO gpt_drafts(chapter_id,position,source,job_id) VALUES(101,2,'old',?)").run(job.id)
+    if(guard==='manual')images.pageUrls=()=>new Map([[2,'/manual']])
+    if(guard==='stale')db.exec("UPDATE gpt_problems SET reason='服務中斷' WHERE position=2")
+    retry=true
+    batch.retryPage(job.id,target)
+    await batch.idle()
+    if(guard==='decline'){
+      batch.retryPage(job.id,target)
+      await batch.idle()
+    }
+    const checked=!['draft','pending','manual','stale','separate'].includes(guard)
+    const rendered=['upper','lower','decline','separate'].includes(guard)
+    assert.deepEqual([log.reads,log.proof,log.edits],[checked?2:1,checked?2:1,rendered?2:1],guard)
+    if(rendered&&checked)assert.deepEqual(saved().map(p=>p.lines),[['上方・拜託……'],['上緣・請把書還給我！']],guard)
+    else if(guard==='changed')assert.deepEqual(saved().map(p=>p.lines),[[],['上緣・另一版本！']])
+    else assert.deepEqual(saved(),before,guard)
+    assert.equal(db.prepare('SELECT count(*) n FROM gpt_pages').get()?.n,guard==='race'?1:0,guard)
+  }
+})
+
 for(const decline of [false,true])test(decline?'a declined continuation cannot be retried on stale visual feedback':
   'one residual fragment holds back both outputs until the exact failed strip passes on retry',async t=>{
   const {store,batch,model,log,dir,sourcePages,config,images}=await cutCaption(t)
