@@ -25,6 +25,15 @@ const invalid=()=>new Error('Comix 頁面未能完整讀取，請在 Mac 確認�
 const positive=(v:unknown,max:number):v is number=>Number.isSafeInteger(v)&&Number(v)>0&&Number(v)<=max
 const devicePattern=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
 
+export function macReadTtl(remaining:number,paired:boolean,batchSlot?:number){
+  const available=Math.max(0,remaining-800)
+  if(batchSlot===undefined)return available
+  // The first page captures one MHTML archive for its neighbours too. Give
+  // paired reads time for a larger chapter, never borrowing upload time.
+  const cap=paired?12_000+2_500*(batchSlot-1):5_500+3_500*(batchSlot-1)
+  return Math.min(available,cap)
+}
+
 export function searchResult(value:unknown,n:number,filters:Filters):SearchPage{
   const {items,meta,selectedRatings}=(value??{}) as SearchPage&{selectedRatings?:string[]}
   const selected=ratingsFor(filters)
@@ -165,9 +174,9 @@ export class MacRelay implements ComicSource {
       const inFlight=[...link.jobs.values()].filter(j=>j.sent).length
       const now=Date.now()
       const timing=(j:Work,slot:number)=>({
-        ttl:Math.max(0,Math.min(j.expires-now-800,batch&&j.task.op==='page'?5_500+3_500*(slot-1):Infinity)),
-        // Relative to dispatch, including local capture time. Never grant
-        // the worker more read time or give foreground reads upload grace.
+        ttl:macReadTtl(j.expires-now,j.uploadUntil!==undefined,batch&&j.task.op==='page'?slot:undefined),
+        // Relative to dispatch, including local capture time. Only paired
+        // page jobs get a separate upload window.
         uploadTtl:j.uploadUntil===undefined?undefined:Math.max(0,j.uploadUntil-now-800),
       })
       if(task.op==='page'&&batch){

@@ -4,6 +4,7 @@ import { setImmediate } from 'node:timers/promises'
 import test, { type TestContext } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { checkTarget, extractPages, sameTarget } from './chrome/archive.js'
+import { macReadTtl } from './mac-relay.js'
 
 const script=readFileSync(new URL('../mac/extension/worker.js',import.meta.url),'utf8').replace(/^import .*$/m,'')
 const chapter=(n:number)=>'/title/ab-test/'+n+'-chapter-1'
@@ -21,7 +22,7 @@ function harness(t:TestContext){
     tabs:{get:async()=>({...tab}),update:async(_id:number,change:{url?:string})=>{
       if(change.url)tab.url=change.url
       return tab
-    },sendMessage:async():Promise<unknown>=>({data:{image:'YQ=='}})},
+    },sendMessage:async(_id:number,_message:{task:{position:number}}):Promise<unknown>=>({data:{image:'YQ=='}})},
     pageCapture:{saveAsMHTML:(_options:object,_callback:(file:Blob)=>void)=>{}},
   }
   runInNewContext(script,{chrome,checkTarget,sameTarget,extractPages,Date,setTimeout,clearTimeout})
@@ -149,4 +150,35 @@ test('a healthy Mac burst reads adjacent pages once and replies to each job once
   assert.equal(reads,4)
   assert.equal(h.windows(),1)
   assert.deepEqual(h.replies,[2,3,4,1].map(id=>[String(id),{image:'YQ=='}]))
+})
+
+test('a slow shared snapshot returns all paired pages within the original read deadline',async t=>{
+  const h=harness(t)
+  const pages=[48,49,50]
+  const src=(n:number)=>'https://example.invalid/page/'+n
+  const image=(n:number)=>Buffer.from(String(n)).toString('base64')
+  const archive=['Content-Type: multipart/related; boundary="test"','',...pages.flatMap(n=>[
+    '--test','Content-Type: image/webp','Content-Transfer-Encoding: base64','Content-Location: '+src(n),'',image(n),
+  ]),'--test--'].join('\r\n')
+  let captures=0
+  h.chrome.tabs.sendMessage=async(_id,{task})=>({data:{src:src(task.position)}})
+  h.chrome.pageCapture.saveAsMHTML=(_options,callback)=>{
+    captures++
+    setTimeout(()=>callback(new Blob([archive])),10_500)
+  }
+  pages.forEach((n,i)=>h.page(n,101,macReadTtl(21_000,true,i+1)))
+  await setImmediate()
+  await h.tick(5500)
+  assert.deepEqual(h.replies,[])
+  await h.tick(5000)
+  assert.equal(captures,1)
+  assert.deepEqual(h.replies,[49,50,48].map(n=>[String(n),{image:image(n)}]))
+})
+
+test('paired capture remains bounded by the original queue and retry deadlines',()=>{
+  assert.deepEqual([1,2,3,4].map(slot=>macReadTtl(21_000,false,slot)),[5500,9000,12500,16000])
+  assert.deepEqual([1,2,3,4].map(slot=>macReadTtl(21_000,true,slot)),[12000,14500,17000,19500])
+  assert.equal(macReadTtl(21_000,true),20_200)
+  assert.equal(macReadTtl(4_000,true,4),3200)
+  assert.equal(macReadTtl(750,true,1),0)
 })
