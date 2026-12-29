@@ -3,11 +3,11 @@ import { balloons, sideRoom } from './balloons.js'
 import { inputImage } from './gpt-story.js'
 import type { DirectPage } from './gpt-direct.js'
 
-export type Seam={upper:number;lower:number;image:Buffer;owner?:number;aligned?:boolean;fixed?:boolean;room?:{x:number;width:number};cut?:number[];clean?:boolean;inverse?:boolean;repeated?:boolean}
+export type Seam={upper:number;lower:number;image:Buffer;owner?:number;aligned?:boolean;fixed?:boolean;room?:{x:number;width:number};cut?:number[];clean?:boolean;inverse?:boolean;repeated?:boolean;reviewOnly?:boolean}
 export const seamInstructions='joinedEdge identifies a possible cut between strips. Any accompanying close-up is context only, never another page. When aligned=true, all original lettering is already on owner within its original balloon. Leave its opposite empty half blank. When fixed=true, a neighboring translation is protected. Never transfer dialogue to or from that strip. Use the close-up to read clipped words and mark unclear if placement cannot be resolved. Otherwise translate a split balloon once on owner, or the strip with more lettering (upper on ties). Do not combine separate balloons. Ignore decorative sounds.'
 export function addSeams(content:Record<string,unknown>[],pages:DirectPage[]){
-  for(const {image,upper,lower,owner,aligned,fixed,cut,clean,inverse,repeated} of new Set(pages.flatMap(p=>p.seams??[]))){
-    content.push({type:'input_text',text:JSON.stringify({joinedEdge:{upper,lower,owner,aligned,fixed,cut:!!cut&&!aligned||undefined,clean,inverse,repeated}})})
+  for(const {image,upper,lower,owner,aligned,fixed,cut,clean,inverse,repeated,reviewOnly} of new Set(pages.flatMap(p=>p.seams??[]))){
+    content.push({type:'input_text',text:JSON.stringify({joinedEdge:{upper,lower,owner,aligned,fixed,cut:!!cut&&!aligned||undefined,clean,inverse,repeated,reviewOnly}})})
     // No extra vision tokens when all the source letters are already on the
     // owner strip. Send a single reference only for an unresolved cut.
     if(!aligned)content.push(inputImage(image))
@@ -144,21 +144,23 @@ function edgeText(data:Buffer,w:number,cut:number){
   return false
 }
 
-export async function inspectSeam(a:DirectPage,b:DirectPage){
+export async function inspectSeam(a:DirectPage,b:DirectPage,reviewPrevious=false){
   const w=a.width
   if(a.position+1!==b.position||a.width!==b.width||a.blank||b.blank||w<240||w>2400||
      Math.max(a.height,b.height)<=w*1.65||Math.min(a.height,b.height)<w*.31)return
   const depth=Math.min(Math.floor(w*.82),Math.floor(a.height/2),Math.floor(b.height/2),Math.floor(2_000_000/w))
   const data=Buffer.concat(await Promise.all([strip(a,depth,true),strip(b,depth,false)]))
   const light=inverseStrokes(data,w,depth)
-  if(!light.length&&!edgeText(data,w,depth))return
+  const likely=light.length||edgeText(data,w,depth)
+  if(!likely&&!reviewPrevious)return
   const found=light.length?[]:balloons(data,w,depth*2)
   // The paper may be shared through a narrow neck. Only the paragraph
   // actually spanning the cut may move, within its own verified clear room.
   const targets=found.filter(({ink})=>ink.y+2<depth&&ink.y+ink.height-2>depth)
   const target=targets.length===1?targets[0]:undefined
   const cut=light.length?[]:letteringStrokes(data,w,depth,false)
-  if(!light.length&&!target&&cut.length<4)return
+  const reviewOnly=!likely||!light.length&&!target&&cut.length<4
+  if(reviewOnly&&!reviewPrevious)return
   // The narrow gaps in a regular row of bright dots or ornaments can also
   // resemble dark ink. Ignore exact repeats outside a confirmed balloon.
   if(!light.length&&!target&&cut.length>=6&&cut.every((x,i)=>!i||x-cut[i-1]===cut[1]-cut[0]))return
@@ -171,6 +173,7 @@ export async function inspectSeam(a:DirectPage,b:DirectPage){
   const image=await sharp(data,raw(w,depth*2)).extract({left,top:depth-band,width:right-left,height:band*2})
     .resize({width:800,withoutEnlargement:true}).jpeg({quality:94}).toBuffer()
   const ref:Seam={upper:a.position,lower:b.position,image}
+  if(reviewOnly)return {ref:{...ref,reviewOnly:true},data,depth,target:undefined}
   if(light.length){ref.cut=light;ref.inverse=true}
   else if(cut.length>=4)ref.cut=cut
   if(target)ref.owner=sideRoom(target,depth).y<depth?a.position:b.position
