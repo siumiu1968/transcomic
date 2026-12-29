@@ -2020,3 +2020,122 @@ test('an empty balloon next to a translated one keeps its original, but an unrea
   assert.equal(read,1);assert.equal(log.edits,1);assert.equal(log.proof,1)
   assert.ok(record);assert.equal(record.url,undefined);assert.deepEqual(record.notes,[])
 })
+
+test('a retry removes a whole source line already translated on the published side, never redoing that side',async t=>{
+  for(const guard of ['ok','unverified','no-proof','changed','unchanged','failed-review']){
+    const {store,dir,batch,sourcePages,model,images,config}=await setup(t)
+    const svg=Buffer.from(`<svg width="400" height="1600"><rect width="400" height="1600" fill="white"/>
+      <circle cx="40" cy="200" r="34"/><circle cx="40" cy="1200" r="34"/>
+      <ellipse cx="200" cy="840" rx="117" ry="115" fill="#fff0ef" stroke="pink"/>
+      <text x="155" y="793" font-size="20" fill="#e88eaf">I CAN'T</text>
+      <text x="110" y="824" font-size="20" fill="#e88eaf">LEAVE YOU HERE.</text></svg>`)
+    const originals=await Promise.all([0,1].map(i=>sharp(svg).extract({left:0,top:800*i,width:400,height:800}).png().toBuffer()))
+    store.upsertPages(101,originals.map((_,i)=>({...source(i+1),width:400,height:800})))
+    store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+    for(const [i,image] of originals.entries()){
+      writeFileSync(path.join(dir,i+'.png'),image)
+      store.updatePage(101,i+1,{original_path:i+'.png'})
+    }
+    const reads:number[]=[],edits:number[]=[],checks:number[]=[]
+    sourcePages.original=async(_,n)=>originals[n-1]
+    let retry=false,bad=false
+    const translate:typeof translatePanels=async pages=>{
+      reads.push(...pages.map(p=>p.position))
+      return {...usage,pages:pages.map((p):Lettering=>p.position===2?
+        {position:2,kind:'letter',lines:['上方・我不能把你留在這裡。'],effects:[]}:
+        {position:1,kind:retry?'art':'unclear',lines:[],effects:[],nextCut:retry?(guard==='unverified'?'unreadable':'continuation'):undefined})}
+    }
+    const proof:typeof proofread=async (pages,rows)=>{
+      if(retry){
+        assert.deepEqual(pages.map(p=>p.position),[1])
+        assert.ok(pages[0].seams?.some(s=>s.published?.image.length&&s.published.lines.includes('上方・我不能把你留在這裡。')))
+        checks.push(1)
+      }
+      return {...usage,pages:rows.map(r=>retry&&guard==='no-proof'?{...r,kind:'unclear' as const}:r)}
+    }
+    Object.assign(model,{translate,proofread:proof})
+    model.edit=async(sheet,image)=>{
+      const {rects}=sheet as typeof sheet&{rects:{left:number;top:number}[]}
+      assert.equal(rects.length,1)
+      edits.push(retry?1:2)
+      if(retry){
+        assert.match(sheet.prompt,/whole source line/)
+        assert.doesNotMatch(sheet.prompt,/我不能把你/)
+        if(guard==='unchanged')return {...usage,image}
+      }
+      const stamp=Buffer.from(`<svg width="200" height="38"><rect width="200" height="38" fill="#fff0ef"/>
+        ${retry?'':'<text x="14" y="23" font-size="14">我不能把你留在這裡。</text>'}</svg>`)
+      return {...usage,image:await sharp(image).composite([{left:rects[0].left+100,top:rects[0].top+(retry?762:0),input:stamp}]).png().toBuffer()}
+    }
+    model.review=async pages=>{
+      if(retry){
+        assert.deepEqual(pages.map(p=>p.position),[1])
+        assert.ok(pages[0].seams?.some(s=>s.clean&&s.owner===2&&s.published))
+        bad=guard==='failed-review'
+      }
+      return {...usage,pages:pages.map(p=>({position:p.position,problem:bad?'仍然有原文。':''}))}
+    }
+    const [job]=batch.enqueue([101]).jobs
+    await batch.idle()
+    const records=()=>store.db.prepare('SELECT g.*,s.content FROM gpt_pages g JOIN gpt_scripts s USING(chapter_id,position) WHERE g.chapter_id=101 AND g.position=2').get()
+    const saved=records()!
+    assert.ok(saved?.file)
+    const file=path.join(dir,String(saved.file)),before=readFileSync(file)
+    assert.equal(job.status,'review')
+    retry=true;reads.length=0
+    batch.retryPage(job.id,1)
+    await batch.idle()
+    assert.deepEqual(reads,[1])
+    assert.deepEqual(records(),saved)
+    assert.ok(readFileSync(file).equals(before))
+    assert.deepEqual(edits,['unverified','no-proof'].includes(guard)?[2]:[2,1])
+    if(guard!=='unverified')assert.deepEqual(checks,[1])
+    assert.equal(batch.pages(101,store.listPages(101)).size,['ok','changed'].includes(guard)?2:1)
+    if(guard==='changed'){
+      store.db.prepare('DELETE FROM gpt_pages WHERE chapter_id=101 AND position=2').run()
+      assert.equal(batch.pages(101,store.listPages(101)).size,0)
+    }
+    if(guard==='failed-review'){
+      await batch.stop()
+      const resumed=new GptBatch(store,dir,sourcePages,images,config,model)
+      t.after(()=>resumed.stop())
+      rmSync(file)
+      resumed.retryPage(job.id,1)
+      await resumed.idle()
+      assert.deepEqual(edits,[2,1])
+      assert.equal(resumed.pages(101,store.listPages(101)).size,0)
+    }
+  }
+})
+
+test('published lettering is evidence only for the missing page in all three vision checks',async()=>{
+  const image=await sharp({create:{width:380,height:770,channels:3,background:'white'}}).jpeg().toBuffer()
+  const crop=await sharp(image).extract({left:0,top:0,width:380,height:190}).jpeg().toBuffer()
+  const published={image:crop,version:'previous-version',lines:['下方・我不能把你留在這裡。']}
+  const page:DirectPage={image,width:380,height:770,position:4,blank:false,seams:[
+    {image:crop,upper:3,lower:4,fixed:true,reviewOnly:true,owner:3,published},
+  ]}
+  const context={number:1,terms:[],story}
+  const seen:string[]=[]
+  const send:typeof fetch=async(_,init)=>{
+    const {input,instructions,text:{format:{name,schema}}}=JSON.parse(String(init?.body))
+    seen.push(name)
+    assert.deepEqual(schema.properties.pages.items.properties.position.enum,[4])
+    assert.match(instructions,/publishedEdge/)
+    const i=input[0].content.findIndex((c:{text?:string})=>c.text?.includes('publishedEdge'))
+    assert.ok(i>=0)
+    assert.match(input[0].content[i].text,/我不能把你留在這裡/)
+    assert.ok(input[0].content[i+1].image_url.endsWith(crop.toString('base64')))
+    assert.doesNotMatch(JSON.stringify(input),/previous-version/)
+    if(name==='lettering')assert.ok(schema.properties.pages.items.properties.previousCut.enum.includes('continuation'))
+    const fields=name==='lettering'?{kind:'art',lines:[],effects:[],decisions:[],previousCut:'continuation',nextCut:'none',seam:'none'}:
+      name==='verify_translation'?{complete:true,changes:[]}:{problem:'',kind:'pass',line:0,bounds:[]}
+    return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify({pages:[{position:4,...fields}]})}]}]})
+  }
+  const draft=await translatePanels([page],context,settings.key,send,true)
+  const proof=await proofread([page],draft.pages,context,settings.key,send)
+  assert.equal(proof.pages[0].previousCut,'continuation')
+  page.seams![0].clean=true
+  await reviewSpread([page],[image],context,settings.key,send,[[]])
+  assert.deepEqual(seen,['lettering','verify_translation','review_spread'])
+})

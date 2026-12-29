@@ -3,14 +3,17 @@ import { balloons, sideRoom } from './balloons.js'
 import { inputImage } from './gpt-story.js'
 import type { DirectPage } from './gpt-direct.js'
 
-export type Seam={upper:number;lower:number;image:Buffer;owner?:number;aligned?:boolean;fixed?:boolean;room?:{x:number;width:number};cut?:number[];clean?:boolean;inverse?:boolean;repeated?:boolean;reviewOnly?:boolean}
+export type Seam={upper:number;lower:number;image:Buffer;owner?:number;aligned?:boolean;fixed?:boolean;room?:{x:number;width:number};cut?:number[];clean?:boolean;inverse?:boolean;repeated?:boolean;reviewOnly?:boolean;published?:{version:string;lines:string[];image:Buffer}}
 export const seamInstructions='joinedEdge identifies a possible cut between strips. Any accompanying close-up is context only, never another page. When aligned=true, all original lettering is already on owner within its original balloon. Leave its opposite empty half blank. When fixed=true, a neighboring translation is protected. Never transfer dialogue to or from that strip. Use the close-up to read clipped words and mark unclear if placement cannot be resolved. Otherwise translate a split balloon once on owner, or the strip with more lettering (upper on ties). Do not combine separate balloons. Ignore decorative sounds.'
+export const publishedRule='A publishedEdge is read-only evidence: the following crop is the existing Chinese version of the neighbor on that side. Compare the joined original to this published lettering in the same balloon, including any complete words or whole rows near the cut. Never copy that translation or edit its page. A continuation is valid only if that visible translation already covers the entire sentence, including its speaker and negation. Different balloons are separate. If unsure, report incomplete.'
 export function addSeams(content:Record<string,unknown>[],pages:DirectPage[]){
-  for(const {image,upper,lower,owner,aligned,fixed,cut,clean,inverse,repeated,reviewOnly} of new Set(pages.flatMap(p=>p.seams??[]))){
+  for(const {image,upper,lower,owner,aligned,fixed,cut,clean,inverse,repeated,reviewOnly,published} of new Set(pages.flatMap(p=>p.seams??[]))){
     content.push({type:'input_text',text:JSON.stringify({joinedEdge:{upper,lower,owner,aligned,fixed,cut:!!cut&&!aligned||undefined,clean,inverse,repeated,reviewOnly}})})
     // No extra vision tokens when all the source letters are already on the
     // owner strip. Send a single reference only for an unresolved cut.
     if(!aligned)content.push(inputImage(image))
+    if(published)content.push({type:'input_text',text:JSON.stringify({publishedEdge:owner,checkedLines:published.lines})},
+      inputImage(published.image))
   }
 }
 

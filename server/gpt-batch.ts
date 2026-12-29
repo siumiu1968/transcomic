@@ -58,7 +58,7 @@ function notes(row:Lettering):InlineNote[]{
 function alignedWith(p:DirectPage,sources:Map<number,string>){
   return (p.seams??[]).flatMap(s=>{
     const other=s.upper===p.position?s.lower:s.upper
-    return (s.aligned||s.clean)&&s.owner?[{other,source:sources.get(other)!,owner:s.owner,clean:s.clean}]:[]
+    return (s.aligned||s.clean)&&s.owner?[{other,source:sources.get(other)!,owner:s.owner,clean:s.clean,publishedVersion:s.published?.version}]:[]
   })
 }
 // A split line that could not be moved on the original must be handled
@@ -66,6 +66,20 @@ function alignedWith(p:DirectPage,sources:Map<number,string>){
 // the raw half of a word. Both script decisions come from one vision call.
 function verifyCuts(pages:DirectPage[],rows:Lettering[],sources:Map<number,string>){
   for(const edge of new Set(pages.flatMap(p=>p.seams??[]))){
+    const published=edge.published
+    if(published&&edge.fixed&&edge.owner){
+      // Only the missing strip is in this batch. The protected side was
+      // supplied to both translation and proofreading as a read-only crop.
+      const upper=edge.owner===edge.lower
+      const row=rows.find(r=>r.position===(upper?edge.upper:edge.lower))
+      if(!row)continue
+      const role=upper?row.nextCut:row.previousCut
+      const repeated=row.lines.some(line=>published.lines.some(s=>s.split('・')[1]===line.split('・')[1]))
+      if(repeated)row.kind='unclear'
+      else if(role==='continuation'&&row.kind!=='unclear')edge.clean=true
+      else if(role!=='decoration'&&(role!=='none'||edge.cut))row.kind='unclear'
+      continue
+    }
     if(!edge.cut&&!edge.reviewOnly||edge.aligned||edge.clean)continue
     const a=rows.find(r=>r.position===edge.upper),b=rows.find(r=>r.position===edge.lower)
     const x=a?.nextCut,y=b?.previousCut
@@ -283,7 +297,8 @@ export class GptBatch {
     const linked=[...records.values()].flatMap(r=>r.aligned?
       (JSON.parse(r.aligned) as NonNullable<Lettering['aligned']>).map(edge=>({n:r.position,...edge})):[])
       .sort((a,b)=>a.n-b.n)
-    for(const {n,other,source} of linked)if(records.get(other)?.source!==source)waiting.add(n)
+    for(const {n,other,source,publishedVersion} of linked)if(records.get(other)?.source!==source||
+      publishedVersion&&records.get(other)?.job_id!==publishedVersion)waiting.add(n)
     // A strip can participate in two seams. Propagate the wait along it.
     for(const edges of [linked,linked.toReversed()])for(const {n,other} of edges)if(waiting.has(n))waiting.add(other)
     for(const position of waiting)records.delete(position)
@@ -785,6 +800,28 @@ export class GptBatch {
     return edges
   }
 
+  // A whole line can sit just above a cut with no split glyphs. A cached
+  // original alone cannot prove the opposite translation covers that line.
+  private async publishedEdge(neighbor:DirectPage,saved:Saved,above:boolean){
+    if(!saved.file||saved.aligned)return
+    const data=this.store.db.prepare('SELECT content FROM gpt_scripts WHERE chapter_id=? AND position=? AND source=?')
+      .get(saved.chapter_id,neighbor.position,saved.source)
+    if(!data)return
+    const row=JSON.parse(String(data.content)) as Lettering
+    if(row.kind!=='letter'||row.position!==neighbor.position||!Array.isArray(row.lines)||row.lines.some(hasDialect))return
+    const lines=row.lines.filter(s=>(above?/下|底/u:/上|頂/u).test(s.split('・')[0]))
+    if(!lines.length)return
+    try{
+      const page=sharp(path.join(this.root,saved.file),{limitInputPixels:40_000_000}).rotate()
+      const {width,height}=(await page.metadata()).autoOrient
+      if(width!==neighbor.width||height!==neighbor.height)return
+      const h=Math.min(Math.ceil(height*.36),480)
+      const image=await page.extract({left:0,top:above?height-h:0,width,height:h})
+        .resize({width:780,withoutEnlargement:true}).jpeg({quality:92}).toBuffer()
+      return {image,lines,version:saved.job_id}
+    }catch{return}
+  }
+
   async correctionContext(chapterId:number,position:number){
     const chapter=this.store.getChapter(chapterId)!
     const hid=chapter.series_hid
@@ -826,7 +863,8 @@ export class GptBatch {
       const reading=edges?.length?{...context,edges}:context
       const draft=await this.call(job,job.dialogue_model,key=>this.model.translate(missing,reading,key,fetch,!!edges?.length))
       const written=draft.pages.filter(row=>row.kind==='letter'&&row.lines.length||
-        row.previousCut==='continuation'||row.nextCut==='continuation')
+        row.previousCut==='continuation'||row.nextCut==='continuation'||
+        row.kind==='art'&&missing.some(p=>p.position===row.position&&p.seams?.some(s=>s.published)))
       const verified=written.length?await this.call(job,job.dialogue_model,key=>this.model.proofread(
         missing.filter(p=>written.some(r=>r.position===p.position)),written,reading,key)):undefined
       const save=this.store.db.prepare('INSERT OR REPLACE INTO gpt_scripts(chapter_id,position,source,content) VALUES (?,?,?,?)')
@@ -890,6 +928,7 @@ export class GptBatch {
       for(const [i,p] of panels.entries())for(const edge of p.seams??[])if(edge.clean){
         const side=edge.upper===p.position?'bottom':'top'
         sheet.prompt+='\nStrip '+(i+1)+', '+side+' edge: remove all clipped source lettering, preserving the background. '+
+          (edge.published?'Erase the whole source line in the adjoining balloon, even when its letters are intact. Do not write anything in its place. ':'')+
           (edge.inverse?'Remove the white letters and their glow. Preserve the underlying art and contrast. Never add a white patch. ':'')+
           (edge.owner===p.position?'Set its complete approved sentence inside the source text area clear of the cut.':
             'The other strip holds the whole sentence. Restore only the background under this fragment. Keep unrelated lettering as scripted.')
@@ -1050,6 +1089,10 @@ export class GptBatch {
     if(detection.position!==p.position)throw new PageProblem('校對頁碼不符。')
     const clipped=await clippedDialogue(p,edited)
     const retained=!detection.problem.trim()&&!clipped&&row.lines.length&&await retainedDialogue(p,edited,notes(row).slice(0,row.lines.length))
+    if(!detection.problem.trim()&&p.seams?.some(s=>s.clean&&s.published)){
+      const pixels=(v:Buffer)=>sharp(v).rotate().flatten({background:'#fff'}).removeAlpha().toColourspace('srgb').raw().toBuffer()
+      if((await pixels(p.image)).equals(await pixels(edited)))detection={position:p.position,kind:'lettering',problem:'跨圖原文未清除。'}
+    }
     if((clipped||retained)&&!detection.problem.trim())detection={position:p.position,kind:'lettering',
       problem:retained?'原氣泡內仍保留原文。':'原氣泡內的文字被圖像邊界截斷。'}
     let issue=detection.problem.trim().slice(0,350)
@@ -1326,7 +1369,7 @@ export class GptBatch {
           }
           for(const expected of locked.get(p.position)??[]){
             if(!alignedWith(p,c.sources).some(s=>s.other===expected.other&&s.source===expected.source&&
-              s.owner===expected.owner&&!!s.clean===!!expected.clean)){
+              s.owner===expected.owner&&!!s.clean===!!expected.clean&&s.publishedVersion===expected.publishedVersion)){
               this.flag(c,p.position,'跨頁來源或相鄰譯圖已變更，已保留譯稿。')
               return false
             }
@@ -1419,11 +1462,24 @@ export class GptBatch {
               // An older detector could record an illustration boundary as a
               // cut. Recheck only an explicitly retried, unedited cached pair.
               const reviewPrevious=upper===last&&lower===p&&recoveredPair.has(upper.position)&&recoveredPair.has(lower.position)
-              const seam=await inspectSeam(upper,lower,reviewPrevious)
+              const neighbor=upper===p?lower:upper
+              const resume=locked.get(position)?.find(e=>e.other===neighbor.position&&e.publishedVersion)
+              const saved=cache.get(neighbor.position)
+              const compare=saved?.file&&!manual.has(position)&&!manual.has(neighbor.position)&&
+                (resume?.publishedVersion===saved.job_id||
+                  target===position&&this.checkPair.has(job)&&!retryPair&&untouched(position))
+              const published=compare?await this.publishedEdge(neighbor,saved,neighbor===upper):undefined
+              const seam=await inspectSeam(upper,lower,reviewPrevious||!!published)
               if(!seam)continue
+              if(published){
+                seam.ref.published=published
+                seam.ref.owner=neighbor.position
+                seam.ref.fixed=true
+                if(resume?.publishedVersion===published.version)seam.ref.clean=true
+              }
               if(seam.ref.inverse&&await repeatedMargin(seam,upper.width,cachedPage))seam.ref.repeated=true
               if(!seam.ref.repeated&&upper===last&&group.length===2&&fits([upper,lower])&&!group[0].adjusted)await flush(true)
-              if(!manual.has(upper.position)&&!manual.has(lower.position)){
+              if(!published&&!manual.has(upper.position)&&!manual.has(lower.position)){
                 const previous=(one:DirectPage,other:DirectPage)=>locked.get(one.position)?.find(s=>
                   s.other===other.position&&s.source===c.sources.get(other.position))
                 const aMatch=previous(upper,lower),bMatch=previous(lower,upper)
