@@ -162,6 +162,9 @@ export async function inspectSeam(a:DirectPage,b:DirectPage,reviewPrevious=false
   // The paper may be shared through a narrow neck. Only the paragraph
   // actually spanning the cut may move, within its own verified clear room.
   const targets=found.filter(({ink})=>ink.y+2<depth&&ink.y+ink.height-2>depth)
+  // Reuse the coloured letter and uniform rim checks only for a verified
+  // row of crossing strokes. A white candidate always keeps precedence.
+  if(!targets.length&&crossing)targets.push(...balloons(data,w,depth*2,true,crossing))
   const target=targets.length===1?targets[0]:undefined
   const reviewOnly=!likely||!light.length&&!target&&cut.length<4
   if(reviewOnly&&!reviewPrevious)return

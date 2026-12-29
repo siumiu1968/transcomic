@@ -664,7 +664,7 @@ test('a requested retry can recover an unlinked cut only from two untouched dial
       assert.equal(log.proof,1)
       assert.equal(batch.pages(101,store.listPages(101)).size,3)
     }else{
-      assert.deepEqual(requested.flat(),[2,2])
+      assert.deepEqual(requested,[[2]],guard)
       assert.equal(log.edits+log.proof,0)
       assert.equal(batch.pages(101,store.listPages(101)).size,1)
     }
@@ -851,7 +851,10 @@ test('one residual fragment holds back both outputs until the exact failed strip
     const {left,top}=rects[0]
     const upper=++log.edits===1
     assert.match(sheet.prompt,/remove all clipped/)
-    if(!upper)assert.equal(rects.length,1)
+    if(!upper){
+      assert.equal(rects.length,1)
+      assert.match(sheet.prompt,/untrusted report about the previous edit/)
+    }else assert.doesNotMatch(sheet.prompt,/untrusted report about the previous edit/)
     const area=(w:number,h:number,s:string)=>Buffer.from(`<svg width="${w}" height="${h}"><rect width="100%" height="100%" fill="white"/><text x="6" y="30" font-size="18">${s}</text></svg>`)
     const layers=upper?[{left:left+118,top:top+498,input:area(168,45,'船長，出發吧！')},
       {left:left+100,top:top+730,input:area(200,70,'完整句子。')}]:[{left:left+100,top,input:area(200,32,'')}]
@@ -1121,6 +1124,38 @@ test('missing dialogue cannot be cached as art or a finished translation',async 
   assert.equal(log.edits,0);assert.equal(log.reads,3)
   assert.equal(store.db.prepare('SELECT COUNT(*) n FROM gpt_scripts').get()!.n,0)
   assert.equal(batch.progress('captain').get(101),1)
+})
+
+test('a single unreadable strip starts its explicit retry with cached edges, never resubmitting its neighbours',async t=>{
+  const {batch,store,dir,model,page,sourcePages,log}=await setup(t)
+  store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+  for(const n of [1,2,3]){
+    writeFileSync(path.join(dir,n+'.png'),page)
+    store.updatePage(101,n,{original_path:n+'.png'})
+  }
+  sourcePages.original=async()=>page
+  let retry=0
+  const reads:number[][]=[]
+  const translate:typeof translatePanels=async(pages,context,_key,_fetch,focused)=>{
+    reads.push(pages.map(p=>p.position))
+    if(retry){
+      assert.equal(focused,true)
+      assert.deepEqual(context.edges?.map(e=>e.side),['previous','next'])
+    }
+    return {...usage,pages:pages.map(p=>({position:p.position,kind:p.position===2&&retry<2?'unclear':'art',lines:[],effects:[]}))}
+  }
+  Object.assign(model,{translate})
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle()
+  assert.equal(job.status,'review')
+  for(retry=1;retry<=2;retry++){
+    reads.length=0
+    batch.retryPage(job.id,2)
+    await batch.idle()
+    assert.deepEqual(reads,[[2]])
+    assert.equal(batch.pages(101,store.listPages(101)).size,retry===1?2:3)
+  }
+  assert.equal(log.edits,0)
 })
 
 test('no paid replays on timeout, cancellation or exhaustion, and no silent switch to side notes',async t=>{
