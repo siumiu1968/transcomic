@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "TransComic · Mac 轉接",
   "description": "將此瀏覽器內顯示的 Comix 搜尋、封面、目錄和所選頁面交給同一帳戶的 TransComic。驗證需在原站親自完成。",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "minimum_chrome_version": "116",
   "permissions": ["pageCapture", "storage"],
   "host_permissions": ["https://comix.li/*"],
