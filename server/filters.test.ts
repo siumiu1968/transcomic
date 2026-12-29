@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { browsePath, parseShelf } from './catalog.js'
+import { browsePath, discoverFrom, parseShelf } from './catalog.js'
 import { filterKey, formats, genres, menus, parseFilters, parseTerms, ratingsFor, readFilters, selectedTerms, sorts, validFilters, validTerm } from './filters.js'
 
 test('all Browse menus send source IDs and sort directions, including filter-only browsing',()=>{
@@ -24,11 +24,16 @@ test('rating opt-in is explicit and scoped to the selected list',()=>{
   assert.deepEqual(pick(),['safe','suggestive'])
   assert.deepEqual(pick(ratingsFor({content_rating:'erotica'})),['erotica'])
   assert.deepEqual(pick(rows.map(x=>x.contentRating)),Object.keys(menus.content_rating))
+  const feed={'["manga","trending"]':{items:rows}}
+  assert.deepEqual(discoverFrom(feed).trending.map(t=>t.contentRating),['safe','suggestive'])
+  const expanded={content_rating:Object.keys(menus.content_rating).join(',')}
+  assert.deepEqual(discoverFrom(feed,expanded).trending.map(t=>t.contentRating),Object.keys(menus.content_rating))
+  assert.equal(new URL(browsePath('x',1,expanded),'https://comix.li').searchParams.get('content_rating'),expanded.content_rating)
   assert.deepEqual(pick(),['safe','suggestive'])
 })
 
 test('selection order, double clicks and defaults do not fragment the search cache',()=>{
-  assert.equal(filterKey({content_rating:'suggestive,safe,safe',genres_mode:'and'}),'')
+  assert.equal(filterKey({content_rating:'suggestive,safe,safe',genres_mode:'and'}),'content_rating=safe%2Csuggestive')
   const filters={genres_in:'21,6,6',genres_ex:'93167',authors:'46,9',genres_mode:'or',min_chap:'002',demos:'3,1',year_from:'2020'}
   const canonical={genres_in:'6,21',genres_ex:'93167',authors:'9,46',genres_mode:'or',min_chap:'2',demos:'1,3',year_from:'2020'}
   assert.deepEqual(parseFilters(filters),canonical)

@@ -7,19 +7,21 @@ import sharp from 'sharp'
 import { Catalogues } from './catalogues.js'
 import { Atsumaru } from './atsumaru.js'
 import { MangaDex } from './mangadex.js'
+import { MangaDot } from './mangadot.js'
 import { Store } from './db.js'
 import { LibraryMedia } from './media.js'
 import type { ComicSource } from './comix.js'
 import type { SourceSeries } from './types.js'
 import type { Catalogue } from './books.js'
 
-const names = ['comix', 'mangadex', 'atsumaru'] as const
+const names = ['comix', 'mangadex', 'atsumaru', 'mangadot'] as const
 const uuid = 'aa000000-1122-3344-8899-000000000000'
 const release = 'ff000000-1122-3344-8899-000000000000'
 const posters = {
   comix: 'https://comix.li/images/covers/21/3a/213a54c1362076bc19cfde4c6c6f95f52f630550@280.jpg',
   mangadex: 'https://uploads.mangadex.org/covers/' + uuid + '/' + release + '.jpg.512.jpg',
   atsumaru: 'https://cdn.atsu.moe/static/posters/sun.avif',
+  mangadot: 'https://mangadot.net/uploads/sunrise123.webp',
 }
 const title = 'Sunrise'
 const series: SourceSeries = {
@@ -28,6 +30,9 @@ const series: SourceSeries = {
 }
 const chapter = { id: 18, mangaId: 0, url: series.url + '/18-chapter-1', number: 1, name: '', volume: 1, language: 'en' }
 const comicPage = { series, chapters: [chapter], page: 1, lastPage: 1, sourceCount: 1, complete: true }
+const dot = { ...series, hid: 'dot' + '1'.repeat(20), url: 'https://mangadot.net/manga/194', poster: { medium: posters.mangadot } }
+const dotChapter = { ...chapter, id: 60_000_000_000_001, url: 'https://mangadot.net/chapter/217' }
+const dotPage = { url: 'https://mangadot.net/chapters/manga_194/chapter_1_en_g9181/001.webp', width: 26, height: 37 }
 const dex = {
   id: uuid, type: 'manga', attributes: { title: { en: title }, originalLanguage: 'ja', status: 'ongoing', contentRating: 'safe' },
   relationships: [{ type: 'cover_art', attributes: { fileName: release + '.jpg' } }],
@@ -94,7 +99,39 @@ async function setup(t: TestContext) {
     assert.ok(['cdn.atsu.moe', 'uploads.mangadex.org'].includes(url.hostname), 'unknown provider')
     return new Response(new Uint8Array(data), { headers: { 'content-type': 'image/webp' } })
   }
-  const registry = new Catalogues(store, comix, root, { mangadex: new MangaDex(store, send), atsumaru: new Atsumaru(store, send) })
+  const mangadot = new MangaDot(store, send)
+  // Feed the registry synthetic adapter results without contacting the site.
+  const dotTitle = () => {
+    store.db.prepare('INSERT OR IGNORE INTO dot_titles(raw,hid) VALUES(?,?)').run('194', dot.hid)
+    store.db.prepare('INSERT OR IGNORE INTO dot_covers(url,hid) VALUES(?,?)').run(posters.mangadot, dot.hid)
+    return dot
+  }
+  t.mock.method(mangadot, 'search', async () => {
+    log('mangadot:search')
+    return { items: [dotTitle()], meta: { page: 1, total: 1 } }
+  })
+  t.mock.method(mangadot, 'discover', async () => {
+    log('mangadot:discover')
+    return { trending: [dotTitle()], updates: [], newTitles: [] }
+  })
+  t.mock.method(mangadot, 'book', async () => {
+    log('mangadot:book')
+    store.db.prepare('INSERT OR IGNORE INTO dot_releases(id,raw,hid,url,number,pages) VALUES(?,?,?,?,?,?)')
+      .run(dotChapter.id, '217', dot.hid, dotChapter.url, 1, 1)
+    return { ...comicPage, series: dot, chapters: [dotChapter] }
+  })
+  t.mock.method(mangadot, 'getChapterPages', async () => {
+    log('mangadot:pages')
+    store.db.prepare('INSERT OR IGNORE INTO dot_pages(url,chapter,position,width,height) VALUES(?,?,?,?,?)')
+      .run(dotPage.url, dotChapter.id, 1, dotPage.width, dotPage.height)
+    return [dotPage]
+  })
+  t.mock.method(mangadot, 'downloadSource', async (url: string) => {
+    assert.ok(url === posters.mangadot || url === dotPage.url)
+    log(url)
+    return { contentType: 'image/webp', body: data }
+  })
+  const registry = new Catalogues(store, comix, root, { mangadex: new MangaDex(store, send), atsumaru: new Atsumaru(store, send), mangadot })
   const media = new LibraryMedia(root, store, registry)
   t.after(async () => { await registry.close(); store.db.close(); rmSync(root, { recursive: true, force: true }) })
   async function open(name: Catalogue) {
@@ -115,13 +152,13 @@ test('each catalogue owns its snapshots, search requests, previews and offline r
   for (const invalid of ['constructor', '__proto__', null, ['atsumaru'], '', 'other']) assert.throws(() => registry.forSource(invalid), /來源/)
   const found = await Promise.all(names.map(name => registry.forSource(name).results(title, 1)))
   const ids = found.map(result => result.items[0].hid)
-  assert.equal(new Set(ids).size, 3)
+  assert.equal(new Set(ids).size, names.length)
   for (const [index, name] of names.entries()) {
     const books = registry.forSource(name)
     const [item] = (await books.discover()).trending
     assert.equal(item.hid, ids[index])
     assert.equal(books.preview(item.hid, title, 1, {})?.hid, item.hid)
-    assert.equal(books.preview(ids[(index + 1) % 3], title, 1, {}), undefined)
+    assert.equal(books.preview(ids[(index + 1) % names.length], title, 1, {}), undefined)
     await books.load(item.hid)
   }
   expire()
@@ -157,6 +194,8 @@ test('only registered covers reach a transport and the cache cannot bypass revoc
   }
   store.db.prepare('DELETE FROM ats_covers WHERE url=?').run(posters.atsumaru)
   await assert.rejects(media.cover(posters.atsumaru), /網域/)
+  store.db.prepare('DELETE FROM dot_covers WHERE url=?').run(posters.mangadot)
+  await assert.rejects(media.cover(posters.mangadot), /網域/)
   const legacy = 'https://static.comix.to/1234/i/a/ab/abcdef1234567.jpg'
   assert.ok(!media.acceptsCover(legacy))
   store.upsertSeries({ ...series, poster: { large: legacy } })
@@ -166,9 +205,9 @@ test('only registered covers reach a transport and the cache cannot bypass revoc
 test('all readers keep separate chapter and image identities even for the same book name and chapter number', async t => {
   const { registry, media, open, calls, store } = await setup(t)
   const records = await Promise.all(names.map(open))
-  assert.equal(new Set(records.map(r => r.row.id)).size, 3)
+  assert.equal(new Set(records.map(r => r.row.id)).size, names.length)
   for (const [index, { row, page }] of records.entries()) {
-    const sibling = records[(index + 1) % 3]
+    const sibling = records[(index + 1) % names.length]
     assert.ok(registry.validChapter(row))
     assert.ok(registry.validPage(row, page))
     assert.ok(!registry.validChapter({ ...row, source_url: sibling.row.source_url }))
@@ -183,7 +222,11 @@ test('all readers keep separate chapter and image identities even for the same b
     await media.original(row.id, 1)
     assert.equal(calls.length, size + 1)
   }
-  const [, mdx, atsRow] = records
+  const [, mdx, atsRow, dotRow] = records
+  assert.deepEqual({ ...registry.dimensions(dotRow.page.source_url) }, { width: 26, height: 37 })
+  store.db.prepare('DELETE FROM dot_pages WHERE chapter=?').run(dotRow.row.id)
+  await assert.rejects(media.original(dotRow.row.id, 1), /不屬於/)
+  assert.equal(await media.preview(dotRow.row.id, 1), undefined)
   assert.deepEqual({ ...registry.dimensions(mdx.page.source_url) }, { width: 26, height: 37 })
   assert.equal(store.getPage(mdx.row.id, 1)?.width, 0)
   assert.ok(!registry.validPage(mdx.row, { ...mdx.page, source_url: mdx.page.source_url.replace(/\/[a-f0-9]{32}\//, '/' + 'b'.repeat(32) + '/') }))
@@ -191,6 +234,34 @@ test('all readers keep separate chapter and image identities even for the same b
   assert.equal(registry.atsumaru.info(atsRow.item.hid)?.editions.length, 0)
   await assert.rejects(media.original(atsRow.row.id, 1), /不屬於/)
   assert.equal(await media.preview(atsRow.row.id, 1), undefined)
+})
+
+test('MangaDot ratings are validated without weakening cover, chapter or page ownership', async t => {
+  const { registry, open, store } = await setup(t)
+  const { row, page } = await open('mangadot')
+  const book = { ...comicPage, series: dot, chapters: [dotChapter] }
+  for (const contentRating of ['safe', 'suggestive', 'erotica', 'pornographic']) {
+    const result = registry.mangadot.record({ ...book, series: { ...dot, contentRating } })
+    assert.equal(result.details.contentRating, contentRating)
+  }
+  for (const contentRating of ['unknown', 'constructor', '__proto__', undefined]) {
+    assert.throws(() => registry.mangadot.record({ ...book, series: { ...dot, contentRating } }), /來源/)
+  }
+  assert.throws(() => registry.comix.record({ ...comicPage, series: dot }, '', true), /不屬於/)
+  assert.throws(() => registry.comix.record({ ...comicPage, chapters: [
+    { ...chapter, id: row.id, url: series.url + '/' + row.id + '-chapter-1' },
+  ] }, '', true), /不屬於/)
+  const other = 'dot' + '2'.repeat(20)
+  store.db.prepare('INSERT INTO dot_titles(raw,hid) VALUES(?,?)').run('195', other)
+  store.db.prepare('UPDATE dot_covers SET hid=? WHERE hid=?').run(other, dot.hid)
+  assert.equal(registry.coverSource(posters.mangadot), registry.mangadot.source)
+  assert.throws(() => registry.mangadot.record(book), /來源/)
+  store.db.prepare('UPDATE dot_pages SET position=2 WHERE chapter=?').run(row.id)
+  assert.ok(!registry.validPage(row, page))
+  const invalid = 'https://example.invalid/001.webp'
+  store.db.prepare('UPDATE dot_pages SET position=1, url=? WHERE chapter=?').run(invalid, row.id)
+  store.upsertPages(row.id, [{ ...dotPage, url: invalid }])
+  assert.ok(!registry.validPage(row, store.getPage(row.id, 1)!))
 })
 
 test('pasted IDs remain case-sensitive and a Comix import cannot reserve or replace a foreign release', async t => {

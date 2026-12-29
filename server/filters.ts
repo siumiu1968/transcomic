@@ -13,6 +13,7 @@ export const menus = {
   statuses:{releasing:'連載中',finished:'已完結',on_hiatus:'休刊中',discontinued:'已停刊',not_yet_released:'尚未推出'},
 }
 export const baseRatings='safe,suggestive'
+export const allRatings=Object.keys(menus.content_rating).join(',')
 export const genres:Record<string,string>={
   6:'動作',87264:'成人',7:'冒險',8:'男男戀愛',9:'喜劇',10:'犯罪',11:'劇情',87265:'輕情色',12:'奇幻',
   13:'女女戀愛',40:'後宮',87266:'成人向漫畫',14:'歷史',15:'恐怖',16:'異世界',17:'魔法少女',87267:'成熟向',
@@ -81,7 +82,6 @@ export function parseFilters(input:Record<string,unknown>):Filters {
       }
     }
   }
-  if(values.content_rating===baseRatings)delete values.content_rating
   if(Number(values.min_chap)>Number(values.max_chap))throw Error('最少話數不能多於最多話數。')
   if(Number(values.year_from)>Number(values.year_to))throw Error('開始年份不能遲於結束年份。')
   if(split(values.genres_in).some(v=>split(values.genres_ex).includes(v)))throw Error('同一題材不可同時包含及排除。')

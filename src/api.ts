@@ -135,7 +135,7 @@ export async function sourcePage(url:string,signal:AbortSignal) {
 
 async function request(path:string, init?: RequestInit) {
   if(activeScope===null)throw new AccessCheckError(changedAccount)
-  const metadata=/^\/chapters\/\d+\/pages$/.test(path)
+  const metadata=/^\/chapters\/\d+\/pages(?:\?content_rating=[a-z,%0-9A-F]+)?$/.test(path)
   const source=chapterImage(path)
   const reader=metadata||source
   const local=path==='/library'||path==='/translation-status'||path==='/reading'||path==='/comix/verification'||path.includes('?local=1')

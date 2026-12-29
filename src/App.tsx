@@ -67,7 +67,7 @@ export default function App({android}: {android:boolean}) {
   const shelf=useResource<{items:Series[]}>('/library',version,!onJobs||reading)
   // Keep the shelf's controls across book/reader unmounts, only in this document.
   const [libraryView,setLibraryView]=useState({filter:'',sort:'saved'})
-  const permissions=useResource<Status>('/translation-status',version,onJobs||!!requestedRoute.book||reading)
+  const permissions=useResource<Status>('/translation-status',version,!onShelf||!!requestedRoute.book||reading)
   // A bare launch has no origin. Wait for the account scope before reading its preference.
   const checked=hasAccountScope()||!!(permissions.value||shelf.value||permissions.error||shelf.error)
   const route=useMemo(()=>requestedRoute.source||!checked?requestedRoute:
@@ -261,7 +261,7 @@ export default function App({android}: {android:boolean}) {
   </nav>
   return <div ref={root} onClickCapture={remember} className={'tc '+(dark?'dark ':'light ')+'standalone'+(android?' android':'')} data-keyboard={keyboard?'true':'false'}>
     {/* The loading animation must not transform the next screen's fixed navigation. */}
-    {route.read&&!access?<Reader ready={!!readerReady} waitingError={error} android={android} key={route.read} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:
+    {route.read&&!access?<Reader ready={!!readerReady} waitingError={error} android={android} key={route.read+'-'+(route.filters?.content_rating??'')} chapterId={route.read} status={status} go={go} route={route} refresh={refresh}/>:
       <div className="inner">
         <header className="mast">
           <a className="brand" aria-label="TransComic" href={hrefFor({area:'explore',source:route.source})} onClick={e=>{if(!e.metaKey&&!e.ctrlKey){e.preventDefault();go({area:'explore'})}}}>
@@ -280,7 +280,7 @@ export default function App({android}: {android:boolean}) {
           {blocked ? null : route.book ? <BookView key={route.book} android={android} hid={route.book} preview={preview} route={route} go={go} status={status} jobs={jobs} refresh={refresh} notify={notify}/>:
             route.area==='library'?<Library loading={loading} library={library} source={route.source} go={go} view={libraryView} change={setLibraryView}/>:
             route.area==='jobs'?(historyJobs?<Jobs items={historyJobs} stale={!!jobsError} active={active} go={go} status={status} refresh={refresh}/>:<Loading>正在載入翻譯進度…</Loading>):
-            route.source?<Explore library={library} canVerify={status?.premium.allowed} key={hrefFor(route)} route={route} go={go}/>:<Loading/>}
+            route.source?<Explore library={library} isAdmin={status?.premium.allowed} key={hrefFor(route)} route={route} go={go}/>:<Loading/>}
         </div>
       </div>}
       <Toast message={toast} dismiss={()=>notify('')}/>

@@ -11,11 +11,13 @@ import { Catalogues } from './catalogues.js'
 import { Atsumaru } from './atsumaru.js'
 import { isAtsumaruChapter } from './atsumaru-links.js'
 import { isMangaDexChapter } from './mangadex-links.js'
+import { MangaDot } from './mangadot.js'
+import { isMangaDotChapter } from './mangadot-links.js'
 import { catalogueTransport } from './catalogue-transport.js'
 import { ChapterImport, checkedCatalogue, ImportError, maxPage } from './chrome-import.js'
 import type { SourceSeries } from './types.js'
 import { ChineseBooks } from './chinese-books.js'
-import { isTermType, parseFilters, validTerm, type Filters } from './filters.js'
+import { allRatings, baseRatings, isTermType, parseFilters, validTerm, type Filters } from './filters.js'
 import { validHid } from './catalog.js'
 import { LibraryMedia } from './media.js'
 import { hasTranslationOutput, Store } from './db.js'
@@ -43,6 +45,7 @@ const comix:MacRelay = new MacRelay(upstream,store,hid=>{
 const transport = catalogueTransport(process.env.TRANSCOMIC_CATALOGUE_PROXY)
 const catalogues = new Catalogues(store, comix, config.dataDir, {
   atsumaru: new Atsumaru(store, transport.fetch),
+  mangadot: new MangaDot(store, transport.fetch),
 })
 const books = catalogues.comix
 const chinese = new ChineseBooks(store)
@@ -71,11 +74,12 @@ const batch = new GptBatch(store,config.dataDir,{
   prepare:ensurePages,original:(id,n)=>media.original(id,n),
   opening:async hid=>{
     const books=catalogues.forBook(hid)
+    const load=(page=1)=>books.load(hid,page,'',false,{content_rating:allRatings})
     let book=books.info(hid)
-    if(!book?.lastPage)book=await books.load(hid)
+    if(!book?.lastPage)book=await load()
     if(!book.complete) {
-      book=await books.load(hid,book.lastPage)
-      if(book.lastPage>1&&!book.complete)book=await books.load(hid,book.lastPage-1)
+      book=await load(book.lastPage)
+      if(book.lastPage>1&&!book.complete)book=await load(book.lastPage-1)
     }
     return book.chapters
   },
@@ -83,11 +87,19 @@ const batch = new GptBatch(store,config.dataDir,{
   current:()=>comix.current(),
   run:(id,fn)=>comix.run(id,fn),
   paired:fn=>comix.paired(fn),
-  connected:id=>!(id&&(isMangaDexChapter(id)||isAtsumaruChapter(id)))&&comix.connected(),
+  connected:id=>!(id&&(isMangaDexChapter(id)||isAtsumaruChapter(id)||isMangaDotChapter(id)))&&comix.connected(),
 })
 const corrections=new ReaderCorrections(store,config.dataDir,premium,imageJobs,batch,
   (id,n)=>media.original(id,n),undefined,undefined,undefined,comix)
 const isPremiumAdmin = (request: Request) => config.authMode === 'proxy' && request.headers['x-aulama-role']==='super_admin' && canUsePremium(request.headers, config.trustedHeader, config.trustedValue)
+
+function catalogueFilters(request: Request): Filters {
+  let filters: Filters
+  try { filters = parseFilters(request.query) }
+  catch (error) { throw new ImportError(error instanceof Error ? error.message : '篩選條件無效。',400) }
+  if (!filters.content_rating && isPremiumAdmin(request)) filters.content_rating = allRatings
+  return filters
+}
 
 app.disable('x-powered-by')
 app.use(express.json({ limit: '128kb' }))
@@ -148,10 +160,12 @@ async function ensurePages(chapterId: number): Promise<void> {
 app.get('/transcomic/api/discover', asyncRoute(async (request, response) => {
   const books=catalogues.forSource(request.query.source)
   const refresh = request.query.refresh === '1'
-  const saved = !refresh && request.query.snapshot === '1' ? books.snapshot('discover') : undefined
-  const lists=saved&&'trending' in saved?saved:await books.discover(refresh)
+  const {content_rating}=catalogueFilters(request)
+  const saved = !refresh && request.query.snapshot === '1' ? books.snapshot('discover',{content_rating}) : undefined
+  const lists=saved&&'trending' in saved?saved:await books.discover(refresh,{content_rating})
   const cards=(items:typeof lists.trending)=>items.map(s=>chinese.card(s,false,request.query.recover!=='1'))
-  response.json({...lists,trending:cards(lists.trending),updates:cards(lists.updates),newTitles:cards(lists.newTitles)})
+  response.json({...lists,defaultRatings:isPremiumAdmin(request)?allRatings:baseRatings,
+    trending:cards(lists.trending),updates:cards(lists.updates),newTitles:cards(lists.newTitles)})
 }))
 
 app.get('/transcomic/api/search/suggestions', asyncRoute(async (request, response) => {
@@ -166,21 +180,17 @@ app.get('/transcomic/api/search/suggestions', asyncRoute(async (request, respons
 
 app.get('/transcomic/api/search', asyncRoute(async (request, response) => {
   const books=catalogues.forSource(request.query.source)
-  let filters:Filters
-  try { filters=parseFilters(request.query) }
-  catch(error) {
-    response.status(400).json({error:error instanceof Error?error.message:'篩選條件無效。'})
-    return
-  }
+  const filters=catalogueFilters(request)
   const query = chinese.original(String(request.query.q ?? '').trim().slice(0, 100))
   const searchPage = Math.max(1, Math.min(1000, Number.parseInt(String(request.query.page ?? '1'), 10) || 1))
-  if (!query && !Object.keys(filters).length) {
+  if (!query && !request.query.content_rating && Object.keys(filters).every(k=>k==='content_rating')) {
     response.json({ items: [] })
     return
   }
   const refresh = request.query.refresh === '1'
   const results=await books.results(query,searchPage,refresh,request.query.snapshot==='1',filters)
-  response.json({...results,items:results.items.map(s=>chinese.card(s,false,request.query.recover!=='1'))})
+  response.json({...results,defaultRatings:isPremiumAdmin(request)?allRatings:baseRatings,
+    items:results.items.map(s=>chinese.card(s,false,request.query.recover!=='1'))})
   if(books===catalogues.comix&&request.method==='GET'&&request.query.recover!=='1'&&isPremiumAdmin(request)&&!['cross-site','same-site'].includes(request.get('Sec-Fetch-Site')??'')){
     chinese.pretranslate(query,results,books,filters)
   }
@@ -218,8 +228,7 @@ app.post(chromeApi+'/books/:hid',(req,res)=>{
   const hid=String(req.params.hid)
   if(!validHid(hid)||catalogues.forBook(hid)!==books)throw new ImportError('作品編號無效。')
   const current=books.info(hid)
-  let filters:Filters
-  try{filters=parseFilters(req.query)}catch{throw new ImportError('篩選條件無效。')}
+  const filters=catalogueFilters(req)
   const known=current?.details.hid===hid?current.details as SourceSeries:books.preview(hid,
     chinese.original(String(req.query.q??'').trim().slice(0,100)),Number(req.query.page??1),filters)
   const page=checkedCatalogue(store,hid,req.body,known)
@@ -391,19 +400,17 @@ app.get('/transcomic/api/books/:hid', asyncRoute(async (request, response) => {
     return
   }
   const books=catalogues.forBook(hid)
+  const filters=catalogueFilters(request)
   if (request.query.local === '1') {
-    const book=books.info(hid)
+    const book=books.info(hid,filters)
     if(book){response.json({book:localBook(book,shelf(response).saved(hid))});return}
     const keyword=chinese.original(String(request.query.q??'').trim().slice(0,100))
-    let filters:Filters
-    try { filters=parseFilters(request.query) }
-    catch {response.status(400).json({error:'篩選條件無效。'});return}
     const card=books.preview(hid,keyword,page,filters)
     const preview=card?chinese.card(card,true):undefined
     response.json({book:null,preview})
     return
   }
-  const book=await books.load(hid,page,query,request.query.refresh==='1')
+  const book=await books.load(hid,page,query,request.query.refresh==='1',filters)
   response.json({book:localBook(book,shelf(response).saved(hid))})
 }))
 
@@ -414,9 +421,10 @@ app.post('/transcomic/api/library/:hid', asyncRoute(async (request, response) =>
     return
   }
   const books=catalogues.forBook(hid)
-  if (!store.getSeries(hid)) await books.load(hid)
+  const filters=catalogueFilters(request)
+  const book=books.info(hid,filters)??await books.load(hid,1,'',false,filters)
   shelf(response).save(hid,true)
-  response.status(201).json(localBook(books.info(hid)!,true))
+  response.status(201).json(localBook(book,true))
 }))
 
 app.delete('/transcomic/api/library/:hid', (request, response) => {
@@ -428,13 +436,18 @@ app.delete('/transcomic/api/library/:hid', (request, response) => {
 
 app.get('/transcomic/api/library/:hid', (request, response) => {
   const hid=String(request.params.hid)
-  const book = catalogues.forBook(hid).info(hid)
+  const book = catalogues.forBook(hid).info(hid,catalogueFilters(request))
   if (!book || !shelf(response).saved(book.series.hid)) { response.status(404).json({ error:'書庫未有這套漫畫。' }); return }
   response.json(localBook(book,true))
 })
 
 app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, response) => {
   const chapterId = parseId(request.params.id)
+  const selected = store.getChapter(chapterId)
+  if (!selected || !catalogues.forBook(selected.series_hid).allowsChapter(selected.series_hid, catalogueFilters(request))) {
+    response.status(404).json({ error: selected ? '作品不符合所選分級。' : '找不到章節' })
+    return
+  }
   await ensurePages(chapterId)
   const chapter = store.getChapter(chapterId)
   if (!chapter) {
@@ -619,7 +632,7 @@ app.use((error: unknown, _request: Request, response: Response, _next: NextFunct
   const message = error instanceof Error ? error.message : '伺服器發生錯誤'
   if(error instanceof MacVerification)response.set('X-Transcomic-Verification','mac')
   if(error instanceof SourcePause&&error.until>0)response.set('Retry-After',String(Math.max(1,Math.ceil((error.until-Date.now())/1000))))
-  const provider=/^(?:Comix|Atsumaru|MangaDex)\b/.test(message)
+  const provider=/^(?:Comix|Atsumaru|MangaDex|MangaDot)\b/.test(message)
   const safe = provider || /^(?:找不到|已暫停|章節|作品|圖片|識別碼|漫畫)/.test(message) || error instanceof PremiumInputError
   const status = error instanceof PremiumInputError ? 422 : message.includes('找不到') ? 404 :
     message==='漫畫來源無效。'||provider&&message.includes('不支援這組篩選條件') ? 400 : provider ? 503 : 500

@@ -8,6 +8,12 @@ import { catalogueTransport } from './catalogue-transport.js'
 
 const local = 'socks5h://127.0.0.1:40000'
 const url = 'https://atsu.moe/api/manga/page?mangaId=AbC'
+const mangaDot = 'https://mangadot.net'
+const dotPaths = [
+  '/api/search?lang=en&search=Blue&page=1&limit=28&adult=0&content_rating=safe',
+  '/api/manga/194/chapters/list?lang=en', '/manga/194', '/chapter/71?source=user',
+  '/chapters/manga_194/chapter_1_en_g9181/001.webp', '/uploads/12345678.webp',
+]
 const options: RequestInit = { method: 'GET', credentials: 'omit', redirect: 'manual' }
 
 test('catalogue transport is opt-in, isolated, and accepts only plain SOCKS endpoints', () => {
@@ -24,7 +30,10 @@ test('refuses arbitrary origins, unrecognised paths and credentialed or redirect
   t.after(() => client.close())
   for (const input of [url.replace('atsu.moe', 'atsu.moe.invalid'), url.replace('https:', 'http:'),
     url.replace('atsu.', 'u@atsu.'), url.replace('page', 'delete'), url + '#a',
-    'https://cdn.atsu.moe/static/pages/bad', 'https://api.mangadex.org/manga']) {
+    'https://cdn.atsu.moe/static/pages/bad', 'https://api.mangadex.org/manga',
+    mangaDot + '/api/search?url=x', mangaDot + '/manga/194/admin', mangaDot + '/chapter/71?source=x',
+    mangaDot + '/api/manga/194/chapters/list?lang=en&key=x', mangaDot + '/x/../manga/194',
+    mangaDot + '/chapters/manga_194/chapter_1/001.svg', mangaDot + '/uploads/picture123.webp?x']) {
     await assert.rejects(client.fetch(input, options), /目錄網址/)
   }
   for (const changed of [{ method: 'POST' }, { body: 'q' }, { credentials: 'include' }, { redirect: 'follow' }]) {
@@ -51,7 +60,8 @@ test('sends only public headers, streams successful data, and never follows or r
     callback(stream)
     return new EventEmitter()
   })
-  for (const input of [url, 'https://cdn.atsu.moe/static/pages/AbC/ch1/0.webp', 'https://cdn.atsu.moe/static/posters/AbC.webp']) {
+  for (const input of [url, 'https://cdn.atsu.moe/static/pages/AbC/ch1/0.webp', 'https://cdn.atsu.moe/static/posters/AbC.webp',
+    ...dotPaths.map(path => mangaDot + path)]) {
     const res = await client.fetch(input, { ...options, headers: { cookie: 'ignored', authorization: 'ignored' } })
     assert.equal(await res.text(), 'payload')
     assert.equal(res.headers.get('set-cookie'), null)
@@ -66,5 +76,5 @@ test('sends only public headers, streams successful data, and never follows or r
     assert.equal(res.headers.get('retry-after'), '12')
     if (challenge) assert.equal(res.headers.get('cf-mitigated'), 'challenge')
   }
-  assert.equal(get.mock.callCount(), 7)
+  assert.equal(get.mock.callCount(), 7 + dotPaths.length)
 })

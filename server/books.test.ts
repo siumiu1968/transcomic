@@ -6,6 +6,7 @@ import path from 'node:path'
 import sharp from 'sharp'
 import { Store } from './db.js'
 import { Books } from './books.js'
+import { allRatings, baseRatings } from './filters.js'
 import { ChineseBooks } from './chinese-books.js'
 import { LibraryMedia } from './media.js'
 import { parseChapter, type BookPage } from './catalog.js'
@@ -176,6 +177,104 @@ test('offline matching checks alternate titles without returning unrelated books
   assert.equal(local.cached,true)
   assert.deepEqual(local.items,[series])
   await assert.rejects(books.search('unknown',1),/offline/)
+})
+const expanded = {content_rating:allRatings}
+const standard = {content_rating:baseRatings}
+const dotTitle = {...series,hid:'dot1234567890abcdef1234',url:'https://mangadot.net/manga/41',contentRating:'erotica'}
+function dotBooks(t:TestContext,overrides:Partial<ComicSource>) {
+  const {root,store,books}=setup(t,overrides)
+  return {store,root,books:new Books(store,books.source,root,{
+    name:'mangadot',
+    titleUrl:hid=>hid===dotTitle.hid?dotTitle.url:undefined,
+    validate:items=>items.forEach(item=>assert.equal(item.hid,dotTitle.hid)),
+    validChapter:()=>false,
+  })}
+}
+test('rating selections isolate concurrent shelves, previews, search snapshots and stale fallbacks',async t=>{
+  let now=Date.now(),offline=false,shelves=0,searches=0
+  t.mock.method(Date,'now',()=>now)
+  const {books,root}=dotBooks(t,{
+    discover:async filters=>{
+      if(offline)throw Error('offline')
+      shelves++
+      return {trending:filters?.content_rating===allRatings?[dotTitle]:[],updates:[],newTitles:[]}
+    },
+    search:async(_q,page=1,filters)=>{
+      if(offline)throw Error('offline')
+      searches++
+      return {items:filters?.content_rating===allRatings?[{...dotTitle,title:'Search title'}]:[],meta:{page}}
+    },
+  })
+  const [all,base,implicit]=await Promise.all([books.discover(false,expanded),books.discover(false,standard),books.discover()])
+  assert.equal(shelves,2)
+  assert.deepEqual(all.trending,[dotTitle])
+  assert.deepEqual(base.trending,[])
+  assert.deepEqual(base,implicit)
+  const file=path.join(root,'catalog-v2/mangadot/discover.json')
+  assert.deepEqual(JSON.parse(fs.readFileSync(file,'utf8')).trending,[])
+  assert.equal(books.preview(dotTitle.hid,'',1,expanded)?.title,dotTitle.title)
+  assert.equal(books.preview(dotTitle.hid,'',1,{}),undefined)
+  await Promise.all([books.search('',1,false,expanded),books.search('',1),books.search('',1,false,standard)])
+  assert.equal(searches,2)
+  assert.equal(books.preview(dotTitle.hid,'',1,expanded)?.title,'Search title')
+  assert.equal(books.preview(dotTitle.hid,'',2,expanded),undefined)
+  assert.equal(books.preview(dotTitle.hid,'',1,standard),undefined)
+  now+=16*60_000
+  offline=true
+  const shelf=books.snapshot('discover',expanded)
+  assert.ok(shelf&&'trending' in shelf&&shelf.trending[0].hid===dotTitle.hid)
+  const saved=books.snapshot({query:'',page:1},expanded)
+  assert.ok(saved&&'items' in saved&&saved.items[0].hid===dotTitle.hid)
+  assert.equal(books.snapshot({query:'',page:1},standard),undefined)
+  assert.deepEqual((await books.discover()).trending,[])
+  assert.deepEqual((await books.discover(false,expanded)).trending,[dotTitle])
+  assert.deepEqual((await books.search('海港',1,false,expanded)).items,[dotTitle])
+  await assert.rejects(books.search('海港',1,false,standard),/offline/)
+  fs.writeFileSync(file,JSON.stringify(all))
+  assert.equal(books.snapshot('discover'),undefined)
+  await assert.rejects(books.discover(),/offline/)
+})
+test('restricted detail requests cannot join broader requests, read excluded books or revoke the other selection',async t=>{
+  const requests:string[]=[]
+  const {books,store,root}=dotBooks(t,{
+    book:async(_hid,_page,_query,filters)=>{
+      requests.push(filters?.content_rating??baseRatings)
+      return {...makePage(1,1),series:dotTitle,chapters:[]}
+    },
+    search:async()=>{throw Error('offline')},
+  })
+  const hid=dotTitle.hid
+  await Promise.all([
+    books.load(hid,1,'',false,expanded),
+    assert.rejects(books.load(hid),/分級/),
+  ])
+  assert.deepEqual(requests,[allRatings,baseRatings])
+  assert.equal(books.info(hid,standard),undefined)
+  assert.equal(books.info(hid,expanded)?.details.hid,hid)
+  await assert.rejects(books.load(hid,1,'',true,standard),/分級/)
+  await assert.rejects(books.load(hid),/分級/)
+  assert.equal((await books.load(hid,1,'',false,expanded)).series.hid,hid)
+  assert.equal(requests.length,2)
+  new Books(store,books.source,root).record({...makePage(1),series:{...series,contentRating:'erotica'}})
+  const local=await books.search('Harb',1,false,expanded)
+  assert.deepEqual(local.items.map(item=>[item.hid,item.contentRating]),[[hid,'erotica']])
+  await assert.rejects(books.search('Harb',1),/offline/)
+  await assert.rejects(books.search('Harb',1,false,{...expanded,sort:'title:asc'}),/offline/)
+})
+test('unrated legacy entries from external catalogues require a new rating before use',async t=>{
+  let calls=0
+  const {books,store}=dotBooks(t,{
+    book:async()=>{
+      calls++
+      return {...makePage(1,1),series:{...dotTitle,contentRating:'safe'},chapters:[]}
+    },
+    search:async()=>{throw Error('offline')},
+  })
+  store.upsertSeries(dotTitle)
+  assert.equal(books.info(dotTitle.hid,expanded),undefined)
+  await assert.rejects(books.search('Harbour',1,false,expanded),/offline/)
+  assert.equal((await books.load(dotTitle.hid)).details.contentRating,'safe')
+  assert.equal(calls,1)
 })
 test('cached lists advertise only transient failures and never persist the retry delay',async t=>{
   let now=Date.now(),failure:Error|undefined
@@ -392,6 +491,21 @@ test('category-only browsing translates the visible results without scanning the
   assert.equal(translated,24)
 })
 
+test('the old standard shelf is a fallback only for the full selection',async t=>{
+  let offline=false
+  const title = {...dotTitle,contentRating:'safe'}
+  const {books}=dotBooks(t,{discover:async()=>{
+    if (offline) throw Error('offline')
+    return {trending:[title],updates:[],newTitles:[]}
+  }})
+  await books.discover(false,standard)
+  offline=true
+  const saved=await books.discover(false,expanded)
+  assert.equal(saved.cached,true)
+  assert.deepEqual(saved.trending,[title])
+  await assert.rejects(books.discover(false,{content_rating:'erotica'}),/offline/)
+})
+
 test('offline results respect selected ratings and never silently discard filters',async t=>{
   let online=true
   const {books,store}=setup(t,{
@@ -402,7 +516,9 @@ test('offline results respect selected ratings and never silently discard filter
     book:async()=>({...makePage(1),series:{...series,contentRating:'erotica'}}),
   })
   const f={content_rating:'erotica'}
-  await books.load(series.hid)
+  await books.load(series.hid,1,'',false,f)
+  assert.equal(books.allowsChapter(series.hid,standard),false)
+  assert.equal(books.allowsChapter(series.hid,expanded),true)
   await books.search('Harbour',1,false,f)
   online=false
   assert.equal((await books.search('Harbour',1,true,f)).cached,true)

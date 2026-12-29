@@ -1,4 +1,4 @@
-import { filterKey, type Filters } from './filters.js'
+import { allRatings, baseRatings, parseFilters, ratingsFor, type Filters } from './filters.js'
 import { atsumaruTitleId } from './atsumaru-links.js'
 import { type Store } from './db.js'
 import { type BookPage, type Discover, type SearchPage, parseChapter, preferredChapters, validChapter, validHid } from './catalog.js'
@@ -9,7 +9,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 interface Progress { imported?:boolean; groups?:Record<number,string>; pages: number[]; chapterPages?: Record<number,number[]>; lastPage: number; sourceCount: number; refreshed: number; official: Record<string, boolean> }
-export type Catalogue = 'comix' | 'mangadex' | 'atsumaru'
+export type Catalogue = 'comix' | 'mangadex' | 'atsumaru' | 'mangadot'
 interface BookScope {
   name: Catalogue
   titleUrl(hid: string): string | undefined
@@ -35,9 +35,20 @@ function fallback(error:unknown):CacheStatus {
     /^Comix (?:暫時未能完成載入，請稍後再試|連接器暫時離線，只可閱讀已儲存的頁面。|連接器繁忙，請稍後再試。)$/.test(error.message)
   return temporary?{...saved,retryAfter:5}:saved
 }
-const searchKey = (query: string, page: number, filters?:Filters) => {
+// Keep legacy safe/suggestive filenames when that selection is explicit.
+function cacheFilters(filters: Filters) {
+  const values = parseFilters(filters)
+  if (values.content_rating === baseRatings) delete values.content_rating
+  return values
+}
+const shelfKey = (filters: Filters) => {
+  const rating = cacheFilters(filters).content_rating
+  return rating ? 'discover-' + rating : 'discover'
+}
+const ratingsOnly = (filters: Filters) => Object.keys(parseFilters(filters)).every(key => key === 'content_rating')
+const searchKey = (query: string, page: number, filters:Filters) => {
   const term = atsumaruTitleId(query) ? query : query.toLowerCase()
-  const key=filterKey(filters)
+  const key=new URLSearchParams(cacheFilters(filters)).toString()
   return 'search-' + createHash('sha256').update(term + '\n' + page + (key?'\n'+key:'')).digest('hex')
 }
 const fold = (str: string) => str.toLowerCase().normalize('NFKC').replace(/[^\p{L}\p{N}]+/gu, '')
@@ -76,18 +87,23 @@ export class Books {
   private owns(hid: string) {
     return validHid(hid) && (!this.scope || !!this.scope.titleUrl(hid))
   }
-  private validate(data: Shelf | Search) {
-    this.scope?.validate('items' in data ? data.items : [...data.trending, ...data.updates, ...data.newTitles])
+  private validate(data: Shelf | Search, filters: Filters) {
+    const items = 'items' in data ? data.items : [...data.trending, ...data.updates, ...data.newTitles]
+    const ratings = ratingsFor(filters)
+    if (items.some(item => item.contentRating ? !ratings.includes(item.contentRating) : this.catalogue !== 'comix')) {
+      throw new Error('作品不符合所選分級。')
+    }
+    this.scope?.validate(items)
   }
-  private read<T extends Shelf | Search>(key: string): T | undefined {
+  private read<T extends Shelf | Search>(key: string, filters: Filters): T | undefined {
     try {
       const data = JSON.parse(fs.readFileSync(path.join(this.cacheRoot, key + '.json'), 'utf8')) as T
-      this.validate(data)
+      this.validate(data, filters)
       return data
     } catch { return }
   }
-  private save(key: string, data: Shelf | Search) {
-    this.validate(data)
+  private save(key: string, data: Shelf | Search, filters: Filters) {
+    this.validate(data, filters)
     const file = path.join(this.cacheRoot, key + '.json')
     fs.writeFileSync(file + '.tmp', JSON.stringify(data), { mode: 0o600 })
     fs.renameSync(file + '.tmp', file)
@@ -95,25 +111,30 @@ export class Books {
 
   // Serve an existing list before a slow refresh, even while a different
   // reader is already updating it. The follow-up request joins that work.
-  snapshot(key: 'discover' | { query: string; page: number; filters?:Filters }) {
-    const result = key === 'discover' ? this.read<Shelf>(key) :
-      this.read<Search>(searchKey(key.query,key.page,key.filters))
+  snapshot(key: 'discover' | { query: string; page: number; filters?:Filters }, filters: Filters = {}) {
+    const selected = key === 'discover' ? filters : key.filters ?? filters
+    const result = key === 'discover' ? this.read<Shelf>(shelfKey(selected), selected) :
+      this.read<Search>(searchKey(key.query,key.page,selected), selected)
     if (!result?.updated || Date.now()-result.updated < MAX_WAIT) return
     if ('items' in result && !result.items?.length) return
     return { ...result, stale: true }
   }
 
-  discover(fresh = false): Promise<Shelf> {
-    return this.once('discover', async () => {
-      const old = this.read<Shelf>('discover')
+  discover(fresh = false, filters: Filters = {}): Promise<Shelf> {
+    const key = shelfKey(filters)
+    return this.once(key, async () => {
+      const old = this.read<Shelf>(key, filters)
       if (old && !fresh && Date.now() - old.updated < MAX_WAIT) return old
       try {
-        const result = { ...await this.source.discover(), updated: Date.now() }
-        this.save('discover', result)
+        const result = { ...await this.source.discover(filters), updated: Date.now() }
+        this.save(key, result, filters)
         return result
       } catch (error) {
-        if (!old) throw error
-        return { ...old, ...fallback(error) }
+        // The first visit after enabling all ratings may only have the old
+        // standard shelf on disk. Never reuse it for a narrower selection.
+        const saved = old ?? (filters.content_rating === allRatings ? this.read<Shelf>('discover', {}) : undefined)
+        if (!saved) throw error
+        return { ...saved, ...fallback(error) }
       }
     })
   }
@@ -123,17 +144,17 @@ export class Books {
   // search card is not a recorded book and must never invent a chapter.
   preview(hid:string,query:string,page:number,filters:Filters) {
     if(!this.owns(hid)||!Number.isInteger(page)||page<1||page>1000)return
-    if(!query&&!filterKey(filters)){
-      const shelf=this.read<Shelf>('discover')
-      return shelf&&[...shelf.trending,...shelf.updates,...shelf.newTitles].find(b=>b.hid===hid)
-    }
     const offset=(page-1)*24
     const first=Math.floor(offset/28)+1,last=Math.floor((offset+23)/28)+1
     for(let n=first;n<=last;n++){
-      const results=this.read<Search>(searchKey(query,n,filters))
+      const results=this.read<Search>(searchKey(query,n,filters),filters)
       const start=offset-(n-1)*28
       const found=results?.items.slice(Math.max(0,start),start+24).find(b=>b.hid===hid)
       if(found)return found
+    }
+    if(!query&&page===1&&ratingsOnly(filters)){
+      const shelf=this.read<Shelf>(shelfKey(filters),filters)
+      return shelf&&[...shelf.trending,...shelf.updates,...shelf.newTitles].find(b=>b.hid===hid)
     }
   }
 
@@ -187,11 +208,11 @@ export class Books {
   search(query: string, page: number, fresh = false, filters:Filters={}): Promise<Search> {
     const key = searchKey(query,page,filters)
     return this.once(key, async () => {
-      const old = this.read<Search>(key)
+      const old = this.read<Search>(key, filters)
       if (!fresh && old?.updated && Date.now() - old.updated < MAX_WAIT) return old
       try {
         const result = { ...await this.source.search(query, page, filters), updated: Date.now() }
-        this.save(key, result)
+        this.save(key, result, filters)
         const entries = fs.readdirSync(this.cacheRoot).filter(k => /^search-[\da-f]{64}\.json$/.test(k))
         if (entries.length > 75) {
           const ordered = entries.map(k => ({ k, stamp: fs.statSync(path.join(this.cacheRoot, k)).mtimeMs })).sort((a,b) => a.stamp-b.stamp)
@@ -201,19 +222,21 @@ export class Books {
       } catch (error) {
         if (old) return { ...old, ...fallback(error) }
         // A title-only fallback cannot honour genre exclusions, sort or ranges.
-        if (filterKey(filters)) throw error
-        const shelf = this.read<Shelf>('discover')
-        const catalogue = this.store.db.prepare(`SELECT s.* FROM series s LEFT JOIN book_state b ON b.hid=s.hid
-          WHERE COALESCE(json_extract(b.details,'$.contentRating'),'safe') IN ('safe','suggestive')
-          ORDER BY s.updated_at DESC`).all() as unknown as ReturnType<Store['listSeries']>
+        const needle = fold(query)
+        if (!ratingsOnly(filters) || !needle || page !== 1) throw error
+        const shelf = this.read<Shelf>(shelfKey(filters), filters)
+        const catalogue = this.store.db.prepare(`SELECT s.*, json_extract(b.details,'$.contentRating') AS contentRating
+          FROM series s LEFT JOIN book_state b ON b.hid=s.hid
+          WHERE COALESCE(json_extract(b.details,'$.contentRating'),?) IN (SELECT value FROM json_each(?))
+          ORDER BY s.updated_at DESC`).all(this.catalogue === 'comix' ? 'safe' : null, JSON.stringify(ratingsFor(filters))) as unknown as
+          (ReturnType<Store['listSeries']>[number] & {contentRating:string|null})[]
         const library: SourceSeries[] = catalogue.filter(s => this.owns(s.hid)).map(s => ({
-          hid: s.hid, title:s.title, altTitles:JSON.parse(s.alt_titles), originalLanguage:s.source_language, poster:{medium:s.poster_url},
+          hid: s.hid, title:s.title, contentRating:s.contentRating??undefined, altTitles:JSON.parse(s.alt_titles), originalLanguage:s.source_language, poster:{medium:s.poster_url},
           url:this.scope?.titleUrl(s.hid) ?? '/title/'+s.hid, status:s.status, type:'', synopsis:s.synopsis, latestChapter:this.store.listChapters(s.hid)[0]?.number ?? 0,
         }))
         const choices = [...library, ...(shelf ? [...shelf.trending, ...shelf.updates, ...shelf.newTitles] : [])]
-        const needle = fold(query)
-        const items = [...new Map(choices.filter(s => needle && [s.title, ...s.altTitles].some(n => fold(n).includes(needle))).map(s => [s.hid,s])).values()]
-        if (!items.length || page !== 1) throw error
+        const items = [...new Map(choices.filter(s => [s.title, ...s.altTitles].some(n => fold(n).includes(needle))).map(s => [s.hid,s])).values()]
+        if (!items.length) throw error
         return { items, meta: { page: 1, lastPage: 1, hasNext:false }, ...fallback(error), updated: shelf?.updated }
       }
     })
@@ -247,11 +270,27 @@ export class Books {
     })
   }
 
-  info(hid: string) {
+  private canRead(details: Partial<SourceSeries>, filters: Filters) {
+    const rating = details.contentRating
+    if (this.catalogue === 'comix' && (!rating || rating === 'unknown')) return true
+    return ratingsFor(filters).includes(rating ?? '')
+  }
+
+  // Check a deep link before fetching its manifest, without loading every
+  // translation group's chapter list on every reader poll.
+  allowsChapter(hid: string, filters: Filters) {
+    if (!this.owns(hid)) return false
+    const row = this.store.db.prepare("SELECT json_extract(details,'$.contentRating') AS rating FROM book_state WHERE hid=?")
+      .get(hid) as { rating?: string } | undefined
+    return this.canRead({ contentRating: row?.rating }, filters)
+  }
+
+  info(hid: string, filters?: Filters) {
     if (!this.owns(hid)) return
     const row = this.store.getSeries(hid)
     if (!row) return
     const { progress, details, saved } = this.state(hid)
+    if (filters && !this.canRead(details, filters)) return
     // Keep all releases addressable. Existing readers and whole-book jobs still get one per number.
     const editions = this.store.listChapters(hid)
       .filter(c => !this.scope || this.scope.validChapter(c.source_url, c.id, hid))
@@ -313,13 +352,19 @@ export class Books {
     return this.info(hid)!
   }
 
-  async load(hid: string, page = 1, query = '', refresh = false) {
+  async load(hid: string, page = 1, query = '', refresh = false, filters: Filters = {}) {
     if (!this.owns(hid)) throw new Error('作品編號無效')
     const existing = this.info(hid)
-    if (!query && !refresh && existing?.refreshed && Date.now()-existing.refreshed<MAX_WAIT &&
+    // Do not mistake a reader's narrower selection for a source revocation.
+    // Entries without a rating need a fresh lookup before we can use them.
+    const allowed = existing && this.canRead(existing.details, filters)
+    if (!allowed && existing?.details.contentRating) throw new Error('作品不符合所選分級。')
+    if (allowed && !query && !refresh && existing.refreshed && Date.now()-existing.refreshed<MAX_WAIT &&
         (existing.complete&&page<=existing.lastPage || existing.chapterPages?.[page])) return existing
-    const result = await this.once('book-' + hid + '-' + page + '-' + query, () => this.source.book(hid, page, query))
+    const key = 'book-' + shelfKey(filters) + '-' + hid + '-' + page + '-' + query
+    const result = await this.once(key, () => this.source.book(hid, page, query, filters))
     if (result.series.hid !== hid || result.page !== page) throw new Error('漫畫來源傳回不同作品或目錄頁。')
+    if (!this.canRead(result.series, filters)) throw new Error('作品不符合所選分級。')
     if (query && !result.chapters.length) throw new Error('找不到指定章節。')
     return this.record(result, query)
   }

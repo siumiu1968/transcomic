@@ -113,10 +113,41 @@ test('search keeps source pagination and ratings, pasting a link looks up exactl
   assert.equal(calls[1].searchParams.has('title'), false)
   assert.equal((await source.search('https://mangadex.org/title/' + chapterId)).items.length, 0)
   assert.equal((await source.search('https://mangadex.org/title/bad')).items.length, 0)
-  await assert.rejects(source.search('', 1, { content_rating: 'erotica' }), /篩選/)
+  await assert.rejects(source.search('', 1, { content_rating: 'unknown' }), /篩選/)
   await assert.rejects(source.search('', 1, { genres_in: '8' }), /篩選/)
   await assert.rejects(source.search('x', 359), /範圍/)
   assert.equal(calls.length, 3)
+})
+
+test('MangaDex scopes explicit ratings to search, direct links, discovery and chapter queries', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => (now += 600))
+  const ratings = ['safe', 'suggestive', 'erotica', 'pornographic']
+  const rows = [...ratings, 'unknown'].map((contentRating, index) => ({
+    ...title, id: index === 3 ? titleId : index + titleId.slice(1), attributes: { ...title.attributes, contentRating },
+  }))
+  const { source, calls } = fixture(t, url => {
+    if (url.pathname === '/manga') return collection(rows, url)
+    if (url.pathname === '/manga/' + titleId) return Response.json({ result: 'ok', data: rows[3] })
+  })
+  const all = await source.search('Daylight', 1, { content_rating: ratings.join(',') })
+  assert.deepEqual(all.items.map(item => item.contentRating), ratings)
+  assert.deepEqual(calls.at(-1)?.searchParams.getAll('contentRating[]'), ratings)
+  const only = { content_rating: 'pornographic' }
+  assert.deepEqual((await source.search(titleUrl)).items, [])
+  const found = await source.search(titleUrl, 1, only)
+  assert.deepEqual(found.items.map(item => item.contentRating), ['pornographic'])
+  assert.deepEqual(calls.at(-1)?.searchParams.getAll('contentRating[]'), ['pornographic'])
+  const hid = found.items[0].hid
+  assert.equal((await source.book(hid, 1, '', only)).chapters.length, 1)
+  assert.deepEqual(calls.at(-1)?.searchParams.getAll('contentRating[]'), ['pornographic'])
+  await assert.rejects(source.book(hid), /範圍/)
+  assert.equal(calls.filter(url => url.pathname === '/chapter').length, 1)
+  const shelf = await source.discover({ content_rating: 'safe,erotica' })
+  for (const items of [shelf.trending, shelf.updates, shelf.newTitles]) {
+    assert.deepEqual(items.map(item => item.contentRating), ['safe', 'erotica'])
+  }
+  assert.deepEqual((await source.search('Daylight')).items.map(item => item.contentRating), ['safe', 'suggestive'])
 })
 
 test('registered titles, releases, source pages, credits and real image dimensions survive reader restarts', async t => {

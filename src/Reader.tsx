@@ -174,8 +174,9 @@ function PageScrubber({page,label,total,jump,open}:{page:number;label:string|num
 
 interface Props { chapterId:number; go:Go;route:Route;status?:Status;refresh:()=>void;android:boolean }
 type Initial={data:ChapterData}|{error:unknown}
-async function readChapter(id:number,signal:AbortSignal){
-  const data=await api<ChapterData>('/chapters/'+id+'/pages',{signal})
+async function readChapter(id:number,signal:AbortSignal,rating?:string){
+  const query=rating?'?content_rating='+encodeURIComponent(rating):''
+  const data=await api<ChapterData>('/chapters/'+id+'/pages'+query,{signal})
   if(data.chapter?.id!==id||typeof data.series?.hid!=='string'||!data.series.hid||
      !Array.isArray(data.pages)||!data.pages.length||
      data.pages.some((page,i)=>page?.position!==i+1||typeof page.originalUrl!=='string'||!page.originalUrl))
@@ -188,12 +189,12 @@ export function Reader(props:Props&{ready:boolean;waitingError?:unknown}){
   const [initial,setInitial]=useState<Initial>()
   useEffect(()=>{
     const c=new AbortController()
-    void readChapter(props.chapterId,c.signal).then(
+    void readChapter(props.chapterId,c.signal,props.route.filters?.content_rating).then(
       data=>{if(!c.signal.aborted)setInitial({data})},
       error=>{if(!c.signal.aborted)setInitial({error})}
     )
     return()=>c.abort()
-  },[props.chapterId])
+  },[props.chapterId,props.route.filters?.content_rating])
   const {go,route,ready,waitingError}=props
   const back=useCallback(()=>{
     if(history.state?.transcomic)history.back()
@@ -321,13 +322,14 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
       setReload(v=>v+1)
     }
     const catalogue=async(hid:string)=>{
-      const res=await api<{book:Book}>('/books/'+hid+'?local=1',{signal:c.signal})
+      const rating=route.filters?.content_rating
+      const res=await api<{book:Book}>('/books/'+hid+'?local=1'+(rating?'&content_rating='+encodeURIComponent(rating):''),{signal:c.signal})
       if(!c.signal.aborted)setBook(res.book)
     }
     // Show local translations even when another source has not loaded.
     if(route.book)void catalogue(route.book).catch(()=>{})
     const load=async()=>{
-      if(reload||!initial)return readChapter(chapterId,c.signal)
+      if(reload||!initial)return readChapter(chapterId,c.signal,route.filters?.content_rating)
       if('error' in initial)throw initial.error
       return initial.data
     }
@@ -343,7 +345,7 @@ function Reading({chapterId,go,route,status,refresh,android,initial}:Props&{init
       if(d.series.hid!==route.book)void catalogue(d.series.hid).catch(()=>{})
     }).catch(e=>{if(!c.signal.aborted)setError(e)})
     return()=>{c.abort();clearTimeout(timer)}
-  },[chapterId,reload,route.book,android,initial])
+  },[chapterId,reload,route.book,route.filters?.content_rating,android,initial])
   useEffect(()=>{
     const prev=document.body.style.overflow
     document.body.style.overflow='hidden'

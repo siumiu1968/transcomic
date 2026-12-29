@@ -68,7 +68,9 @@ export function useMotion(root: RefObject<HTMLDivElement | null>) {
         const card = el.matches('.card,.resume>button')
         const delay = job ? Math.min(180,rows++ * 22) :
           card ? Math.round(cards++ * step) : Math.min(165,heads++ * (compact ? 45 : 55))
-        const lift = job ? 9 : card ? 16 : compact ? 14 : 20
+        // Cancelling a moving toolbar on pointerdown can move the button out
+        // from under the pointer before click. Fade in these controls in place.
+        const lift = el.matches('.quick,.search-head') ? 0 : job ? 9 : card ? 16 : compact ? 14 : 20
         play(el, [
           { opacity:0, translate:'0 '+lift+'px', scale:card ? '.966' : '1' },
           { opacity:1, translate:'0 0', scale:'1' },

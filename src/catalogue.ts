@@ -1,6 +1,7 @@
-import { sorts, type Filters } from '../server/filters'
+import { menus, sorts, split, type Filters } from '../server/filters'
 import { isMangaDexChapter, isMangaDexCover, isMangaDexHid, mangaDexChapterLink, mangaDexSorts, mangaDexTitleId } from '../server/mangadex-links'
 import { isAtsumaruChapter, isAtsumaruCover, isAtsumaruHid, atsumaruChapterLink, atsumaruSorts, atsumaruTitleId } from '../server/atsumaru-links'
+import { isMangaDotChapter, isMangaDotCover, isMangaDotHid, mangaDotChapterLink, mangaDotSorts, mangaDotTitleId } from '../server/mangadot-links'
 
 export const catalogues={
   comix:{name:'Comix',home:'https://comix.li/',sorts:Object.keys(sorts)},
@@ -13,6 +14,11 @@ export const catalogues={
     name:'Atsumaru',home:'https://atsu.moe/',sorts:atsumaruSorts,
     titlePath:'manga/',titleId:atsumaruTitleId,chapterLink:atsumaruChapterLink,
     isChapter:isAtsumaruChapter,isBook:isAtsumaruHid,isCover:isAtsumaruCover,
+  },
+  mangadot:{
+    name:'MangaDot',home:'https://mangadot.net/',sorts:mangaDotSorts,
+    titlePath:'manga/',titleId:mangaDotTitleId,chapterLink:mangaDotChapterLink,
+    isChapter:isMangaDotChapter,isBook:isMangaDotHid,isCover:isMangaDotCover,
   },
 } as const
 export type Catalogue = keyof typeof catalogues
@@ -52,7 +58,8 @@ export function catalogueFilters(source:Catalogue,filters:Filters):Filters {
   if(source==='comix')return filters
   const options:Filters={}
   if(catalogues[source].sorts.some(sort=>sort===filters.sort))options.sort=filters.sort
-  if(filters.content_rating==='safe'||filters.content_rating==='suggestive')options.content_rating=filters.content_rating
+  if(filters.content_rating&&split(filters.content_rating).every(id=>Object.hasOwn(menus.content_rating,id)))
+    options.content_rating=filters.content_rating
   return options
 }
 

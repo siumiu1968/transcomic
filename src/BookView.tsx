@@ -35,6 +35,8 @@ export function BookView({ android, hid, preview, go, route, status, jobs, refre
   const provider=bookCatalogue(hid)
   const catalogue=catalogues[provider]
   const origin=searchParams({...route,source:provider})
+  const rating=route.filters?.content_rating
+  const selection=rating?'content_rating='+encodeURIComponent(rating):''
   const [loading,setLoading]=useState(false)
   const [failure,setError]=useState<unknown>()
   const restricted=provider==='comix'&&failure instanceof SourceWait
@@ -82,6 +84,7 @@ export function BookView({ android, hid, preview, go, route, status, jobs, refre
       const load=async(page:number)=>{
         controller.signal.throwIfAborted()
         const qs=new URLSearchParams({page:String(page)})
+        if(rating)qs.set('content_rating',rating)
         if(options.number)qs.set('number',options.number)
         if(options.refresh&&page===1)qs.set('refresh','1')
         const result=await api<Data>('/books/'+hid+'?'+qs,init)
@@ -114,7 +117,7 @@ export function BookView({ android, hid, preview, go, route, status, jobs, refre
       await moreChapters(current,view.ascending,view.filter,view.goal,follow,view.group??readLocal<string>('group:'+hid,''))
     } catch(e){if(!controller.signal.aborted){setRetry(pending);setError(e)}}
     finally{if(!controller.signal.aborted)setLoading(false)}
-  },[hid,origin])
+  },[hid,origin,rating])
   // Only resume catalogue reads automatically.
   useAutoRecover(failure,()=>void fetchBook(retry),loading,!!retry)
   // The catalogue may have been imported on another device. On return,
@@ -128,7 +131,7 @@ export function BookView({ android, hid, preview, go, route, status, jobs, refre
       if(document.hidden||busy||!navigator.onLine||(!android&&document.documentElement.dataset.transcomicChrome==='1'))return
       busy=true
       try{
-        const {book:b}=await api<Data>('/books/'+hid+'?local=1',{signal})
+        const {book:b}=await api<Data>('/books/'+hid+'?local=1'+(selection?'&'+selection:''),{signal})
         if(signal.aborted||!b||b.series.hid!==hid||book&&b.refreshed<=book.refreshed&&b.loadedPages<=book.loadedPages)return
         setBook(b)
         if(b.complete){setError('');setRetry(undefined)}
@@ -139,7 +142,7 @@ export function BookView({ android, hid, preview, go, route, status, jobs, refre
     window.addEventListener('focus',check,{signal})
     if(android)window.addEventListener('transcomic:resume',check,{signal})
     return ()=>ctrl.abort()
-  },[android,hid,restricted,book])
+  },[android,hid,restricted,book,selection])
   useEffect(()=>{
     let mounted=true
     queueMicrotask(()=>{if(mounted)void fetchBook({init:true})})
@@ -152,11 +155,11 @@ export function BookView({ android, hid, preview, go, route, status, jobs, refre
     if(!following&&!last.current)return
     last.current=following
     return watchRead(async signal=>{
-      const {book:b}=await api<Data>('/books/'+hid+'?local=1',{signal})
+      const {book:b}=await api<Data>('/books/'+hid+'?local=1'+(selection?'&'+selection:''),{signal})
       if(b&&!signal.aborted)setBook(current=>current&&(current.refreshed>b.refreshed||current.refreshed===b.refreshed&&current.loadedPages>b.loadedPages)?current:b)
       return following
     },6000)
-  },[hid,following])
+  },[hid,following,selection])
   const chapters=book?editionRows(book,group):[]
   const mark=resumeMarks(book?[book.series]:[]).find(m=>m.hid===hid&&chapters.some(c=>c.id===m.id))
   const chosen=eligibleSelection(chapters,picked)
@@ -192,7 +195,7 @@ export function BookView({ android, hid, preview, go, route, status, jobs, refre
     if(!book||saving)return
     try{
       setSaving(true);setSaveError(undefined)
-      await api('/library/'+hid,{method:saved?'POST':'DELETE'})
+      await api('/library/'+hid+(saved&&selection?'?'+selection:''),{method:saved?'POST':'DELETE'})
       setBook(prev=>prev?{...prev,saved}:prev)
       notify(saved?'已加入書庫':'已移出書庫，閱讀進度及譯圖會保留。')
       refresh()

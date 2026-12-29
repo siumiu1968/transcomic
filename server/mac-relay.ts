@@ -249,7 +249,7 @@ export class MacRelay implements ComicSource {
       throw error
     }
   }
-  discover(){return this.source.discover()}
+  discover(filters?:Filters){return this.source.discover(filters)}
   suggest(type:TermType,text:string){return this.source.suggest(type,text)}
   async search(query:string,page=1,filters:Filters={}){
     if(!this.useMac())return this.source.search(query,page,filters)

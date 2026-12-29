@@ -2,6 +2,7 @@ import https from 'node:https'
 import { Readable } from 'node:stream'
 import { SocksProxyAgent } from 'socks-proxy-agent'
 import { isAtsumaruCover, isAtsumaruPage } from './atsumaru-links.js'
+import { isMangaDotCover, isMangaDotPage, isMangaDotHtml, isMangaDotJson } from './mangadot-links.js'
 
 // Only the catalogue adapter ever gets this transport. No global dispatcher,
 // connector cookies, account headers or changes to the model API's routes.
@@ -20,6 +21,7 @@ export function catalogueTransport(endpoint?: string) {
       options.redirect !== 'manual' || options.credentials !== 'omit') throw Error('不支援的目錄請求。')
     const url = new URL(input)
     if (url.username || url.password || url.hash || !(isAtsumaruCover(input) || isAtsumaruPage(input) ||
+      isMangaDotCover(input) || isMangaDotPage(input) || isMangaDotHtml(input) || isMangaDotJson(input) ||
       (url.origin === 'https://atsu.moe' && /^\/(?:api\/(?:manga\/(?:page|allChapters)|home2\/recentlyUpdated|read\/chapter)|collections\/manga\/documents\/search)$/.test(url.pathname)))) {
       throw Error('無效的目錄網址。')
     }

@@ -11,10 +11,10 @@ export interface VerificationState { pending:boolean; completed?:boolean }
 export interface ComicSource {
   current?():string|undefined
   verificationState?(focus:boolean):Promise<VerificationState>
-  discover(): Promise<Discover>
+  discover(filters?:Filters): Promise<Discover>
   search(query: string, page?: number, filters?:Filters): Promise<SearchPage>
   suggest(type:TermType, text:string):Promise<Term[]>
-  book(hid: string, page?: number, query?: string): Promise<BookPage>
+  book(hid: string, page?: number, query?: string, filters?:Filters): Promise<BookPage>
   getChapterPages(chapter: Pick<SourceChapter, 'id' | 'url'>): Promise<SourcePage[]>
   downloadSource(rawUrl: string, request?: SourceImageRequest): Promise<SourceImage>
   close(): Promise<void>
@@ -402,9 +402,9 @@ export class ComixClient implements ComicSource {
     return JSON.parse(raw).queries as Record<string, unknown>
   }
 
-  async discover(): Promise<Discover> {
+  async discover(filters:Filters={}): Promise<Discover> {
     return this.withTab('catalog', async ({ page }) => {
-      return discoverFrom(await this.initial(page, '/'))
+      return discoverFrom(await this.initial(page, '/'), filters)
     })
   }
 
