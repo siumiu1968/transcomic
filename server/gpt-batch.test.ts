@@ -1723,6 +1723,58 @@ test('only an independently verified, intact punctuation-only page keeps its ori
   assert.equal((await check(draft,page,true,[],'請檢查原文')).kind,'letter')
 })
 
+test('an independently verified silent page never acquires an ellipsis or an image charge',async t=>{
+  const {batch,store,model,sourcePages,log,blank}=await setup(t)
+  store.upsertPages(101,[source(1)])
+  store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+  const art=await sharp(blank).composite([{input:Buffer.from('<svg width="680" height="920"><path d="M0 600L320 250L680 800H0Z" fill="#764b38"/></svg>')}]).png().toBuffer()
+  sourcePages.original=async()=>art
+  const translate:typeof translatePanels=async()=>({...usage,pages:[{position:1,kind:'letter',lines:['上格中央・……'],effects:[]}]})
+  const verify:typeof proofread=async(pages,rows,context,key)=>proofread(pages,rows,context,key,async(_url,init)=>{
+    const body=JSON.parse(String(init?.body))
+    assert.ok(body.text.format.schema.properties.pages.items.required.includes('noText'))
+    assert.match(body.instructions,/tiny speech/)
+    log.proof++
+    return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify({
+      pages:[{position:1,complete:true,noText:true,changes:[{line:1,translation:'…'}]}]})}]}]})
+  })
+  Object.assign(model,{translate,proofread:verify})
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle()
+  assert.equal(job.status,'completed')
+  assert.deepEqual([log.proof,job.skipped_pages,job.generated,log.edits,log.reviewed],[1,1,0,0,0])
+  assert.equal(store.db.prepare('SELECT count(*) n FROM gpt_requests WHERE job_id=? AND model=?').get(job.id,imageModel)?.n,0)
+  const record=batch.pages(101,store.listPages(101)).get(1)
+  assert.ok(record);assert.equal(record.url,undefined);assert.deepEqual(record.notes,[])
+  assert.deepEqual((await batch.correctionContext(101,1)).lines,[])
+})
+
+test('a silent target ignores suggested punctuation from context only after intact independent proof',async()=>{
+  const image=await sharp({create:{width:90,height:135,channels:3,background:'#aca'}}).png().toBuffer()
+  const page:DirectPage={position:5,image,width:90,height:135,blank:false}
+  const context:StoryContext={story,number:3,terms:[],recent:['船長，快走！'],edges:[{side:'previous',image,joined:true}]}
+  const art:Lettering={position:5,kind:'art',lines:[],effects:[]}
+  const row:Lettering={...art,kind:'letter',lines:['上格中央・……']}
+  const check=async(draft=art,noText=true,complete=true,translation='……',p=page,feedback='')=>{
+    const changes=[{line:1,translation}]
+    const send=async()=>Response.json({status:'completed',output:[{content:[{type:'output_text',
+      text:JSON.stringify({pages:[{position:5,complete,noText,changes}]})}]}]})
+    return (await proofread([p],[draft],context,settings.key,send,feedback)).pages[0]
+  }
+  assert.deepEqual(await check(),{...art,journal:[]})
+  assert.equal((await check(art,false)).kind,'unclear')
+  assert.equal((await check(art,true,false)).kind,'unclear')
+  assert.equal((await check(art,true,true,'不！')).kind,'unclear')
+  assert.equal((await check({...art,kind:'unclear'})).kind,'unclear')
+  assert.equal((await check(row,false)).kind,'unclear')
+  assert.deepEqual((await check(row,false,true,'不！')).lines,['上格中央・不！'])
+  const tiny=await check({...row,lines:['左上・咦？']})
+  assert.equal(tiny.kind,'unclear');assert.deepEqual(tiny.lines,['左上・咦？'])
+  assert.equal((await check({...row,effects:[{essential:true,translation:'槍響',bounds:[1,1,40,40],space:[2,2,30,30]}]})).kind,'letter')
+  assert.equal((await check(row,true,true,'……',{...page,seams:[{image,upper:4,lower:5,cut:[1]}]})).kind,'letter')
+  assert.equal((await check(row,true,true,'……',page,'漏了一句')).kind,'letter')
+})
+
 test('wrong, missing and repeated review positions never pass as a matched pair',async()=>{
   const image=await sharp({create:{width:90,height:135,channels:3,background:'white'}}).png().toBuffer()
   const pages=[11,12].map(position=>({position,width:90,height:135,image,blank:false}))

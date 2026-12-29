@@ -175,9 +175,17 @@ const proofFields={
   changes:{type:'array',items:{type:'object',additionalProperties:false,required:['line','translation'],
     properties:{line:{type:'integer'},translation:text}}},
 }
-type Proof={position:number;complete:boolean;changes:{line:number;translation:string}[]}
+type Proof={position:number;complete:boolean;noText?:boolean;changes:{line:number;translation:string}[]}
+
+const marks=(value:string)=>/^[…⋯⋮︙‥！!？?.。]+$/u.test(value.trim())
+const intact=(page:DirectPage,row:Lettering)=>!page.adjusted&&!page.seams?.length&&!page.continuationProof&&!page.remainderProof&&
+  !row.effects.length&&!row.paired&&!row.aligned?.length&&!row.checkedAgainst&&!row.remainder&&
+  [row.previousCut,row.nextCut].every(edge=>!edge||edge==='none')
+const onlyMarks=(lines:string[])=>lines.every(line=>marks(placedLine(line).text))
 
 export async function proofread(original:DirectPage[],draft:Lettering[],context:StoryContext,key:string,request=fetch,feedback=''){
+  const checkMarks=!feedback&&original.length===1&&draft.length===1&&intact(original[0],draft[0])&&
+    (draft[0].kind==='art'&&!draft[0].lines.length||draft[0].kind==='letter'&&draft[0].lines.length===1&&onlyMarks(draft[0].lines))
   const pair=joinedCut(original)
   const joined=pair?await joinedOriginal(original):undefined
   const instructions=[
@@ -201,6 +209,7 @@ export async function proofread(original:DirectPage[],draft:Lettering[],context:
     'Check each possibleConflict against the original and the speaker. Use the established name for the same entity. Do not substitute homonyms or ordinary words. For an ambiguous identity, flag it as incomplete.',
     'Report changes for vernacular Cantonese, name inconsistencies or clear meaning errors. Correct colloquial Cantonese dialogue to written Chinese without changing its meaning. A standalone grunt is not dialect. line is the 1-based index within that page. translation must be only the replacement text in written Traditional Chinese for that one box, with no location, source text, speaker label or explanation. Do not reword good translations. No changes when correct.',
     'complete=true if the draft including your corrections covers the visible script faithfully. Set false if you cannot read it, an entire caption is missing, the draft invented a balloon, or an art-only page actually includes dialogue. Ignore watermarks, credits, page numbers, and stylized sound effects. The notes or glossary must not be printed on the page.',
+    ...(checkMarks?['Inspect the target original independently of recent dialogue and referenceOnly neighbors. Set noText=true only if the target has no text to translate, including when punctuation alone is visible. Rule out tiny speech, captions, meaningful effects, clipped or uncertain lettering first. Never invent a balloon or ellipsis for silence. With noText=true, leave the source untouched and return complete=true, changes=[] even if the proposed punctuation is absent. For any doubt set noText=false and complete=false.']:[]),
   ].join(' ')
   const scene=sceneContext(context)
   const content:Record<string,unknown>[]=[{type:'input_text',text:JSON.stringify({...scene,unverifiedConcern:feedback||undefined})}]
@@ -218,7 +227,8 @@ export async function proofread(original:DirectPage[],draft:Lettering[],context:
   for(const page of original)if(page.remainderProof)content.push(
     {type:'input_text',text:'Original joined edge, then the same edge with the protected neighbor already translated. The target is the '+(page.position===page.seams?.[0].upper?'upper':'lower')+' half.'},
     inputImage(page.remainderProof.before),inputImage(page.remainderProof.after))
-  const {result,inputTokens,outputTokens}=await vision(pageSchema(original,proofFields),'verify_translation',instructions,content,key,request,context.model)
+  const fields=checkMarks?{...proofFields,noText:{type:'boolean'}}:proofFields
+  const {result,inputTokens,outputTokens}=await vision(pageSchema(original,fields),'verify_translation',instructions,content,key,request,context.model)
   const reports=result.pages as Proof[]
   if(!Array.isArray(reports)||reports.length!==original.length)throw new PageProblem('核對頁數不符。')
   const pages=draft.map((row,i):Lettering=>{
@@ -227,6 +237,12 @@ export async function proofread(original:DirectPage[],draft:Lettering[],context:
     const lines=[...row.lines],seen=new Set<number>()
     const unresolved={...row,kind:'unclear' as const,journal:[]}
     if(check.complete!==true)return unresolved
+    // A proposed ellipsis does not authorize drawing a new balloon on intact artwork.
+    if(checkMarks&&check.noText===true){
+      if(check.changes.length>1||check.changes.some(e=>e?.line!==1||typeof e.translation!=='string'||
+        e.translation.length>360||/[\r\n]/u.test(e.translation)||!marks(e.translation)))return unresolved
+      return {position:row.position,kind:'art',lines:[],effects:[],journal:[]}
+    }
     for(const edit of check.changes){
       const n=edit.line-1,value=edit.translation?.trim()
       if(!Number.isSafeInteger(edit.line)||!lines[n]||seen.has(n)||!value||value.length>360||/[・<>\r\n]/u.test(value))return unresolved
@@ -237,10 +253,9 @@ export async function proofread(original:DirectPage[],draft:Lettering[],context:
     // A verified punctuation-only reaction is already legible. Do not
     // discard a repair, connected text or a line that needed correction.
     const page=original[i]
-    if(!feedback&&row.kind==='letter'&&!check.changes.length&&!row.effects.length&&
-      !page.adjusted&&!page.seams?.length&&!row.paired&&!row.aligned?.length&&
-      [row.previousCut,row.nextCut].every(edge=>!edge||edge==='none')&&
-      lines.length&&lines.every(line=>/^[…⋯⋮︙‥！!？?.。]+$/u.test(placedLine(line).text.trim())))
+    if(checkMarks&&check.noText===false&&onlyMarks(lines))return unresolved
+    if(!feedback&&original.length===1&&intact(page,row)&&!onlyMarks(row.lines)&&onlyMarks(lines))return unresolved
+    if(!feedback&&row.kind==='letter'&&!check.changes.length&&intact(page,row)&&lines.length&&onlyMarks(lines))
       return {position:row.position,kind:'art',lines:[],effects:[],journal:[]}
     const journal=row.journal?.filter(note=>lines.some(s=>s.split('・').slice(1).join('・').includes(note.choice)))
     return {...row,lines,journal}
