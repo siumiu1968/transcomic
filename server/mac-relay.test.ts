@@ -213,6 +213,41 @@ test('a stalled page yields to its neighbour and gets one remaining-budget attem
   assert.equal((await post('reply/'+a.id,image)).status,410)
 })
 
+test('only dispatched paired translation pages can finish uploading after the reader deadline',async t=>{
+  const {relay,run,poll,post,calls}=fixture(t)
+  const image=await sharp({create:{width:12,height:8,channels:3,background:'white'}}).png().toBuffer()
+  await poll()
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()})
+  const read=(pagePosition:number)=>relay.downloadSource('',{chapterUrl:chapter.url,pagePosition})
+  const reads=run(()=>Promise.allSettled([read(1),relay.paired(()=>read(2)),relay.paired(()=>read(3))]))
+  const reader=await poll(),background=await poll()
+  assert.equal(reader.task.position,1)
+  assert.equal(background.task.position,2)
+  assert.equal(background.ttl,reader.ttl)
+  t.mock.timers.tick(25_000)
+  assert.equal((await post('reply/'+reader.id,image)).status,410)
+  assert.equal((await post('reply/'+background.id,image)).status,204)
+  const result=await reads
+  assert.deepEqual(result.map(r=>r.status),['rejected','fulfilled','rejected'])
+  assert.ok(result[1].status==='fulfilled'&&result[1].value.body.equals(image))
+  assert.equal(calls(),0)
+})
+
+test('late Mac timeout reports never grant another read or bypass the upload limit',async t=>{
+  const {relay,run,poll,post,calls}=fixture(t)
+  await poll()
+  t.mock.timers.enable({apis:['Date','setTimeout'],now:Date.now()})
+  const reads=run(()=>relay.paired(()=>Promise.allSettled([4,5].map(pagePosition=>
+    relay.downloadSource('',{chapterUrl:chapter.url,pagePosition})))))
+  const a=await poll(),b=await poll()
+  t.mock.timers.tick(25_000)
+  assert.equal((await post('reply/'+a.id,{error:'timeout'})).status,204)
+  t.mock.timers.tick(20_001)
+  assert.equal((await post('reply/'+b.id,{error:'timeout'})).status,410)
+  for(const r of await reads)assert.ok(r.status==='rejected'&&r.reason.name==='TimeoutError')
+  assert.equal(calls(),0)
+})
+
 test('verification stops all outstanding pages without a timeout retry or a fallback',async t=>{
   const {relay,post,run,poll,calls}=fixture(t)
   await poll()
