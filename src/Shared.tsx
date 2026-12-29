@@ -38,8 +38,10 @@ export function VerifyComix({retry,children,alternative}:{retry:()=>void;childre
   const resume=useRef(retry)
   const accepted=useRef(false)
   const [manual,setManual]=useState(false)
-  const [phase,setPhase]=useState<'checking'|'pending'|'closed'>('checking')
-  const [mac,setMac]=useState(false)
+  const [phase,setPhase]=useState<'checking'|'pending'|'offline'|'ready'|'closed'>('checking')
+  const seenMac=useRef(false)
+  const previous=useRef<'mac'|'offline'|undefined>(undefined)
+  const localMac=/Macintosh/.test(navigator.userAgent)&&/Chrome\//.test(navigator.userAgent)&&!/TransComicAndroid|Edg\//.test(navigator.userAgent)
   const [focus,setFocus]=useState(0)
   useLayoutEffect(()=>{resume.current=retry},[retry])
   useEffect(()=>{
@@ -52,8 +54,17 @@ export function VerifyComix({retry,children,alternative}:{retry:()=>void;childre
       raise=false
       const state=await request
       if(signal.aborted)return false
-      if(state.pending){setMac(!!state.mac);setPhase('pending');return true}
-      if(state.completed&&!accepted.current){
+      const was=previous.current
+      previous.current=state.mac?'mac':'offline'
+      if(state.mac)seenMac.current=true
+      if(!state.mac&&(state.pending||seenMac.current)){
+        setPhase('offline')
+        return true
+      }
+      if(state.pending){setPhase('pending');return true}
+      // Reconnection alone does not prove that this request was verified.
+      if(state.mac&&was==='offline')setPhase('ready')
+      else if(state.completed&&!accepted.current){
         accepted.current=true
         resume.current()
       }else setPhase('closed')
@@ -62,9 +73,13 @@ export function VerifyComix({retry,children,alternative}:{retry:()=>void;childre
   },[focus,manual])
   if(manual||phase==='closed')return children
   return <div role="status" className="notice verify-comix">
-    <span>{phase==='checking'?'正在確認驗證狀態…':mac?'請在 Mac 的 Chrome 完成驗證，完成後會自動載入。':'私人桌面通過驗證後會自動載入。'}</span>
+    <span>{phase==='checking'?'正在確認驗證狀態…':
+      phase==='pending'?'請在 Mac 的 Chrome 完成 Comix 驗證，完成後會自動載入。':
+      phase==='ready'?'Mac 轉接已連線。':seenMac.current?'Mac 轉接已中斷，請在 Mac 的 Chrome 重新連線。':'Comix 需要驗證。請在 Mac 的 Chrome 開啟轉接。'}</span>
     <div className="import-actions">
-      {phase==='pending'&&<button type="button" className="secondary" onClick={()=>{setPhase('checking');setFocus(n=>n+1)}}>{mac?'顯示驗證分頁':'顯示驗證視窗'}</button>}
+      {phase==='pending'&&<button type="button" className="secondary" onClick={()=>{setPhase('checking');setFocus(n=>n+1)}}>顯示驗證分頁</button>}
+      {phase==='offline'&&localMac&&<a className="secondary" href="/transcomic/mac.html" target="_blank" rel="noopener noreferrer">開啟 Mac 轉接</a>}
+      {phase==='ready'&&<button type="button" className="secondary" onClick={retry}>繼續載入</button>}
       {alternative==='chrome'?<button type="button" className="quiet" onClick={()=>setManual(true)}>改用 Chrome</button>:
         alternative&&<a className="quiet" href={alternative.url} target="_self" rel="noreferrer">開啟 Comix</a>}
     </div>

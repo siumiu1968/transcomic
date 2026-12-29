@@ -430,7 +430,7 @@ test('reader resumes the manifest and the visible image only when the private co
   let checks=0,manifests=0,pages=0
   await page.route('**/api/comix/verification',route=>{
     assert.equal(route.request().postDataJSON().focus,false)
-    return route.fulfill({json:++checks%2?{pending:true}:{pending:false,completed:true}})
+    return route.fulfill({json:++checks%2?{pending:true,mac:true}:{pending:false,completed:true,mac:true}})
   })
   await page.route('**/chapters/42/pages',route=>++manifests===1?blocked(route):route.fulfill({json:rows}))
   await page.route(/\/source-image\?chapterId=42&position=1/,route=>++pages===1?blocked(route):route.fulfill({body:picture,contentType:'image/webp'}))

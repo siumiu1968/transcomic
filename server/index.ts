@@ -3,7 +3,7 @@ import path from 'node:path'
 import express, { type NextFunction, type Request, type Response } from 'express'
 import { config } from './config.js'
 import { ComixClient, getComixStatus, SourcePause } from './comix.js'
-import { LinkedSource, publicVerification } from './bridge.js'
+import { LinkedSource } from './bridge.js'
 import { MacRelay } from './mac-relay.js'
 import { accountId, Accounts, type Shelf } from './accounts.js'
 import type { Books } from './books.js'
@@ -251,8 +251,7 @@ app.post('/transcomic/api/comix/verification',asyncRoute(async(request,response)
     response.status(400).json({error:'驗證要求無效。'})
     return
   }
-  const state=await comix.verificationState(body.focus)
-  response.json({...publicVerification(state),...(comix.connected()&&{mac:true})})
+  response.json(await comix.verificationState(body.focus))
 }))
 
 // Premium always requires the trusted highest-admin assertion, including local auth-off mode.

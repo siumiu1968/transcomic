@@ -13,9 +13,9 @@ const book={title:'範例',page:1,total:1,links:[{href:'/title/ab-sample/45-chap
 const chapter={id:45,url:book.links[0].href}
 const device=randomUUID()
 const headers={'Sec-Fetch-Site':'same-origin','X-Transcomic-Scope':'A','X-Transcomic-Device':device}
-function fixture(t:TestContext){
+function fixture(t:TestContext,verificationState?:ComicSource['verificationState']){
   let calls=0
-  const other={async book(){calls++;throw Error('未配對')},async close(){}} as unknown as ComicSource
+  const other={verificationState,async book(){calls++;throw Error('未配對')},async close(){}} as unknown as ComicSource
   const relay=new MacRelay(other,{getChapter:()=>undefined} as unknown as Store,()=>undefined)
   const app=express()
   let requests=0
@@ -62,6 +62,22 @@ test('Mac only dispatches scoped same-origin admin jobs once and rejects duplica
   assert.equal(calls(),1)
   assert.deepEqual(await poll(),{connected:true})
 })
+test('a stale verification button never raises the server browser or accepts a different connection',async t=>{
+  const focus:boolean[]=[]
+  const waiting=Promise.withResolvers<{pending:boolean;completed:boolean}>()
+  const {relay,post,run,poll}=fixture(t,async value=>{focus.push(value);return waiting.promise})
+  const checking=run(()=>relay.verificationState(false))
+  await poll()
+  waiting.resolve({pending:false,completed:true})
+  assert.deepEqual(await checking,{pending:true})
+  const mac=run(()=>relay.verificationState(true))
+  assert.equal((await poll()).task.focus,true)
+  await post('disconnect')
+  assert.deepEqual(await mac,{pending:true})
+  assert.deepEqual(await run(()=>relay.verificationState(true)),{pending:true})
+  assert.deepEqual(focus,[false,false])
+  assert.deepEqual(await run(()=>relay.verificationState(false)),{pending:false,completed:true})
+})
 test('Mac validates visible search, chapter, dimensions, binary image and verification',async t=>{
   const {relay,post,run,poll,calls}=fixture(t)
   await poll()
@@ -95,7 +111,7 @@ test('Mac validates visible search, chapter, dimensions, binary image and verifi
   await verifying
   const state=run(()=>relay.verificationState(true))
   assert.equal((await send({data:{pending:true,private:'test'}})).focus,true)
-  assert.deepEqual(await state,{pending:true})
+  assert.deepEqual(await state,{pending:true,mac:true})
   const denied=assert.rejects(run(()=>relay.book('ab')),/上限/)
   await send({error:'rate'})
   await denied
