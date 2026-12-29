@@ -235,14 +235,14 @@ test('only dispatched paired translation pages can finish uploading after the re
   assert.equal(calls(),0)
 })
 
-test('the upload window follows each paired job in a mixed burst without increasing its read deadline',async t=>{
+test('only paired jobs receive extra capture and upload time in a mixed burst',async t=>{
   const {relay,run,poll,post}=fixture(t)
   await poll()
   const read=(pagePosition:number)=>relay.downloadSource('',{chapterUrl:chapter.url,pagePosition})
   const reads=run(()=>Promise.allSettled([relay.paired(()=>read(1)),read(2),relay.paired(()=>read(3)),read(4)]))
   const job=await (await post('poll',undefined,{'X-Transcomic-Batch':'1'})).json()
   const burst=[job,...job.others]
-  assert.deepEqual(burst.map(j=>j.ttl),[5500,9000,12500,16000])
+  assert.deepEqual(burst.map(j=>j.ttl),[12000,9000,17000,16000])
   assert.deepEqual(burst.map(j=>j.uploadTtl!==undefined),[true,false,true,false])
   for(const j of [job,job.others[1]])assert.ok(j.uploadTtl>24_000&&j.uploadTtl<=44_200)
   await post('disconnect')
