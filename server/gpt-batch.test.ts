@@ -807,16 +807,21 @@ test('retrying an unresolved cut keeps both halves at proof even for an empty co
     const read:typeof translatePanels=async(pages,ctx,key,_request,focus)=>translatePanels(pages,ctx,key,async(_url,init)=>{
       reads.push(pages.map(p=>p.position))
       if(retry){
-        assert.match(JSON.parse(String(init?.body)).instructions,/position 1 nextCut and position 2 previousCut/)
+        const body=JSON.parse(String(init?.body))
+        assert.deepEqual(body.text.format.schema.properties.crossing.properties.place.enum,['upper','lower','decoration','unreadable'])
+        assert.equal(body.text.format.schema.properties.pages.items.properties.previousCut,undefined)
+        assert.match(body.instructions,/only in crossing/)
         await checkJoined(init)
       }
-      const result={pages:pages.map(({position})=>({position,kind:retry&&position===2?'letter':'art',
-        seam:'none',effects:[],decisions:[],lines:retry&&position===2?['上緣・全速前進！']:[],
-        previousCut:retry&&position===2?'owner':'none',nextCut:retry&&position===1?'continuation':'none'}))}
+      const result={crossing:retry?{place:'lower',translation:'全速前進！'}:undefined,
+        pages:pages.map(({position})=>({position,kind:'art',seam:'none',effects:[],decisions:[],lines:[],
+        previousCut:'none',nextCut:'none'}))}
       return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(result)}]}]})
     },focus)
     const proof:typeof proofread=async(pages,rows,ctx,key)=>proofread(pages,rows,ctx,key,async(_url,init)=>{
       proofs.push(pages.map(p=>p.position))
+      assert.deepEqual(rows.map(p=>[p.kind,p.lines,p.previousCut,p.nextCut]),
+        [['art',[],'none','continuation'],['letter',['上緣・全速前進！'],'owner','none']])
       assert.match(JSON.parse(String(init?.body)).instructions,/A continuation may have no lines/)
       await checkJoined(init)
       const result={pages:rows.map(({position})=>({position,complete:!reject||position!==1,changes:[]}))}
@@ -834,6 +839,28 @@ test('retrying an unresolved cut keeps both halves at proof even for an empty co
     assert.deepEqual(proofs,[[1,2]])
     assert.equal(log.edits,reject?0:1)
     assert.deepEqual([...batch.pages(101,store.listPages(101)).keys()],[3])
+  }
+})
+
+test('a single verified crossing is placed once in reading order, malformed and conflicting assignments stay unresolved',async t=>{
+  const {originals}=await cutCaption(t)
+  for(const place of ['upper','lower','unreadable','decoration','other','missing','duplicate','dialect','conflict','decoratedText']){
+    const edge={image:originals[0],upper:17,lower:18,cut:[45,50,68,70],owner:place==='conflict'?18:undefined}
+    const pages=originals.map((image,i)=>({position:i+17,width:400,height:800,image,blank:false,seams:[edge]}))
+    const lines=['上方・他們來了。','下方・快走！']
+    const result=await translatePanels(pages,{story,number:1,terms:[]},settings.key,async()=>{
+      const crossing=place==='missing'?undefined:{
+        place:['duplicate','conflict','dialect'].includes(place)?'upper':place==='decoratedText'?'decoration':place,
+        translation:['decoration','unreadable'].includes(place)?'':place==='duplicate'?'快 走!':place==='dialect'?'佢哋嚟咗。':'是船長！'}
+      const body={crossing,pages:pages.map(({position},i)=>({position,kind:'letter',lines:[lines[i]],effects:[],seam:i?'previous':'next',decisions:[]}))}
+      return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(body)}]}]})
+    },true)
+    const [a,b]=result.pages
+    if(place==='upper'||place==='lower'){
+      assert.deepEqual([a.nextCut,b.previousCut],place==='upper'?['owner','continuation']:['continuation','owner'])
+      assert.deepEqual([...a.lines,...b.lines],[lines[0],place==='upper'?'下緣・是船長！':'上緣・是船長！',lines[1]])
+    }else if(place==='decoration')assert.deepEqual([a.nextCut,b.previousCut],['decoration','decoration'])
+    else assert.ok(result.pages.every(p=>p.kind==='unclear'),place)
   }
 })
 
