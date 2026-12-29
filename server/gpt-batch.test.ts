@@ -216,6 +216,33 @@ test('a persistently slow paired page yields after a warm retry without spending
   }finally{await reader.stop()}
 })
 
+test('a paired chapter gets one warm retry each time it regains a busy tab, with backoff between turns',async t=>{
+  const {store,batch,images,config,model,dir,blank}=await setup(t,{blank:true})
+  await batch.stop()
+  let now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  const visits:number[]=[]
+  const reader=new GptBatch(store,dir,{
+    prepare:async id=>{visits.push(id);throw Error('Comix 在這部 Mac 載入頁面逾時。')},
+    original:async()=>blank,
+  },images,config,model,{chapters:3,requests:2},{current:()=>'same',connected:()=>true,run:(_,f)=>f()})
+  try{
+    const ids=[101,102,103],jobs=reader.enqueue(ids).jobs
+    const delays:number[]=[]
+    for(let i=0;i<12;i++){
+      if(i){now+=15_000;reader.enqueue(ids)}
+      await reader.idle()
+      const job=jobs.find(j=>j.chapter_id===visits.at(-1))!
+      delays.push(job.retry_at-now)
+      assert.equal(job.attempts,0)
+    }
+    const turn=[101,101,102,102,103,103]
+    assert.deepEqual(visits,[...turn,...turn])
+    assert.deepEqual(delays,[15,30,15,30,15,30,15,120,15,120,15,120].map(s=>s*1000))
+    assert.equal(store.db.prepare('SELECT count(*) n FROM gpt_requests').get()?.n,0)
+  }finally{await reader.stop()}
+})
+
 test('a restriction on a native source respects its deadline across restarts without blocking another source',async t=>{
   const {store,batch,sourcePages,model,dir,images,config}=await setup(t,{blank:true})
   store.db.exec("UPDATE chapters SET source_url='https://atsu.moe/read/a/'||id WHERE id IN (101,102)")
