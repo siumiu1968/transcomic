@@ -5,8 +5,9 @@
   if(!state||!detail||!toggle||!focus||document.title!=='Mac 轉接 · TransComic')return
   const base='/transcomic/api/mac/'
   const active='這部 Mac 正在處理同一帳戶的 Comix 搜尋、封面、目錄和漫畫頁。關閉分頁即可停止轉接。'
+  const legacy='封面尚未轉接。請在 Chrome 的擴充功能頁面重新載入「TransComic · Mac 轉接」。'
   const device=crypto.randomUUID()
-  let port,scope,controller,timer,heartbeat,paused=false,waiting=false,retries=0,paired=false
+  let port,scope,controller,timer,heartbeat,paused=false,waiting=false,retries=0,paired=false,covers=false
   const show=(key,label,text)=>{
     state.dataset.state=key
     if(state.textContent!==label)state.textContent=label
@@ -16,7 +17,7 @@
     toggle.textContent=paused?'繼續轉接':'暫停轉接'
   }
   const display=()=>waiting?show('verify','等待驗證','請在這部 Mac 的 Comix 分頁完成驗證，然後返回閱讀。'):
-    show('online','已連線',active)
+    show('online','已連線',covers?active:legacy)
   const headers=()=>({'X-Transcomic-Scope':scope,'X-Transcomic-Device':device})
   const stop=(notify=true,keepPort=false)=>{
     controller?.abort()
@@ -43,7 +44,8 @@
   async function request(action,signal,body){
     const response=await fetch(base+action,{
       method:action==='status'?'GET':'POST',
-      headers:{...(scope?headers():{}),...(action==='poll'?{'X-Transcomic-Batch':'1','X-Transcomic-Covers':'1'}:{}),
+      headers:{...(scope?headers():{}),...(action==='poll'?{'X-Transcomic-Batch':'1'}:{}),
+        ...(action==='poll'&&covers?{'X-Transcomic-Covers':'1'}:{}),
         ...(body?{'Content-Type':body instanceof Uint8Array?'application/octet-stream':'application/json'}:{})},
       credentials:'same-origin',redirect:'manual',cache:'no-store',body,
       signal:AbortSignal.any([signal,AbortSignal.timeout(24_000)])
@@ -89,6 +91,7 @@
     show('wait','正在連線','正在確認 TransComic 帳戶。')
     try{
       if(!port){
+        covers=false
         const channel=port=chrome.runtime.connect({name:'mac-reader'})
         const ready=new Promise(resolve=>{
           channel.onDisconnect.addListener(()=>{
@@ -105,7 +108,7 @@
               resolve(false)
               return
             }
-            if(msg.kind==='ready'){resolve(true);return}
+            if(msg.kind==='ready'){covers=msg.covers===true;resolve(true);return}
             // The owned tab can finish verification while the HTTP poll is
             // reconnecting. Keep its state without reporting a connection yet.
             if(msg.kind==='verify'){
