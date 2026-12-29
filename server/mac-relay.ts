@@ -3,18 +3,21 @@ import { randomUUID } from 'node:crypto'
 import express, {type Request} from 'express'
 import sharp from 'sharp'
 import { allowedOperation, publicVerification, type Operation } from './bridge.js'
-import { COMIX, allowedCover, browsePath, parseSeries, type SearchPage } from './catalog.js'
+import { COMIX, allowedCover, browsePath, legacyCover, parseSeries, type SearchPage } from './catalog.js'
 import { checkedCatalogue, maxPage } from './chrome-import.js'
 import { checkAccess, SourcePause, verificationMessage, type ComicSource, type SourceImageRequest } from './comix.js'
 import { menus, ratingsFor, type Filters, type TermType } from './filters.js'
 import type { Store } from './db.js'
 import type { SourceChapter, SourceSeries } from './types.js'
 
-type Task=Exclude<Operation,{op:'suggest'|'cover'|'discover'}>
+type Task=Exclude<Operation,{op:'suggest'|'discover'}>
 type Work={id:string;task:Task;expires:number;sent:boolean;finish:(value:unknown)=>void;fail:(error:Error)=>void}
 type Reply={data?:unknown;error?:unknown}
-type Link={device:string;timer:NodeJS.Timeout;jobs:Map<string,Work>;wake?:(superseded?:boolean)=>void}
+type Link={device:string;covers:boolean;timer:NodeJS.Timeout;jobs:Map<string,Work>;wake?:(superseded?:boolean)=>void}
 const offline='Comix 無法連接這部 Mac，請確認 Chrome 已開啟轉接。'
+export class MacVerification extends SourcePause {
+  constructor(){super(verificationMessage,0)}
+}
 class PageTimeout extends Error {
   constructor(){super('Comix 在這部 Mac 載入頁面逾時。');this.name='TimeoutError'}
 }
@@ -49,6 +52,7 @@ export class MacRelay implements ComicSource {
   private readonly pairedReader=new AsyncLocalStorage<boolean>()
   private readonly links=new Map<string,Link>()
   private readonly pauses=new Map<string,SourcePause>()
+  private readonly coverPauses=new Map<string,SourcePause>()
   private readonly previews=new Map<string,SourceSeries>()
   constructor(private source:ComicSource,private store:Store,private known:(hid:string)=>SourceSeries|undefined){}
   run<T>(id:string,fn:()=>T){return this.account.run(id,fn)}
@@ -84,7 +88,7 @@ export class MacRelay implements ComicSource {
         res.status(403).end();return
       }
       if(req.method==='GET'&&req.path==='/status'){
-        res.json({available:true,connected:this.connected()});return
+        res.json({available:true,connected:this.connected(),covers:this.links.get(id)?.covers===true});return
       }
       const device=req.get('X-Transcomic-Device')??''
       if(req.method!=='POST'||req.get('X-Transcomic-Scope')!==id||!devicePattern.test(device)){
@@ -98,8 +102,9 @@ export class MacRelay implements ComicSource {
     api.post('/poll',async (req,res)=>{
       const id=res.locals.accountId
       let link=this.links.get(id)
+      const covers=req.get('X-Transcomic-Covers')==='1'
       if(!link){
-        const created:Link={device:req.get('X-Transcomic-Device')!,jobs:new Map(),
+        const created:Link={device:req.get('X-Transcomic-Device')!,covers,jobs:new Map(),
           timer:setTimeout(()=>this.disconnect(id,created),35_000).unref()}
         this.links.set(id,created)
         res.json({connected:true});return
@@ -107,8 +112,11 @@ export class MacRelay implements ComicSource {
       link.timer.refresh()
       const take=()=>{
         const jobs=[...link.jobs.values()]
-        return jobs.find(j=>!j.sent&&j.task.op==='verification')??
-          (jobs.filter(j=>j.sent).length<4?jobs.find(j=>!j.sent):undefined)
+        const check=jobs.find(j=>!j.sent&&j.task.op==='verification')
+        if(check||jobs.filter(j=>j.sent).length>=4)return check
+        // One background cover at a time. Never queue a grid ahead of a reader.
+        return jobs.find(j=>!j.sent&&j.task.op!=='cover')??
+          (covers&&link.covers&&!jobs.some(j=>j.sent&&j.task.op==='cover')?jobs.find(j=>!j.sent):undefined)
       }
       // A fresh poll from the same device replaces a stale HTTP connection.
       // Never let two long polls claim the same work.
@@ -181,17 +189,24 @@ export class MacRelay implements ComicSource {
       if(!job?.sent||!link||link.device!==req.get('X-Transcomic-Device')){res.status(410).end();return}
       const body=req.body as Reply
       if(body?.error==='verification'){
-        const error=new SourcePause(verificationMessage,0)
+        const error=new MacVerification()
         for(const j of link.jobs.values())if(j.task.op!=='verification'||j===job)j.fail(error)
       }
-      else if(body?.error==='denied'||body?.error==='rate'){
+      else if(body?.error==='denied'&&job.task.op==='cover'){
+        const error=new SourcePause('Comix 暫時拒絕提供封面（403）。',Date.now()+300_000)
+        this.coverPauses.set(id,error)
+        for(const j of link.jobs.values())if(j.task.op==='cover')j.fail(error)
+      }else if(body?.error==='denied'||body?.error==='rate'){
         const error=new SourcePause(body.error==='denied'?'Comix 拒絕存取（403），請在原站確認權限。':
           'Comix 請求次數已達上限，請稍後再試。',Date.now()+300_000)
         this.pauses.set(id,error)
         for(const j of link.jobs.values())j.fail(error)
       }else if(body?.error==='timeout')job.fail(new PageTimeout())
-      else if(job.task.op==='page'&&Buffer.isBuffer(body)&&body.length)job.finish(body)
-      else if(job.task.op!=='page'&&body?.data&&typeof body.data==='object'&&!Array.isArray(body.data))job.finish(body.data)
+      else if(job.task.op==='page'||job.task.op==='cover'){
+        if(Buffer.isBuffer(body)&&body.length)job.finish(body)
+        else job.fail(invalid())
+      }
+      else if(body?.data&&typeof body.data==='object'&&!Array.isArray(body.data))job.finish(body.data)
       else job.fail(invalid())
       res.status(204).end()
     })
@@ -277,7 +292,22 @@ export class MacRelay implements ComicSource {
     })
   }
   async downloadSource(url:string,options:SourceImageRequest={}){
-    if(!options.chapterUrl||!this.useMac())return this.source.downloadSource(url,options)
+    if(!options.chapterUrl){
+      if(legacyCover(url))return this.source.downloadSource(url,options)
+      if(!allowedCover(url))throw invalid()
+      // Only the registered, canonical image path may be opened by Chrome.
+      // Other catalogue providers and old extensions retain their existing transport.
+      const parsed=new URL(url)
+      if(url!==parsed.origin+parsed.pathname)throw invalid()
+      const id=this.current()
+      if(!id||!this.useMac()||!this.links.get(id)?.covers)return this.source.downloadSource(url,options)
+      const pause=this.coverPauses.get(id)
+      if(pause&&pause.until>Date.now())throw pause
+      if(pause)this.coverPauses.delete(id)
+      const image=await this.request({op:'cover',url:COMIX+parsed.pathname},13_000)
+      return this.image(image as Buffer)
+    }
+    if(!this.useMac())return this.source.downloadSource(url,options)
     const task={op:'page' as const,chapter:options.chapterUrl,position:options.pagePosition??0}
     const deadline=Date.now()+21_000
     const link=this.links.get(this.current()!)
@@ -286,6 +316,9 @@ export class MacRelay implements ComicSource {
       if(!(error instanceof PageTimeout)||remaining<4_000||!this.useMac()||this.links.get(this.current()!)!==link)throw error
       return this.request(task,remaining)
     }) as Buffer
+    return this.image(body)
+  }
+  private async image(body:Buffer){
     const meta=await sharp(body,{limitInputPixels:32_000_000}).metadata().catch(()=>null)
     if(!meta?.width||!meta.height||!meta.format||!['webp','png','jpeg','avif','heif'].includes(meta.format)||
        meta.width>8192||meta.height>32768||meta.width*meta.height>32_000_000||(meta.pages??1)>1)throw invalid()

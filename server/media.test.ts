@@ -42,6 +42,26 @@ test('cover recovery repairs a nonempty invalid WebP atomically and keeps a vali
   assert.equal(calls,2)
 })
 
+test('a waiting Mac never shares an in-flight cover failure with another account',async t=>{
+  const url='https://comix.li/images/covers/21/3a/213a54c1362076bc19cfde4c6c6f95f52f630550@280.jpg'
+  const {root,store}=fixture(t,async()=>{throw Error()})
+  const pending=Promise.withResolvers<never>()
+  let scope='A',calls=0
+  const source={current:()=>scope,async downloadSource(){
+    if(++calls===1)return pending.promise
+    return {body:await picture(),contentType:'image/webp'}
+  }} as ComicSource
+  const media=new LibraryMedia(root,store,source)
+  const first=assert.rejects(media.cover(url),/驗證/)
+  while(!calls)await new Promise<void>(resolve=>setImmediate(resolve))
+  scope='B'
+  const second=media.cover(url)
+  pending.reject(Error('驗證'))
+  await first
+  assert.ok((await second).length)
+  assert.equal(calls,2)
+})
+
 test('an empty or truncated canonical cache file does not poison the next read',async t=>{
   const image=await picture()
   let calls=0

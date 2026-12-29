@@ -29,10 +29,9 @@
     const alert=find(document,'[role="alert"],#cf-error-details,.cf-error-details')
     const notice=[document.title,text(alert,500),root?'':text(document.body,500)].join('\n')
     if(/too many requests|rate limit(?:ed| exceeded)|請求次數過多|^\s*429(?:\s|$)/im.test(notice))return {error:'rate'}
-    if(/access denied|you (?:have been blocked|are unable to access)|^\s*forbidden(?:\s*$|\s+[-|])|拒絕存取|禁止存取/im.test(notice))return {error:'denied'}
     if(find(document,'dialog[open],[role="dialog"][aria-modal="true"],iframe[src*="challenges.cloudflare.com"]')||
       /just a moment|verif(?:y|ying) (?:that )?you(?: are|.re) (?:a )?human|security verification|complete the check below|人機驗證|驗證您是人類|安全驗證|請稍候[.…]/i.test(notice))return {error:'verification'}
-    if(/^\s*403(?:\s|$)/m.test(notice))return {error:'denied'}
+    if(/access denied|you (?:have been blocked|are unable to access)|^\s*forbidden(?:\s*$|\s+[-|])|拒絕存取|禁止存取|^\s*403(?:\s|$)/im.test(notice))return {error:'denied'}
     if(!root||root.matches('[aria-busy="true"]')||find(root,'[aria-label="Loading"],[aria-busy="true"]'))return loading
     const search=find(root,'input[type="search"]')
     if(!search||search.value.trim()!==task.query.trim())return invalid

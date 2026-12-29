@@ -4,7 +4,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { config } from './config.js'
 import { ComixClient, getComixStatus, SourcePause } from './comix.js'
 import { LinkedSource } from './bridge.js'
-import { MacRelay } from './mac-relay.js'
+import { MacRelay, MacVerification } from './mac-relay.js'
 import { accountId, Accounts, type Shelf } from './accounts.js'
 import type { Books } from './books.js'
 import { Catalogues } from './catalogues.js'
@@ -617,6 +617,7 @@ app.use((error: unknown, _request: Request, response: Response, _next: NextFunct
   if(error instanceof ImportError){response.status(error.status).json({error:error.message});return}
   if((error as {type?:string})?.type==='entity.too.large'){response.status(413).json({error:'圖片或資料過大。'});return}
   const message = error instanceof Error ? error.message : '伺服器發生錯誤'
+  if(error instanceof MacVerification)response.set('X-Transcomic-Verification','mac')
   if(error instanceof SourcePause&&error.until>0)response.set('Retry-After',String(Math.max(1,Math.ceil((error.until-Date.now())/1000))))
   const provider=/^(?:Comix|Atsumaru|MangaDex)\b/.test(message)
   const safe = provider || /^(?:找不到|已暫停|章節|作品|圖片|識別碼|漫畫)/.test(message) || error instanceof PremiumInputError

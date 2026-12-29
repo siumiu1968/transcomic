@@ -22,6 +22,8 @@ const owner='a'.repeat(64)
 const chapter={id:45,url:'/title/ab-test/45-chapter-1'}
 const nextChapter={id:46,url:'/title/ab-test/46-chapter-2'}
 const denied={id:47,url:'/title/ab-test/47-chapter-3'}
+const coverPath='/images/covers/00/01/000123456789abcd@280.png'
+const cover='https://comix.li'+coverPath
 const book='<h1>測試</h1><div class="mpage__chapters"><div class="mchap-item"><a class="mchap-row__primary" href="'+chapter.url+'">Ch.1</a></div></div>'
 const src='https://test.invalid/hi/page01'
 const doc='<div class="rpage-page" data-page="1" style="aspect-ratio: 60/100"><img src="'+src+'"></div>'+
@@ -84,6 +86,13 @@ test('Mac reader lazy-loads in one unfocused window and respects verification, p
   app.get('/transcomic/mac.html',(_req,res)=>res.type('html').send(readFileSync('public/mac.html')))
   app.get(['/hi/page01','/transcomic/icon-1954c1ff.png'],(_req,res)=>res.type('png').send(png))
   app.get('/hi/page04',(_req,res)=>res.type('png').send(last))
+  const covers:string[]=[]
+  app.get([coverPath,coverPath.replace('@280','@560')],(req,res)=>{
+    covers.push(req.path)
+    if(phase==='cover verification'){
+      res.status(403).type('html').send('<h1>403 Forbidden</h1><dialog open>Security verification</dialog>')
+    }else res.type('png').send(png)
+  })
   app.get(['/title/ab',chapter.url,nextChapter.url,denied.url],async(req,res)=>{
     requests.push(req.path)
     if(req.path===denied.url){res.status(403).type('html').send('<h1>403 Forbidden</h1>');return}
@@ -138,6 +147,13 @@ test('Mac reader lazy-loads in one unfocused window and respects verification, p
     phase='request verification'
     await assert.rejects(run(()=>relay.book('ab')),{message:verificationMessage})
     await page.getByText('等待驗證',{exact:true}).waitFor({timeout:3000})
+    const raised=()=>relayWorker()!.evaluate(async()=>{
+      const api=(globalThis as any).chrome
+      const win=await api.windows.getLastFocused()
+      const [tab]=await api.tabs.query({active:true,windowId:win.id})
+      return win.focused&&tab.url
+    })
+    assert.equal(await raised(),'https://comix.li/title/ab')
     phase='manual verification'
     assert.deepEqual(await run(()=>relay.verificationState(true)),{pending:true,mac:true})
     const auth=chrome.pages().find(tab=>tab.url()==='https://comix.li/title/ab')
@@ -175,6 +191,27 @@ test('Mac reader lazy-loads in one unfocused window and respects verification, p
       return {window:window.id,tab:active.id}
     })
     const main=await focused()
+    phase='cover'
+    const firstCover=await run(()=>relay.downloadSource(cover))
+    const bounds=await sharp(firstCover.body).metadata()
+    assert.deepEqual([bounds.width,bounds.height],[60,100])
+    assert.deepEqual(covers,[coverPath])
+    assert.deepEqual(await focused(),main)
+    phase='cover verification'
+    const bigCover=cover.replace('@280','@560')
+    await assert.rejects(run(()=>relay.downloadSource(bigCover)),{message:verificationMessage})
+    await page.getByText('等待驗證',{exact:true}).waitFor({timeout:3000})
+    assert.equal(await raised(),bigCover)
+    assert.deepEqual(await run(()=>relay.verificationState(false)),{pending:true,mac:true})
+    assert.deepEqual(covers,[coverPath,coverPath.replace('@280','@560')])
+    phase='cover completed'
+    const verified=chrome.pages().find(tab=>tab.url()===bigCover)
+    assert.ok(verified)
+    await verified.reload()
+    assert.deepEqual(await run(()=>relay.verificationState(false)),{pending:false,completed:true,mac:true})
+    assert.ok((await run(()=>relay.downloadSource(bigCover))).body.length)
+    assert.equal(covers.length,3)
+    await page.bringToFront()
     const readerWindow=()=>worker.evaluate(async()=>{
       const windows=await (globalThis as any).chrome.windows.getAll({populate:true,windowTypes:['popup']})
       return windows.map((w:any)=>({id:w.id,focused:w.focused,active:w.tabs[0].active,url:w.tabs[0].url}))

@@ -115,5 +115,7 @@ test('Mac search checks visible filters, page number, accurate totals, and actua
     await page.evaluate(s=>document.title=s,label)
     assert.deepEqual(await send(single),{error})
   }
+  await page.evaluate(()=>{document.title='Access denied';document.body.insertAdjacentHTML('afterbegin','<dialog open>Security verification</dialog>')})
+  assert.deepEqual(await send(single),{error:'verification'})
   assert.deepEqual(await clicks(),before)
 })

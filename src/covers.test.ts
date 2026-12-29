@@ -148,6 +148,65 @@ test('cover reads stop on refusal and wait for the proxy before trying another s
   assert.deepEqual(calls,Array(6).fill(urls[0]))
 })
 
+test('covers share a passive Mac verification check and resume once only after completion',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const urls=coverSources(small,large)
+  const paths:string[]=[]
+  let checks=0
+  const tick=async()=>{
+    await new Promise<void>(resolve=>setImmediate(resolve))
+    t.mock.timers.tick(3000)
+    await new Promise<void>(resolve=>setImmediate(resolve))
+  }
+  t.mock.method(globalThis,'fetch',async (url:string,options:RequestInit)=>{
+    if(url.endsWith('/comix/verification')){
+      assert.equal(options.body,JSON.stringify({focus:false}))
+      assert.equal(options.method,'POST')
+      return Response.json({mac:true,pending:++checks===1,completed:checks===2})
+    }
+    paths.push(url)
+    if(checks===2)return new Response('ok',{headers:{'content-type':'image/webp'}})
+    return Response.json({error:'Comix 需要人機驗證。'},{status:503,headers:{'X-Transcomic-Verification':'mac'}})
+  })
+  const run=(signal:AbortSignal)=>loadCover(urls,signal,async url=>{await readCover(url,signal)})
+  const leaving=new AbortController()
+  const cancelled=assert.rejects(run(leaving.signal),{name:'AbortError'})
+  const loaded=Promise.all([run(new AbortController().signal),run(new AbortController().signal)])
+  await tick()
+  assert.equal(checks,1)
+  assert.equal(paths.length,3)
+  leaving.abort()
+  await cancelled
+  await tick()
+  await loaded
+  assert.equal(checks,2)
+  assert.deepEqual(paths,Array(5).fill(urls[0]))
+})
+
+test('closed, disconnected or cancelled Mac verification never replays the source image',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const replies=[{pending:false,mac:true},{pending:false,completed:true},{pending:true,mac:true}]
+  let calls=0
+  t.mock.method(globalThis,'fetch',async (url:string)=>{
+    if(url.endsWith('/comix/verification'))return Response.json(replies.shift())
+    calls++
+    return Response.json({error:'Comix 需要人機驗證。'},{status:503,headers:{'X-Transcomic-Verification':'mac'}})
+  })
+  for(let i=0;i<3;i++){
+    const controller=new AbortController(),signal=controller.signal
+    const stopped=assert.rejects(loadCover(coverSources(small,large),signal,async url=>{await readCover(url,signal)}),
+      i===2?{name:'AbortError'}:AccessCheckError)
+    await new Promise<void>(resolve=>setImmediate(resolve))
+    t.mock.timers.tick(3000)
+    await new Promise<void>(resolve=>setImmediate(resolve))
+    if(i===2)controller.abort()
+    await stopped
+    assert.equal(calls,i+1)
+  }
+  t.mock.timers.tick(18000)
+  assert.equal(replies.length,0)
+})
+
 test('a missing cover uses the other size while a damaged one gets only one verification',async t=>{
   const urls=coverSources(small,large)
   const signal=new AbortController().signal
