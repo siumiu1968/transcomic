@@ -763,6 +763,40 @@ test('an unresolved cut cannot silently pass as two art pages, while decorative 
   }
 })
 
+test('retrying an unresolved cut keeps both halves at proof even for an empty continuation',async t=>{
+  for(const reject of [true,false]){
+    const {batch,store,model,log}=await cutCaption(t)
+    const reads:number[][]=[],proofs:number[][]=[]
+    let retry=false
+    const read:typeof translatePanels=async(pages,ctx,key,_request,focus)=>translatePanels(pages,ctx,key,async(_url,init)=>{
+      reads.push(pages.map(p=>p.position))
+      if(retry)assert.match(JSON.parse(String(init?.body)).instructions,/position 1 nextCut and position 2 previousCut/)
+      const result={pages:pages.map(({position})=>({position,kind:retry&&position===2?'letter':'art',
+        seam:'none',effects:[],decisions:[],lines:retry&&position===2?['上緣・全速前進！']:[],
+        previousCut:retry&&position===2?'owner':'none',nextCut:retry&&position===1?'continuation':'none'}))}
+      return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(result)}]}]})
+    },focus)
+    const proof:typeof proofread=async(pages,rows,ctx,key)=>proofread(pages,rows,ctx,key,async(_url,init)=>{
+      proofs.push(pages.map(p=>p.position))
+      assert.match(JSON.parse(String(init?.body)).instructions,/A continuation may have no lines/)
+      const result={pages:rows.map(({position})=>({position,complete:!reject||position!==1,changes:[]}))}
+      return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(result)}]}]})
+    })
+    Object.assign(model,{translate:read,proofread:proof})
+    model.edit=async()=>{log.edits++;throw new ImageContentDeclined()}
+    const [job]=batch.enqueue([101]).jobs
+    await batch.idle()
+    assert.equal(job.status,'review')
+    retry=true
+    batch.retryPage(job.id,2)
+    await batch.idle()
+    assert.deepEqual(reads,[[1,2],[1,2]])
+    assert.deepEqual(proofs,[[1,2]])
+    assert.equal(log.edits,reject?0:1)
+    assert.deepEqual([...batch.pages(101,store.listPages(101)).keys()],[3])
+  }
+})
+
 test('an explicit seam with both halves supplied can use a single read but contradictory owners still fail',async t=>{
   for(const conflict of [false,true]){
     const {batch,store,model,log}=await cutCaption(t)
@@ -2022,7 +2056,7 @@ test('an empty balloon next to a translated one keeps its original, but an unrea
 })
 
 test('a retry removes a whole source line already translated on the published side, never redoing that side',async t=>{
-  for(const guard of ['ok','unverified','no-proof','changed','unchanged','failed-review']){
+  for(const guard of ['ok','unverified','no-proof','changed','unchanged','failed-review','focused']){
     const {store,dir,batch,sourcePages,model,images,config}=await setup(t)
     const svg=Buffer.from(`<svg width="400" height="1600"><rect width="400" height="1600" fill="white"/>
       <circle cx="40" cy="200" r="34"/><circle cx="40" cy="1200" r="34"/>
@@ -2041,6 +2075,8 @@ test('a retry removes a whole source line already translated on the published si
     let retry=false,bad=false
     const translate:typeof translatePanels=async pages=>{
       reads.push(...pages.map(p=>p.position))
+      if(retry&&guard==='focused'&&reads.length===1)return {...usage,pages:[
+        {position:1,kind:'letter',lines:['下方・唔係。'],effects:[],nextCut:'none'}]}
       return {...usage,pages:pages.map((p):Lettering=>p.position===2?
         {position:2,kind:'letter',lines:['上方・我不能把你留在這裡。'],effects:[]}:
         {position:1,kind:retry?'art':'unclear',lines:[],effects:[],nextCut:retry?(guard==='unverified'?'unreadable':'continuation'):undefined})}
@@ -2085,13 +2121,17 @@ test('a retry removes a whole source line already translated on the published si
     retry=true;reads.length=0
     batch.retryPage(job.id,1)
     await batch.idle()
-    assert.deepEqual(reads,[1])
+    assert.deepEqual(reads,guard==='focused'?[1,1]:[1])
     assert.deepEqual(records(),saved)
     assert.ok(readFileSync(file).equals(before))
-    assert.deepEqual(edits,['unverified','no-proof'].includes(guard)?[2]:[2,1])
-    if(guard!=='unverified')assert.deepEqual(checks,[1])
+    // A focused read is proofread even if it returns no lines, and cannot
+    // erase dialogue the first read considered legible.
+    assert.deepEqual(edits,['unverified','no-proof','focused'].includes(guard)?[2]:[2,1])
+    if(guard!=='unverified')assert.deepEqual(checks,guard==='focused'?[1,1]:[1])
     assert.equal(batch.pages(101,store.listPages(101)).size,['ok','changed'].includes(guard)?2:1)
     if(guard==='changed'){
+      store.db.prepare("UPDATE gpt_pages SET job_id='replacement',file='' WHERE chapter_id=101 AND position=2").run()
+      assert.deepEqual([...batch.pages(101,store.listPages(101)).keys()],[2])
       store.db.prepare('DELETE FROM gpt_pages WHERE chapter_id=101 AND position=2').run()
       assert.equal(batch.pages(101,store.listPages(101)).size,0)
     }
