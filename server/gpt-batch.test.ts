@@ -10,7 +10,7 @@ import { PageProblem, RetryLater } from './gpt-errors.js'
 import { vision } from './gpt-story.js'
 import { SourcePause, verificationMessage } from './comix.js'
 import { batchLimits, GptBatch } from './gpt-batch.js'
-import { reviewSpread, sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
+import { prepareSpread, splitSpread, reviewSpread, sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
 import { proofread, translatePanels, letteringPrompt, type Lettering } from './gpt-lettering.js'
 import { conflictingTerms, hasDialect, notebook } from './gpt-continuity.js'
 import { changedMargins, repairBox, mergeRepair, type PageReport } from './gpt-repair.js'
@@ -795,9 +795,21 @@ test('retrying an unresolved cut keeps both halves at proof even for an empty co
     const {batch,store,model,log}=await cutCaption(t)
     const reads:number[][]=[],proofs:number[][]=[]
     let retry=false
+    const checkJoined=async(init?:RequestInit)=>{
+      const body=JSON.parse(String(init?.body))
+      const content=body.input[0].content
+      const images=content.filter((item:{type:string})=>item.type==='input_image')
+      assert.equal(images.length,2) // one continuous original and one edge detail
+      assert.match(JSON.stringify(content),/joinedOriginal/)
+      const {width,height}=await sharp(Buffer.from(images[0].image_url.split(',')[1],'base64')).metadata()
+      assert.deepEqual([width,height],[400,1600])
+    }
     const read:typeof translatePanels=async(pages,ctx,key,_request,focus)=>translatePanels(pages,ctx,key,async(_url,init)=>{
       reads.push(pages.map(p=>p.position))
-      if(retry)assert.match(JSON.parse(String(init?.body)).instructions,/position 1 nextCut and position 2 previousCut/)
+      if(retry){
+        assert.match(JSON.parse(String(init?.body)).instructions,/position 1 nextCut and position 2 previousCut/)
+        await checkJoined(init)
+      }
       const result={pages:pages.map(({position})=>({position,kind:retry&&position===2?'letter':'art',
         seam:'none',effects:[],decisions:[],lines:retry&&position===2?['上緣・全速前進！']:[],
         previousCut:retry&&position===2?'owner':'none',nextCut:retry&&position===1?'continuation':'none'}))}
@@ -806,6 +818,7 @@ test('retrying an unresolved cut keeps both halves at proof even for an empty co
     const proof:typeof proofread=async(pages,rows,ctx,key)=>proofread(pages,rows,ctx,key,async(_url,init)=>{
       proofs.push(pages.map(p=>p.position))
       assert.match(JSON.parse(String(init?.body)).instructions,/A continuation may have no lines/)
+      await checkJoined(init)
       const result={pages:rows.map(({position})=>({position,complete:!reject||position!==1,changes:[]}))}
       return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(result)}]}]})
     })
@@ -1217,6 +1230,67 @@ test('a single unreadable strip starts its explicit retry with cached edges, nev
     assert.equal(batch.pages(101,store.listPages(101)).size,retry===1?2:3)
   }
   assert.equal(log.edits,0)
+})
+
+test('a tall split sound uses a continuous reference with both halves and a separate proof, without editing neighbours',async t=>{
+  const {batch,store,dir,model,page,sourcePages,log}=await setup(t)
+  store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+  const originals=await Promise.all([95,165,230].map(g=>sharp(page).extend({top:360,bottom:360,background:{r:g,g,b:g}}).png().toBuffer()))
+  for(const [i,image] of originals.entries()){
+    writeFileSync(path.join(dir,i+'.png'),image)
+    store.updatePage(101,i+1,{original_path:i+'.png'})
+  }
+  sourcePages.original=async(_,n)=>originals[n-1]
+  let retry=0
+  const translate:typeof translatePanels=async(pages,context)=>{
+    if(retry){
+      assert.deepEqual(pages.map(p=>p.position),[2])
+      assert.deepEqual(context.edges?.map(e=>[e.side,e.joined]),[['previous',true],['next',true]])
+      for(const [i,edge] of context.edges!.entries()){
+        const {data,info}=await sharp(edge.image).raw().toBuffer({resolveWithObject:true})
+        assert.equal(info.width,680)
+        assert.ok(info.height>1300)
+        const mid=info.height/2
+        const levels=[-30,30].map(y=>data[(mid+y)*info.width*info.channels])
+        assert.deepEqual(levels,i?[165,230]:[95,165])
+      }
+    }
+    return {...usage,pages:pages.map(p=>({position:p.position,kind:p.position===2&&!retry?'unclear':'art',lines:[],effects:[]}))}
+  }
+  const proof:typeof proofread=async(pages,rows)=>{
+    assert.deepEqual(pages.map(p=>p.position),[2])
+    log.proof++
+    return {...usage,pages:retry===1?rows.map(p=>({...p,kind:'unclear' as const})):rows}
+  }
+  Object.assign(model,{translate,proofread:proof})
+  const [job]=batch.enqueue([101]).jobs
+  await batch.idle()
+  const siblings=()=>store.db.prepare('SELECT * FROM gpt_pages WHERE chapter_id=101 AND position<>2 ORDER BY position').all()
+  const saved=siblings()
+  assert.equal(saved.length,2)
+  for(retry=1;retry<=2;retry++){
+    batch.retryPage(job.id,2)
+    await batch.idle()
+    assert.equal(log.proof,retry)
+    assert.equal(batch.pages(101,store.listPages(101)).size,retry===1?2:3)
+    assert.deepEqual(siblings(),saved)
+  }
+  assert.equal(log.edits,0)
+})
+
+test('only a verified split line gets a temporary gutter on the editing canvas, never in the finished pages',async t=>{
+  const {originals}=await cutCaption(t)
+  const pages=originals.map((image,i)=>({position:i+1,width:400,height:800,image,blank:false}))
+  const normal=await prepareSpread(pages)
+  assert.equal(normal.rects[1].top,800)
+  const edge={upper:1,lower:2,owner:2,clean:true,image:originals[0]}
+  const sheet=await prepareSpread(pages.map(p=>({...p,seams:[edge]})))
+  assert.ok(sheet.rects[1].top>=832||sheet.rects[1].left>=432)
+  const split=await splitSpread(sheet,sheet.image)
+  for(const [i,output] of split.entries()){
+    const pixels=(image:Buffer)=>sharp(image).removeAlpha().raw().toBuffer()
+    assert.deepEqual(await pixels(output),await pixels(originals[i]))
+  }
 })
 
 test('no paid replays on timeout, cancellation or exhaustion, and no silent switch to side notes',async t=>{

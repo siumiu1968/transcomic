@@ -44,7 +44,7 @@ export function separateEstimate(pages: Page[]) {
   if (combined > separate) return { combined, separate }
 }
 
-export function bestLayout(pages: Page[]): Layout | undefined {
+export function bestLayout(pages: Page[], separate = false): Layout | undefined {
   if (!pages.length || pages.length > 2 || pages.some(p => !p.fragments.length)) return
   const sizes = pages.map(p => ({ width: p.fragments[0].width, height: p.fragments.reduce((n, f) => n + f.height, 0) }))
   const [a,b] = pages
@@ -57,7 +57,7 @@ export function bestLayout(pages: Page[]): Layout | undefined {
   const strip = aligned && (Math.max(a.height, b.height) > a.width * 1.65 || Math.min(a.height, b.height) < a.width / 2)
   let best: Layout | undefined
   for (const vertical of b ? [true, false] : [true]) {
-    const continuous = vertical && strip
+    const continuous = vertical && strip && !separate
     const gap = b && !continuous ? 32 : 0
     const sum = (k: keyof Size) => sizes.reduce((n, s) => n + s[k], gap)
     const max = (k: keyof Size) => Math.max(...sizes.map(s => s[k]))
