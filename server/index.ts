@@ -49,12 +49,12 @@ const catalogues = new Catalogues(store, comix, config.dataDir, {
 })
 const books = catalogues.comix
 const chinese = new ChineseBooks(store)
-function libraryCard(s:NonNullable<ReturnType<Store['getSeries']>>){
+function libraryCard(s:NonNullable<ReturnType<Store['getSeries']>>,localize:boolean){
   const progress=batch.progress(s.hid)
   const complete=progress.size?new Set(store.listChapters(s.hid).filter(c=>c.page_count>0&&c.page_count===progress.get(c.id)).map(c=>c.number)).size:0
-  return chinese.card({...s,translated_count:complete})
+  return chinese.card({...s,translated_count:complete},false,localize)
 }
-function localBook(book:NonNullable<ReturnType<Books['info']>>,saved:boolean){
+function localBook(book:NonNullable<ReturnType<Books['info']>>,saved:boolean,request:Request){
   const progress=batch.progress(book.series.hid)
   const busy=batch.activeChapters(book.series.hid)
   const editions=book.editions.map(c=>{
@@ -65,7 +65,7 @@ function localBook(book:NonNullable<ReturnType<Books['info']>>,saved:boolean){
   const byId=new Map(editions.map(c=>[c.id,c]))
   const chapters=book.chapters.map(c=>byId.get(c.id)!)
   const translated_count=new Set(editions.filter(c=>c.status==='completed').map(c=>c.number)).size
-  return {...book,series:chinese.card({...book.series,translated_count},true),saved,chapters,editions}
+  return {...book,series:chinese.card({...book.series,translated_count},true,canLocalize(request)),saved,chapters,editions}
 }
 const media = new LibraryMedia(config.dataDir, store, catalogues)
 const premium = new PremiumStore(config.dataDir)
@@ -92,6 +92,10 @@ const batch = new GptBatch(store,config.dataDir,{
 const corrections=new ReaderCorrections(store,config.dataDir,premium,imageJobs,batch,
   (id,n)=>media.original(id,n),undefined,undefined,undefined,comix)
 const isPremiumAdmin = (request: Request) => config.authMode === 'proxy' && request.headers['x-aulama-role']==='super_admin' && canUsePremium(request.headers, config.trustedHeader, config.trustedValue)
+// Readers share existing translations. Only the administrator's own requests
+// may advertise or start new translation work, never a background recovery.
+const canLocalize = (request: Request) => request.method!=='HEAD' && request.query.recover!=='1' && isPremiumAdmin(request)
+  && !['cross-site','same-site'].includes(request.get('Sec-Fetch-Site')??'')
 
 function catalogueFilters(request: Request): Filters {
   let filters: Filters
@@ -163,7 +167,8 @@ app.get('/transcomic/api/discover', asyncRoute(async (request, response) => {
   const {content_rating}=catalogueFilters(request)
   const saved = !refresh && request.query.snapshot === '1' ? books.snapshot('discover',{content_rating}) : undefined
   const lists=saved&&'trending' in saved?saved:await books.discover(refresh,{content_rating})
-  const cards=(items:typeof lists.trending)=>items.map(s=>chinese.card(s,false,request.query.recover!=='1'))
+  const localize=canLocalize(request)&&!saved&&!lists.cached
+  const cards=(items:typeof lists.trending)=>items.map(s=>chinese.card(s,false,localize))
   response.json({...lists,defaultRatings:isPremiumAdmin(request)?allRatings:baseRatings,
     trending:cards(lists.trending),updates:cards(lists.updates),newTitles:cards(lists.newTitles)})
 }))
@@ -189,11 +194,10 @@ app.get('/transcomic/api/search', asyncRoute(async (request, response) => {
   }
   const refresh = request.query.refresh === '1'
   const results=await books.results(query,searchPage,refresh,request.query.snapshot==='1',filters)
+  const localize=canLocalize(request)&&!results.stale&&!results.cached
   response.json({...results,defaultRatings:isPremiumAdmin(request)?allRatings:baseRatings,
-    items:results.items.map(s=>chinese.card(s,false,request.query.recover!=='1'))})
-  if(books===catalogues.comix&&request.method==='GET'&&request.query.recover!=='1'&&isPremiumAdmin(request)&&!['cross-site','same-site'].includes(request.get('Sec-Fetch-Site')??'')){
-    chinese.pretranslate(query,results,books,filters)
-  }
+    items:results.items.map(s=>chinese.card(s,false,localize))})
+  if(localize)chinese.pretranslate(query,results,books,filters)
 }))
 
 app.post('/transcomic/api/catalogue/chinese',(request,response)=>{
@@ -233,7 +237,7 @@ app.post(chromeApi+'/books/:hid',(req,res)=>{
     chinese.original(String(req.query.q??'').trim().slice(0,100)),Number(req.query.page??1),filters)
   const page=checkedCatalogue(store,hid,req.body,known)
   const result=books.record(page,'',true)
-  res.json({book:localBook(result,shelf(res).saved(hid))})
+  res.json({book:localBook(result,shelf(res).saved(hid),req)})
 })
 app.post(chromeApi+'/chapters/:id',(req,res)=>{
   const token=incoming.begin(res.locals.accountId,parseId(req.params.id),req.body)
@@ -377,9 +381,10 @@ app.get('/transcomic/api/premium/:id/pages/:position', asyncRoute(async (request
   response.type('png').send(await premium.image(String(request.params.id), 'result', parseId(request.params.position)))
 }))
 
-app.get('/transcomic/api/library', (_request, response) => {
+app.get('/transcomic/api/library', (request, response) => {
   const mine=shelf(response)
-  response.json({items:mine.items(store).map(libraryCard),marks:mine.marks(store).map(s=>chinese.card(s))})
+  const localize=canLocalize(request)
+  response.json({items:mine.items(store).map(s=>libraryCard(s,localize)),marks:mine.marks(store).map(s=>chinese.card(s,false,localize))})
 })
 
 app.put('/transcomic/api/reading', (request,response)=>{
@@ -403,15 +408,15 @@ app.get('/transcomic/api/books/:hid', asyncRoute(async (request, response) => {
   const filters=catalogueFilters(request)
   if (request.query.local === '1') {
     const book=books.info(hid,filters)
-    if(book){response.json({book:localBook(book,shelf(response).saved(hid))});return}
+    if(book){response.json({book:localBook(book,shelf(response).saved(hid),request)});return}
     const keyword=chinese.original(String(request.query.q??'').trim().slice(0,100))
     const card=books.preview(hid,keyword,page,filters)
-    const preview=card?chinese.card(card,true):undefined
+    const preview=card?chinese.card(card,true,canLocalize(request)):undefined
     response.json({book:null,preview})
     return
   }
   const book=await books.load(hid,page,query,request.query.refresh==='1',filters)
-  response.json({book:localBook(book,shelf(response).saved(hid))})
+  response.json({book:localBook(book,shelf(response).saved(hid),request)})
 }))
 
 app.post('/transcomic/api/library/:hid', asyncRoute(async (request, response) => {
@@ -424,7 +429,7 @@ app.post('/transcomic/api/library/:hid', asyncRoute(async (request, response) =>
   const filters=catalogueFilters(request)
   const book=books.info(hid,filters)??await books.load(hid,1,'',false,filters)
   shelf(response).save(hid,true)
-  response.status(201).json(localBook(book,true))
+  response.status(201).json(localBook(book,true,request))
 }))
 
 app.delete('/transcomic/api/library/:hid', (request, response) => {
@@ -438,7 +443,7 @@ app.get('/transcomic/api/library/:hid', (request, response) => {
   const hid=String(request.params.hid)
   const book = catalogues.forBook(hid).info(hid,catalogueFilters(request))
   if (!book || !shelf(response).saved(book.series.hid)) { response.status(404).json({ error:'書庫未有這套漫畫。' }); return }
-  response.json(localBook(book,true))
+  response.json(localBook(book,true,request))
 })
 
 app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, response) => {
@@ -480,7 +485,7 @@ app.get('/transcomic/api/chapters/:id/pages', asyncRoute(async (request, respons
   const premiumBusy=!!translated&&(batch.busy(chapterId)||imageJobs.correcting(chapterId))
   const count=automatic?.size??0
   response.json({ chapter:{...chapter,group,premiumBusy,premiumPages:count,translated_pages:count,
-    status:premiumBusy?'translating':count&&count===rows.length?'completed':count?'needs_retranslation':'ready'}, series: chinese.card(store.getSeries(chapter.series_hid)!), pages })
+    status:premiumBusy?'translating':count&&count===rows.length?'completed':count?'needs_retranslation':'ready'}, series: chinese.card(store.getSeries(chapter.series_hid)!,false,canLocalize(request)), pages })
 }))
 
 app.get('/transcomic/api/chapters/:id/previews', asyncRoute(async (request,response)=>{

@@ -23,7 +23,7 @@ let browser
 before(async()=>{browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})})
 after(async()=>browser?.close())
 
-async function open(t,{width=1360,height=860,android=false,touch=false,query='',library=[],admin=true,motion=false}={}){
+async function open(t,{width=1360,height=860,android=false,touch=false,query='',library=[],admin=true,motion=false,labels}={}){
   const page=await browser.newPage({viewport:{width,height},isMobile:touch,hasTouch:touch,serviceWorkers:'block',
     reducedMotion:motion?'no-preference':'reduce',colorScheme:android?'dark':'light',userAgent:android?'Mozilla/5.0 (Android) TransComicAndroid/1.0':undefined})
   page.setDefaultTimeout(5000)
@@ -45,6 +45,7 @@ async function open(t,{width=1360,height=860,android=false,touch=false,query='',
     calls.push(url)
     const api=path.slice('/transcomic/api/'.length)
     if(api==='reading'&&request.method()==='PUT')return json({ok:true})
+    if(api==='catalogue/chinese'&&labels)return labels(request.postDataJSON(),json,route)
     if(request.method()!=='GET')errors.push(request.method()+' '+api)
     if(api==='library')return json({items:library.map(({hid,title,status,poster})=>({hid,title,status,poster_url:poster.medium,chapter_count:1})),marks:[]})
     if(api==='jobs')return json({items:[]})
@@ -55,11 +56,13 @@ async function open(t,{width=1360,height=860,android=false,touch=false,query='',
       if(q==='slow'&&!source)await paused.promise
       if(q==='offline')return json({error:'MangaDex 暫時拒絕存取。'},503)
       const list=q==='empty'?[]:[q==='wrong'?comix:titles[source??'comix']]
+      if(labels&&list.length)list[0]={...list[0],title:'Star',originalTitle:'Star',localizing:true}
       return api==='search'?json({items:list,meta:{page:Number(url.searchParams.get('page')),lastPage:3,total:3}}):
         json({trending:list,updates:list,newTitles:list,updated:Date.now(),defaultRatings:admin?'safe,suggestive,erotica,pornographic':'safe,suggestive'})
     }
     for(const [details,row] of [[dex,chapter],[atsu,atsuChapter],[dot,dotChapter]]){
       const series={...details,poster_url:details.poster.medium,chapter_count:1}
+      if(labels)Object.assign(series,{originalTitle:'Star',synopsis:'A traveller.',localizing:true,sourceDigest:'digest'})
       if(api==='books/'+details.hid)return json({book:{series,details,complete:true,refreshed:Date.now(),chapters:[row]}})
       if(api==='chapters/'+row.id+'/pages')return json({chapter:row,series,pages:[{position:1,width:640,height:960,
         originalUrl:'/transcomic/api/source-image?chapterId='+row.id+'&position=1',translatedUrl:null}]})
@@ -78,6 +81,24 @@ async function open(t,{width=1360,height=860,android=false,touch=false,query='',
   }
   return {page,picker,card,choose,calls,account,paused}
 }
+
+test('a lost title reply and an interrupted synopsis poll recover without submitting twice',async t=>{
+  const queries=[]
+  const {page,card}=await open(t,{width:390,height:850,android:true,touch:true,query:'?source=mangadot&q=star',
+    labels({ids,details,poll},json,route){
+      queries.push({ids,details,poll})
+      if(queries.length===1)return route.abort()
+      if(queries.length===4)return json({error:'暫時無法連線'},503)
+      return json({items:[{hid:dot.hid,title:'星光',originalTitle:'Star',pending:details&&!poll,
+        ...(details&&poll&&{synopsis:'一名旅人。',sourceDigest:'digest'})}]})
+    }})
+  await card(dot).getByText('星光',{exact:true}).waitFor({timeout:9000})
+  assert.equal(await card(dot).getAttribute('title'),'星光\nStar')
+  await card(dot).tap()
+  await page.locator('.synopsis-text').getByText('一名旅人。',{exact:true}).waitFor({timeout:10000})
+  assert.deepEqual(queries,[[false,false],[false,true],[true,false],[true,true],[true,true]]
+    .map(([details,poll])=>({ids:[dot.hid],details,poll})))
+})
 
 test('source selection retains search, discards unsupported filters and keeps book history and credits',async t=>{
   const {page,picker,card,calls,choose}=await open(t,{query:'?q=sky&page=3&types=manga&authors=34&content_rating=safe'})

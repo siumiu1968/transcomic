@@ -69,7 +69,7 @@ export function catalogueSettings(env:NodeJS.ProcessEnv=process.env){
   return settings&&(settings.limit===null||settings.limit<=5000)?settings:undefined
 }
 
-// Only book records from Comix or the existing collection enter this queue.
+// Only book records from registered catalogues or the existing collection enter this queue.
 // Browsers can poll the cache by id but cannot submit arbitrary text.
 export class ChineseBooks {
   private seen=new Map<string,BookText>()
@@ -100,7 +100,7 @@ export class ChineseBooks {
     // Category-only browsing can cover the entire catalogue. Prefetch later
     // pages only when the reader has actually searched for a keyword.
     if(!query.trim())return
-    const key=JSON.stringify([query.toLowerCase(),filterKey(filters)])
+    const key=JSON.stringify([books.catalogue,query.toLowerCase(),filterKey(filters)])
     if(results.meta.page!==1||results.meta.lastPage<2||this.searches.has(key))return
     this.searches.set(key,books.searchPages(query,results.meta.total,filters))
     if(!this.scanning)this.scanning=this.scan().catch(()=>{
