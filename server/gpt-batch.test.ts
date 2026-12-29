@@ -111,6 +111,54 @@ test('one Mac reads adjacent pages in parallel without switching the tab between
   }finally{await reader.stop()}
 })
 
+for(const fallback of ['stale','missing','uncached'])test(`a cached retry leaves a busy Mac reserved until the ${fallback} retry can read`,async t=>{
+  const {store,batch,images,config,model,dir,page,blank,log}=await setup(t)
+  await batch.stop()
+  const db=store.db
+  for(const id of [101,102,103])store.upsertPages(id,[source(1)])
+  db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+  const retry=(id:number)=>`aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaa${id}`
+  for(const id of [102,103]){
+    db.prepare("INSERT INTO gpt_jobs(id,chapter_id,status,total_pages) VALUES(?,?,'review',1)").run(retry(id),id)
+    db.prepare('INSERT INTO gpt_problems VALUES(?,1,?)').run(retry(id),'原圖未能載入。')
+    if(id===102||fallback!=='uncached')store.updatePage(id,1,{original_path:id+'.png'})
+  }
+  const status=(id:number)=>db.prepare('SELECT status FROM gpt_jobs WHERE chapter_id=?').get(id)?.status
+  const prepared:number[]=[],fetched:number[]=[],cached:number[]=[]
+  let release!:()=>void
+  const busy=new Promise<void>(resolve=>{release=resolve})
+  const reader=new GptBatch(store,dir,{
+    prepare:async id=>{prepared.push(id)},
+    original:async id=>{fetched.push(id);if(id===101)await busy;return blank},
+    cachedRetry:async(id,n)=>{
+      cached.push(id)
+      if(id===103&&fallback==='missing')return
+      if(id===103)store.updatePage(id,n,{original_path:'changed.png'})
+      return page
+    },
+  },images,config,model,{chapters:2,requests:2},{current:()=>'test',connected:()=>true,run:(_,f)=>f()})
+  try{
+    reader.enqueue([101])
+    await t.waitFor(()=>assert.deepEqual(fetched,[101]))
+    reader.retryPage(retry(102),1)
+    await t.waitFor(()=>assert.equal(status(102),'completed'),{timeout:5000})
+    assert.equal(log.contexts[0].story.summary,story.summary)
+    assert.deepEqual([log.reads,log.proof,log.edits,log.reviewed,log.guides],[1,1,1,1,0])
+    reader.retryPage(retry(103),1)
+    await t.waitFor(()=>assert.equal(status(103),'queued'))
+    await new Promise<void>(resolve=>setImmediate(resolve))
+    assert.deepEqual(cached,fallback==='uncached'?[102]:[102,103])
+    assert.deepEqual(prepared,[101])
+    assert.deepEqual(fetched,[101])
+    assert.equal(status(103),'queued')
+    release();await reader.idle()
+    assert.deepEqual(prepared,[101,103])
+    assert.deepEqual(fetched,[101,103])
+    assert.deepEqual([101,102,103].map(status),['completed','completed','completed'])
+    assert.deepEqual([log.reads,log.proof,log.edits,log.reviewed,log.guides],[1,1,1,1,0])
+  }finally{release();await reader.stop()}
+})
+
 test('a paired reader commits its cached prefix before a slow original, then reuses the whole burst',async t=>{
   const {store,batch,images,config,model,dir,blank,log}=await setup(t)
   await batch.stop()

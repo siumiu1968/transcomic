@@ -72,6 +72,11 @@ const premium = new PremiumStore(config.dataDir)
 const imageJobs = new ImageJobs(store,premium)
 const batch = new GptBatch(store,config.dataDir,{
   prepare:ensurePages,original:(id,n)=>media.original(id,n),
+  cachedRetry:async(id,n)=>{
+    const {ready,storedPages}=storedChapter(id)
+    const file=ready&&cachedOriginalPath(config.dataDir,storedPages[n-1]?.original_path??'')
+    return file?fs.promises.readFile(file):undefined
+  },
   opening:async hid=>{
     const books=catalogues.forBook(hid)
     const load=(page=1)=>books.load(hid,page,'',false,{content_rating:allRatings})
@@ -146,13 +151,19 @@ function parseId(raw: unknown): number {
   return value
 }
 
-async function ensurePages(chapterId: number): Promise<void> {
+function storedChapter(chapterId: number) {
   const chapter = store.getChapter(chapterId)
   if (!chapter || !catalogues.validChapter(chapter)) throw new Error('找不到章節')
   const storedPages = store.listPages(chapterId)
   const saved = store.db.prepare('SELECT page_count FROM chapters WHERE id=?').get(chapterId) as {page_count:number}
-  if (storedPages.length > 0 && saved.page_count === storedPages.length && storedPages.every((page,i) =>
-    page.position === i+1 && (page.scramble === 0 || page.scramble === 1) && catalogues.validPage(chapter,page))) return
+  const ready = storedPages.length > 0 && saved.page_count === storedPages.length && storedPages.every((page,i) =>
+    page.position === i+1 && (page.scramble === 0 || page.scramble === 1) && catalogues.validPage(chapter,page))
+  return {chapter,storedPages,ready}
+}
+
+async function ensurePages(chapterId: number): Promise<void> {
+  const {chapter,storedPages,ready}=storedChapter(chapterId)
+  if(ready)return
   const pages = await catalogues.getChapterPages(chapter)
   if (pages.length === 0) throw new Error('章節未有可用圖片')
   // A Chrome import may have finished while the source was loading.
