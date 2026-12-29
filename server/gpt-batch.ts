@@ -10,7 +10,7 @@ import { dialogueModel, translationModel, type DialogueModel, editImage, imageMo
 import { chapterPreview, readStory, type ChapterPreview, type Story } from './gpt-story.js'
 import { letteringPrompt, translatePanels, proofread, type Lettering } from './gpt-lettering.js'
 import { sceneContext, inspectPage, prepareSpread, splitSpread, reviewSpread, fits, type DirectPage, type StoryContext } from './gpt-direct.js'
-import { PageProblem, RetryLater, SourceWait, sourcePause } from './gpt-errors.js'
+import { PageProblem, ProviderQuota, RetryLater, SourceWait, sourcePause } from './gpt-errors.js'
 import { solidPage } from './page-plan.js'
 import { bestLayout } from './image-layout.js'
 import { mergeRepair, repairBox, type PageReport } from './gpt-repair.js'
@@ -140,6 +140,11 @@ export class GptBatch {
       CREATE TABLE IF NOT EXISTS gpt_job_owners(
         job_id TEXT PRIMARY KEY REFERENCES gpt_jobs(id) ON DELETE CASCADE,account_id TEXT NOT NULL,mac INTEGER NOT NULL DEFAULT 0
       );
+      CREATE TABLE IF NOT EXISTS gpt_submissions(
+        job_id TEXT PRIMARY KEY REFERENCES gpt_jobs(id) ON DELETE CASCADE,
+        batch_id TEXT NOT NULL,quota_error TEXT NOT NULL DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS gpt_submission_batch ON gpt_submissions(batch_id);
       CREATE TABLE IF NOT EXISTS gpt_pages(
         chapter_id INTEGER NOT NULL,position INTEGER NOT NULL,source TEXT NOT NULL,file TEXT NOT NULL,
         notes TEXT NOT NULL,job_id TEXT NOT NULL,PRIMARY KEY(chapter_id,position)
@@ -175,6 +180,8 @@ export class GptBatch {
         WHERE j.status='running' AND j.retranslate=0;
       DELETE FROM gpt_pending;
       UPDATE gpt_jobs SET status='queued' WHERE status='running';
+      UPDATE gpt_jobs SET status='failed',retry_at=0,error=s.quota_error
+        FROM gpt_submissions s WHERE status='queued' AND s.job_id=gpt_jobs.id AND s.quota_error<>'';
     `)
     // Recover only local, source-matched files with a script. Do not replay
     // a paid edit that may have been interrupted while it was being sent.
@@ -350,7 +357,7 @@ export class GptBatch {
     this.store.db.exec('BEGIN IMMEDIATE')
     try{
       for(const j of fresh)insert.run(j.id,j.chapter_id,j.retranslate,j.total_pages,j.created_at,j.dialogue_model)
-      this.rememberReader(fresh)
+      this.rememberSubmission(fresh)
       this.store.db.exec('COMMIT')
     }catch(e){this.store.db.exec('ROLLBACK');throw e}
     fresh.sort((a,b)=>this.store.getChapter(a.chapter_id)!.number-this.store.getChapter(b.chapter_id)!.number)
@@ -374,7 +381,7 @@ export class GptBatch {
     try{
       if(j.status==='review'&&problem.reason===incompleteDialogue)this.checkPair.add(j)
       j.status='queued';j.target_page=position;j.attempts=j.retry_at=0;j.error=''
-      this.rememberReader([j])
+      this.rememberSubmission([j])
       this.store.db.prepare('DELETE FROM gpt_problems WHERE job_id=? AND position=?').run(id,position)
       this.update(j)
       this.store.db.exec('COMMIT')
@@ -394,11 +401,41 @@ export class GptBatch {
   }
   // Only newly accepted work (including an authorised page retry) binds a
   // reader. Joined jobs keep their submitter. Public job rows never contain it.
-  private rememberReader(jobs:Job[]){
-    if(!this.binding||!jobs.length)return
+  private rememberSubmission(jobs:Job[]){
+    if(!jobs.length)return
+    const group=randomUUID()
+    const register=this.store.db.prepare('INSERT OR REPLACE INTO gpt_submissions(job_id,batch_id) VALUES(?,?)')
+    for(const job of jobs)register.run(job.id,group)
+    if(!this.binding)return
     const account=this.binding.current()??''
     const save=this.store.db.prepare('INSERT OR REPLACE INTO gpt_job_owners(job_id,account_id,mac) VALUES(?,?,?)')
     for(const job of jobs)save.run(job.id,account,Number(!!account&&!!this.binding.connected?.(job.chapter_id)))
+  }
+  // Stop just this submission, including calls already waiting for a slot.
+  // Let in-flight successes finish saving. Never replay a batch on restart.
+  private haltSubmission(job:Job,error:ProviderQuota){
+    const db=this.store.db
+    db.exec('BEGIN IMMEDIATE')
+    let ids:Set<string>
+    try{
+      db.prepare(`UPDATE gpt_submissions SET quota_error=?
+        WHERE batch_id=(SELECT batch_id FROM gpt_submissions WHERE job_id=?) AND quota_error=''`).run(error.message,job.id)
+      const stopped=db.prepare(`UPDATE gpt_jobs SET status='failed',error=?,retry_at=0
+        WHERE status='queued' AND id IN (SELECT job_id FROM gpt_submissions WHERE
+        batch_id=(SELECT batch_id FROM gpt_submissions WHERE job_id=?)) RETURNING id`).all(error.message,job.id)
+      ids=new Set(stopped.map(r=>String(r.id)))
+      db.exec('COMMIT')
+    }catch(e){db.exec('ROLLBACK');throw e}
+    const stopped=this.waiting.filter(j=>ids.has(j.id))
+    this.waiting=this.waiting.filter(j=>!ids.has(j.id))
+    for(const j of stopped){
+      j.status='failed';j.error=error.message;j.retry_at=0
+      this.notify(j)
+    }
+  }
+  private quotaError(job:Job){
+    const reason=this.store.db.prepare("SELECT quota_error FROM gpt_submissions WHERE job_id=?").get(job.id)?.quota_error
+    if(reason)return new ProviderQuota(String(reason))
   }
   private reader(j:Job){
     const row=this.store.db.prepare(`SELECT account_id,mac,source_url FROM chapters c
@@ -481,6 +518,8 @@ export class GptBatch {
     else this.slots--
     try{
       this.check(job)
+      const blocked=this.quotaError(job)
+      if(blocked)throw blocked
       if(this.pauseUntil>Date.now()&&!job.retranslate)throw new RetryLater('等候服務恢復。',this.pauseUntil-Date.now())
       const settings=this.settings
       if(!settings||settings.end<=Date.now())throw new PremiumInputError('GPT 額度到期。')
@@ -493,6 +532,7 @@ export class GptBatch {
           settings.edits,model,imageModel,settings.until,settings.until,imageModel,settings.edits)
       if(!reserved.changes)throw new PremiumInputError('GPT 本期額度已用完。')
       const result=await action(model===imageModel?settings.imageKey:settings.key).catch((error:unknown)=>{
+        if(error instanceof ProviderQuota)this.haltSubmission(job,error)
         if(error instanceof InvalidEdit)this.store.db.prepare('UPDATE gpt_requests SET input_tokens=?,output_tokens=? WHERE id=?')
           .run(error.inputTokens??null,error.outputTokens??null,reserved.lastInsertRowid)
         if(error instanceof RetryLater&&error.shared)this.pauseUntil=Math.max(this.pauseUntil,Date.now()+error.delay)
@@ -1034,7 +1074,7 @@ export class GptBatch {
           }
           mark(1)
           const corrected=await this.correct(c,p,row,focus,edited,detection).catch(error=>{
-            if(error instanceof RetryLater)mark(0)
+            if(error instanceof RetryLater||error instanceof ProviderQuota)mark(0)
             throw error
           })
           if(corrected){
@@ -1237,6 +1277,8 @@ export class GptBatch {
       const check=()=>{
         this.check(job)
         if(failure)throw failure
+        const blocked=this.quotaError(job)
+        if(blocked)throw blocked
         if(this.closed||this.pauseUntil>Date.now()&&!job.retranslate)throw new RetryLater('等候服務恢復。',Math.max(0,this.pauseUntil-Date.now()))
       }
       const flush=async(keepLast=false)=>{
@@ -1385,7 +1427,8 @@ export class GptBatch {
       await Promise.all(running)
       // A paid operation may have failed while a later source read timed out.
       // An uncertain edit must never become eligible for automatic resubmission.
-      const e=error instanceof RetryLater&&failure&&!(failure instanceof RetryLater)?failure:error
+      const cause=error instanceof RetryLater&&failure&&!(failure instanceof RetryLater)?failure:error
+      const e=cause instanceof RetryLater?this.quotaError(job)??cause:cause
       job.status=this.cancelled.has(job.id)?'cancelled':'failed'
       job.error=job.status==='cancelled'?'':e instanceof PremiumInputError?e.message:'暫時無法處理這一話，已保留完成的頁面。'
       if(job.status!=='cancelled'&&!job.retranslate&&e instanceof SourceWait){

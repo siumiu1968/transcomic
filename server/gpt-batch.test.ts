@@ -6,6 +6,7 @@ import test, { type TestContext } from 'node:test'
 import sharp from 'sharp'
 import { Store } from './db.js'
 import { PageProblem, RetryLater } from './gpt-errors.js'
+import { vision } from './gpt-story.js'
 import { SourcePause, verificationMessage } from './comix.js'
 import { batchLimits, GptBatch } from './gpt-batch.js'
 import { reviewSpread, sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
@@ -1273,6 +1274,90 @@ test('a temporary source failure defers work, survives shutdown and continues on
   await fresh.idle()
   assert.equal(fresh.recent(new Map([[j.id,true]]))[0].status,'completed')
   await fresh.stop()
+})
+
+test('provider quota stops the queue before the next paid read, even across restart, while an explicit retry reuses the script',async t=>{
+  const {store,batch,images,config,model,sourcePages,dir,log}=await setup(t,{provider:true})
+  await batch.stop()
+  const edit=model.edit
+  let rejected=0
+  model.edit=async(sheet,image,key)=>{
+    rejected++
+    await editImage({...sheet,width:1024,height:1024},image,key,
+      async()=>Response.json({error:{code:'insufficient_quota'}},{status:429}))
+    throw Error('unexpected success')
+  }
+  const start=()=>new GptBatch(store,dir,sourcePages,images,config,model,{chapters:1,requests:1})
+  const first=start()
+  const submitted=first.enqueue([101,102,103]).jobs
+  const ids=new Map(submitted.map(j=>[j.id,true]))
+  await first.idle()
+  assert.equal(rejected,1)
+  assert.equal(log.reads,1)
+  assert.equal(log.proof,1)
+  assert.equal(first.recent(ids).filter(j=>j.status==='failed'&&j.error.includes('額度不足')&&!j.retry_at).length,3)
+  assert.equal(store.db.prepare('SELECT count(*) n FROM gpt_scripts').get()?.n,2)
+  await first.stop()
+  // A crash between rejection and cleanup may leave an active row behind.
+  store.db.prepare("UPDATE gpt_jobs SET status='running' WHERE id=?").run(submitted[0].id)
+  model.edit=edit
+  const next=start()
+  try{
+    await next.idle()
+    assert.equal(log.edits,0)
+    assert.ok(next.recent(ids).every(j=>j.status==='failed'&&j.error.includes('額度不足')))
+    const [retry]=next.enqueue([101]).jobs
+    await next.idle()
+    assert.equal(retry.status,'completed')
+    assert.equal(log.reads,1)
+    assert.equal(log.edits,1)
+    assert.equal(next.busy(102),false)
+  }finally{await next.stop()}
+})
+
+test('a quota halt leaves an independent submission and its joined reader alone',async t=>{
+  const {store,batch,config,images,dir,sourcePages,model,log}=await setup(t,{provider:true})
+  await batch.stop()
+  const normal=model.edit
+  let first=true
+  model.edit=async(...args)=>{
+    if(first){
+      first=false
+      await editImage({model:imageModel,width:1024,height:1024,prompt:'test'},args[1],args[2],
+        async()=>Response.json({},{status:402}))
+      throw Error('unexpected success')
+    }
+    return normal(...args)
+  }
+  const queue=new GptBatch(store,dir,sourcePages,images,config,model,{chapters:1,requests:1})
+  try{
+    const one=queue.enqueue([101,102]).jobs
+    const other=queue.enqueue([102,103])
+    assert.deepEqual(other.joined,[102])
+    await queue.idle()
+    assert.ok(one.every(j=>j.status==='failed'&&j.error.includes('額度不足')))
+    assert.equal(other.jobs.find(j=>j.chapter_id===103)?.status,'completed')
+    assert.equal(log.edits,1)
+    assert.equal(log.reads,2)
+  }finally{await queue.stop()}
+})
+
+test('language provider quota blocks already waiting slots across chapters but ordinary throttling still retries',async t=>{
+  const {store,batch,images,config,model,sourcePages,dir}=await setup(t,{provider:true})
+  await batch.stop()
+  store.db.prepare('INSERT INTO gpt_story(hid,content) VALUES(?,?)').run('captain',JSON.stringify(story))
+  model.translate=async()=>vision({},'fixture','',[],config.key,async()=>{
+    await new Promise(r=>setTimeout(r,25))
+    return Response.json({error:{code:'billing_hard_limit_reached'}},{status:429})
+  }).then(()=>{throw Error('unexpected success')})
+  const recent=new GptBatch(store,dir,sourcePages,images,config,model,{chapters:2,requests:1})
+  try{
+    const jobs=recent.enqueue([101,102,103]).jobs
+    await recent.idle()
+    assert.equal(store.db.prepare('SELECT count(*) n FROM gpt_requests').get()?.n,1)
+    assert.ok(jobs.every(j=>j.status==='failed'&&j.error.includes('額度不足')))
+    await assert.rejects(vision({},'fixture','',[],config.key,async()=>Response.json({},{status:429})),RetryLater)
+  }finally{await recent.stop()}
 })
 
 test('rate limiting is distinguished from billing, refusal and an uncertain timeout',async()=>{
