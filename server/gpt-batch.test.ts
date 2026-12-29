@@ -852,14 +852,17 @@ test('an unresolved cut cannot silently pass as two art pages, while decorative 
 
 test('retrying an unresolved cut keeps both halves at proof even for an empty continuation',async t=>{
   for(const reject of [true,false]){
-    const {batch,store,model,log}=await cutCaption(t)
+    const {batch,store,model,log,dir,originals}=await cutCaption(t)
     const reads:number[][]=[],proofs:number[][]=[]
     let retry=false
     const checkJoined=async(init?:RequestInit)=>{
       const body=JSON.parse(String(init?.body))
       const content=body.input[0].content
       const images=content.filter((item:{type:string})=>item.type==='input_image')
-      assert.equal(images.length,2) // one continuous original and one edge detail
+      assert.equal(images.length,reject?2:3) // joined source, edge detail, optional external context
+      const refs=content.filter((item:{text?:string})=>item.text?.includes('"referenceOnly"'))
+        .map((item:{text:string})=>JSON.parse(item.text))
+      assert.deepEqual(refs,reject?[]:[{referenceOnly:'next',targetPosition:2,neighborPosition:3,joined:true}])
       assert.match(JSON.stringify(content),/joinedOriginal/)
       const {width,height}=await sharp(Buffer.from(images[0].image_url.split(',')[1],'base64')).metadata()
       assert.deepEqual([width,height],[400,1600])
@@ -893,6 +896,10 @@ test('retrying an unresolved cut keeps both halves at proof even for an empty co
     await batch.idle()
     assert.equal(job.status,'review')
     retry=true
+    if(!reject){
+      writeFileSync(path.join(dir,'third.png'),originals[1])
+      store.db.prepare("UPDATE pages SET original_path='third.png' WHERE chapter_id=101 AND position=3").run()
+    }
     batch.retryPage(job.id,2)
     await batch.idle()
     assert.deepEqual(reads,[[1,2],[1,2]])
@@ -1276,7 +1283,18 @@ test('a declined replacement leaves the original published edition intact',async
 })
 
 test('a failed visual check retries the affected page once and keeps only checked text beside the original',async t=>{
-  const {batch,log,store}=await setup(t,{reject:true})
+  const {batch,log,store,model}=await setup(t,{reject:true})
+  const edit=model.edit
+  model.edit=async(sheet,...args)=>{
+    const {rects}=sheet as typeof sheet&{rects:{left:number;top:number;width:number;height:number}[]}
+    const {left,top,width,height}=rects[0]
+    if(log.edits===1){
+      assert.equal(rects.length,1)
+      assert.ok(sheet.prompt.includes('final crop [left,top,width,height] is '+JSON.stringify([left,top,width,height])))
+      assert.match(sheet.prompt,/Print each assigned entry exactly once/)
+    }else assert.doesNotMatch(sheet.prompt,/final crop/)
+    return edit(sheet,...args)
+  }
   batch.enqueue([101]);await batch.idle()
   const pages=batch.pages(101,store.listPages(101))
   assert.ok(pages.get(1)?.url);assert.equal(pages.get(2)?.url,undefined)
@@ -2424,6 +2442,23 @@ test('continuation review compares matching before and after joins in either dir
       return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify(result)}]}]})
     }
     await reviewSpread([page],[restored],{number:9,terms:[],story},settings.key,send,[[]])
+  }
+})
+
+test('single candidate review never claims to inspect a second unseen edit',async t=>{
+  const {originals}=await cutCaption(t)
+  const seam={image:originals[0],upper:1,lower:2,clean:true,owner:1,cut:true}
+  const pages=originals.map((image,i)=>({position:i+1,image,width:400,height:800,blank:false,seams:[seam]}))
+  for(const group of [[pages[0]],[pages[1]],pages]){
+    const send:typeof fetch=async(_,init)=>{
+      const {instructions}=JSON.parse(String(init?.body))
+      assert.equal(instructions.includes('Inspect the single candidate only'),group.length===1)
+      assert.equal(instructions.includes('Inspect the two candidate edges'),group.length===2)
+      const rows=group.map(p=>({position:p.position,problem:'',kind:'pass',line:0,bounds:[]}))
+      return Response.json({status:'completed',output:[{content:[{type:'output_text',text:JSON.stringify({pages:rows})}]}]})
+    }
+    await reviewSpread(group,group.map(p=>p.image),{number:1,terms:[],story},settings.key,send,
+      group.map(p=>p.position===1?['下緣・出發吧！']:[]))
   }
 })
 
