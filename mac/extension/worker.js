@@ -112,7 +112,11 @@ chrome.runtime.onConnect.addListener(port=>{
     let slot=tabs.get(type)
     if(slot){
       clearTimeout(slot.timer)
-      if(!await current(slot)){
+      // During a chapter change Chrome still shows the previous URL until
+      // navigation commits. Keep waiting in the same owned tab. Only message()
+      // may read it, after the committed URL matches and pendingUrl has cleared.
+      const tab=await chrome.tabs.get(slot.id).catch(()=>null)
+      if(!owned(tab,slot)||!matches(tab.pendingUrl||tab.url,slot.target)){
         tabs.delete(type)
         if(type!=='reader')return
         dismissed=slot.target.key
@@ -199,7 +203,8 @@ chrome.runtime.onConnect.addListener(port=>{
     return {data:{pending:false,completed}}
   }
   async function read(task,expires,id){
-    if(!live()||Date.now()>=expires)return invalid
+    if(!live())return invalid
+    if(Date.now()>=expires)return {error:'timeout'}
     if(task?.op==='verification')return verify(task.focus===true)
     if(cooldown>Date.now())return {error:'denied'}
     if(blocked){
