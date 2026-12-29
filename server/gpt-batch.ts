@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import sharp from 'sharp'
-import { conflictingTerms, hasDialect, notebook } from './gpt-continuity.js'
+import { conflictingTerms, hasDialect, notebook, placedLine } from './gpt-continuity.js'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Store } from './db.js'
@@ -393,6 +393,7 @@ export class GptBatch {
     const problem=this.problems(id).find(p=>p.position===position)
     if(!j||this.images.correcting(j.chapter_id)||!Number.isSafeInteger(position)||position<1||position>j.total_pages||j.retranslate||this.closed||
       !['review','cancelled'].includes(j.status)||!problem||
+      this.store.db.prepare('SELECT 1 FROM gpt_pending WHERE job_id=? AND position=?').get(id,position)||
       this.store.db.prepare('SELECT id FROM gpt_jobs WHERE chapter_id=? ORDER BY rowid DESC LIMIT 1').get(j.chapter_id)?.id!==id||
       this.records(j.chapter_id,this.store.listPages(j.chapter_id)).has(position))
       throw new PremiumInputError('頁面已更新或正在處理，請重新載入。')
@@ -1099,6 +1100,71 @@ export class GptBatch {
     return true
   }
 
+  // A misplaced independent balloon cannot be recovered by correcting an
+  // existing line. Re-read both failed originals but never enqueue the sibling.
+  private async recheckSplit(c:Context,page:DirectPage){
+    const {job}=c,id=job.chapter_id,db=this.store.db
+    const edge=page.seams?.find(s=>s.clean&&!s.published)
+    if(!edge)return
+    const {upper,lower,owner}=edge,other=page.position===upper?lower:upper
+    const original=this.store.listPages(id)
+    if(this.records(id,original).has(other))return
+    const reject=()=>new PageProblem('跨圖對白未能重新核對，已保留譯稿。')
+    if(!this.reviewedCut.has(job)||!edge.cut||edge.fixed||edge.aligned||edge.repeated||edge.reviewOnly||
+       page.seams?.length!==1||lower!==upper+1||owner!==upper&&owner!==lower)throw reject()
+    const evidence=db.prepare(`SELECT s.position,s.content,r.feedback FROM gpt_scripts s
+      JOIN gpt_review r USING(chapter_id,position,source)
+      WHERE s.chapter_id=? AND s.position=? AND s.source=? AND trim(r.feedback)<>''
+      AND NOT EXISTS(SELECT 1 FROM gpt_pages p WHERE p.chapter_id=s.chapter_id AND p.position=s.position)
+      AND NOT EXISTS(SELECT 1 FROM gpt_drafts d WHERE d.chapter_id=s.chapter_id AND d.position=s.position)
+      AND NOT EXISTS(SELECT 1 FROM gpt_pending p JOIN gpt_jobs j ON j.id=p.job_id
+        WHERE j.chapter_id=s.chapter_id AND p.position=s.position AND NOT(p.job_id=? AND p.position=?))`)
+    const snapshot=()=>{
+      const current=this.store.listPages(id),manual=this.images.pageUrls(id,current)
+      if(this.images.correcting(id)||!this.problems(job.id).some(p=>p.position===other&&p.reason===failedSeamReview))throw reject()
+      return [upper,lower].map(n=>{
+        const row=current[n-1],source=c.sources.get(n)!
+        if(!row||identity(row)!==source||manual.has(n)||row.original_path!==original[n-1]?.original_path)throw reject()
+        const record=evidence.get(id,n,source,job.id,page.position)
+        if(!record)throw reject()
+        return record
+      })
+    }
+    const before=snapshot(),prior=before.map(record=>JSON.parse(String(record.content)) as Lettering)
+    for(const [i,row] of prior.entries()){
+      const n=upper+i,neighbor=n===upper?lower:upper,link=row.aligned?.[0]
+      if(row.position!==n||row.aligned?.length!==1||!link?.clean||link.owner!==owner||link.other!==neighbor||
+         link.source!==c.sources.get(neighbor)||link.publishedVersion||row.effects.length||
+         (n===upper?row.nextCut:row.previousCut)!==(n===owner?'owner':'continuation'))throw reject()
+    }
+    const merged=prior[owner-upper],continuation=prior[lower-owner]
+    if(merged.kind!=='letter'||merged.lines.length!==1||continuation.kind!=='art'||continuation.lines.length)return
+    const file=cachedOriginalPath(this.root,original[other-1].original_path)
+    const neighbor=file&&await fs.promises.readFile(file).then(image=>inspectPage(other,image)).catch(()=>undefined)
+    if(!neighbor||neighbor.blank||neighbor.width!==page.width)throw reject()
+    const pair=page.position===upper?[page,neighbor]:[neighbor,page]
+    if(pair.some(p=>p.height!==original[p.position-1].height||p.width!==original[p.position-1].width))throw reject()
+    const seam=await inspectSeam(pair[0],pair[1])
+    if(!seam?.ref.cut||!seam.ref.image.equals(edge.image))throw reject()
+    seam.ref.owner=owner
+    const staging={pages:new Map<number,Saved>(),scripts:new Map<number,Lettering>()}
+    const {context,rows}=await this.script({...c,revision:staging},pair.map(p=>({...p,seams:[seam.ref]})))
+    this.check(job)
+    if(!seam.ref.clean||staging.scripts.size!==2||rows.some(r=>r.kind!=='letter'||r.lines.length!==1||r.effects.length))throw reject()
+    const words=(row:Lettering)=>placedLine(row.lines[0]).text.normalize('NFKC').replace(/[\s\p{P}]/gu,'')
+    const parts=rows.map(words)
+    if(parts.some(s=>!s||s===words(merged))||parts[0]===parts[1])throw reject()
+    // No await inside this check-and-write. Keep the old pair on any race.
+    db.exec('BEGIN IMMEDIATE')
+    try{
+      if(JSON.stringify(snapshot())!==JSON.stringify(before))throw reject()
+      const replace=db.prepare('UPDATE gpt_scripts SET content=? WHERE chapter_id=? AND position=? AND source=?')
+      for(const row of rows)replace.run(JSON.stringify(row),id,row.position,c.sources.get(row.position)!)
+      db.exec('COMMIT')
+    }catch(e){db.exec('ROLLBACK');throw e}
+    return {context,rows:[rows[page.position-upper]]}
+  }
+
   private async group(c:Context,panels:DirectPage[]){
     const {job}=c,id=job.chapter_id
     this.check(job)
@@ -1124,6 +1190,10 @@ export class GptBatch {
     const last=this.writing.get(id)
     const draft=(async()=>{
       await last;this.check(job)
+      if(!c.revision&&panels.length===1&&job.target_page===panels[0].position&&!recovered.size){
+        const split=await this.recheckSplit(c,panels[0])
+        if(split)return split
+      }
       return this.script(c,panels)
     })()
     const done=draft.then(()=>{},()=>{})
