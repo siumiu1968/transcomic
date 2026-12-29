@@ -33,6 +33,8 @@ interface Saved {
 }
 interface PageSource {
   opening?:(hid:string)=>Promise<{number:number;id:number}[]>
+  // Validate the stored chapter and read only the existing original. Never repair or fetch.
+  cachedRetry?:(chapter:number,position:number)=>Promise<Buffer|undefined>
   prepare:(chapter:number)=>Promise<void>
   original:(chapter:number,position:number)=>Promise<Buffer>
 }
@@ -134,6 +136,7 @@ export class GptBatch {
   private pauseUntil=0
   private sourceHolds=new Map<string,{until:number;wait:SourceWait}>()
   private timeouts=new WeakMap<Job,{count:number;warm:boolean}>()
+  private cacheMiss=new WeakSet<Job>()
   private checkPair=new WeakSet<Job>()
   private reviewedCut=new WeakSet<Job>()
   private unavailable=new Map<string,number>()
@@ -468,7 +471,9 @@ export class GptBatch {
     const account=String(row?.account_id??'')
     const mac=!!row?.mac||!!(account&&this.binding?.run(account,()=>this.binding?.connected?.(j.chapter_id)))
     const origin=String(row?.source_url??'').match(/^https:\/\/[^/]+/)?.[0]??'comix'
-    return {account,mac,key:mac?'mac:'+account:origin,paired:!!row?.mac}
+    const local=!!(mac&&j.target_page>0&&!j.retranslate&&this.source.cachedRetry&&!this.cacheMiss.has(j)&&
+      this.store.getPage(j.chapter_id,j.target_page)?.original_path)
+    return {account,mac,key:mac?'mac:'+account:origin,paired:!!row?.mac,local}
   }
   private start(){
     if(this.closed)return
@@ -488,8 +493,8 @@ export class GptBatch {
     }
     const readyAt=(j:Job)=>{
       if(!this.readers.size&&!this.sourceHolds.size)return j.retry_at
-      const key=reader(j).key
-      if(this.readers.has(key))return Infinity
+      const {key,local}=reader(j)
+      if(!local&&this.readers.has(key))return Infinity
       return Math.max(j.retry_at,this.sourceHolds.get(key)?.until??0)
     }
     const due=this.waiting.reduce((first,j)=>j.retry_at<first?Math.min(first,readyAt(j)):first,Infinity)
@@ -513,15 +518,16 @@ export class GptBatch {
       const index=this.waiting.findIndex(j=>readyAt(j)<=Date.now())
       if(index<0){this.start();break}
       const [j]=this.waiting.splice(index,1)
-      const {account,mac,key,paired}=reader(j)
+      const {account,mac,key,paired,local}=reader(j)
       const start=()=>{
         if(!mac)return this.run(j,key)
         if(!paired)this.store.db.prepare('UPDATE gpt_job_owners SET mac=1 WHERE job_id=?').run(j.id)
-        this.readers.add(key)
-        return this.binding?.paired?this.binding.paired(()=>this.run(j,key,true)):this.run(j,key,true)
+        if(!local)this.readers.add(key)
+        const run=()=>this.run(j,key,true,local)
+        return this.binding?.paired?this.binding.paired(run):run()
       }
       const work=(this.binding?this.binding.run(account,start):start()).finally(()=>{
-        if(mac)this.readers.delete(key)
+        if(mac&&!local)this.readers.delete(key)
         this.active.delete(j.id);this.cancelled.delete(j.id)
         if(j.status==='queued'&&!this.closed){
           if(this.timeouts.get(j)?.warm===false)this.waiting.push(j)
@@ -1408,7 +1414,22 @@ export class GptBatch {
     }
   }
 
-  private async run(job:Job,key:string,mac=false){
+  private async cachedRetry(job:Job){
+    const id=job.chapter_id,n=job.target_page
+    const before=this.store.getPage(id,n)
+    if(!before?.original_path)return
+    const image=await this.source.cachedRetry?.(id,n)
+    if(!image)return
+    const page=await inspectPage(n,image)
+    if(page.width!==before.width||page.height!==before.height)return
+    const current=()=>{
+      const after=this.store.getPage(id,n)
+      return after?.original_path===before.original_path&&after.source_url===before.source_url&&identity(before)===identity(after)
+    }
+    return {page,current}
+  }
+
+  private async run(job:Job,key:string,mac=false,local=false){
     const running=new Set<Promise<void>>()
     let failure:unknown
     try{
@@ -1418,8 +1439,23 @@ export class GptBatch {
       const status=this.images.status(true)
       if(!status.automatic||status.editsRemaining===0&&!this.store.db.prepare('SELECT 1 FROM gpt_drafts WHERE chapter_id=?').get(id))
         throw new PremiumInputError('GPT 本期圖片額度已用完或尚未啟用。')
-      try{await this.serialRead(job,key,()=>this.source.prepare(id))}
-      catch(e){throw e instanceof RetryLater?e:new RetryLater('暫時讀不到章節。')}
+      // A speculative local retry owns no reader. If it cannot stay entirely
+      // local, rejoin the normal queue once, before submitting any model work.
+      const needReader=()=>{
+        this.check(job)
+        const blocked=this.quotaError(job)
+        if(blocked)throw blocked
+        this.cacheMiss.add(job)
+        job.status='queued'
+      }
+      const cached=local?await this.cachedRetry(job).catch(()=>undefined):undefined
+      if(local){
+        this.check(job)
+        if(!cached?.current()||(this.sourceHolds.get(key)?.until??0)>Date.now())return needReader()
+      }else{
+        try{await this.serialRead(job,key,()=>this.source.prepare(id))}
+        catch(e){throw e instanceof RetryLater?e:new RetryLater('暫時讀不到章節。')}
+      }
       const chapter=this.store.getChapter(id)!
       const rows=this.store.listPages(id)
       if(!rows.length||rows.length!==chapter.page_count||rows.some((p,i)=>p.position!==i+1))throw new RetryLater('無法核對章節頁數。')
@@ -1520,6 +1556,7 @@ export class GptBatch {
         this.problems(job.id).some(p=>p.position===other&&p.reason===incompleteDialogue)&&
         c.sources.get(other)===link.source&&c.sources.get(target)===reciprocal.source&&
         untouched(other)&&untouched(target)?other:0
+      if(cached&&(!cached.current()||pendingCuts.has(target)||locked.get(target)?.length))return needReader()
       if(retryPair){
         c.warnings.delete(retryPair)
         if(!recoveredPair.size){
@@ -1575,7 +1612,7 @@ export class GptBatch {
       for(let i=0;i<todo.length;){
         check()
         let deferred:SourceWait|undefined
-        const pages=await this.serialRead(job,key,async()=>{
+        const pages=cached?[cached.page]:await this.serialRead(job,key,async()=>{
           const batch:{position:number;image?:Buffer}[]=[]
           const chunk=todo.slice(i,i+(mac?3:6))
           // Process a local prefix before waiting for the first missing page.
@@ -1626,6 +1663,7 @@ export class GptBatch {
           if(i===todo.length)batch.push(...missing.splice(0))
           return batch
         })
+        if(cached)i++
         for(const item of pages){
           check()
           const {position}=item
@@ -1638,7 +1676,7 @@ export class GptBatch {
               catch(error){if(sourcePause(error))throw error}
             })
           }
-          const p=image&&await inspectPage(position,image).catch(()=>undefined)
+          const p=cached?.page??(image&&await inspectPage(position,image).catch(()=>undefined))
           if(!p){this.flag(c,position,'原圖未能載入。');continue}
           if(p.blank){
             if(locked.get(position)?.length||pendingCuts.has(position))this.flag(c,position,'跨頁原圖已變更，已保留譯稿。')
@@ -1704,6 +1742,7 @@ export class GptBatch {
         }
         if(deferred)throw deferred
       }
+      if(cached&&group.length&&(!cached.current()||(this.sourceHolds.get(key)?.until??0)>Date.now()))return needReader()
       await flush()
       await Promise.all(running)
       if(failure)throw failure
