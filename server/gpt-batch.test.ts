@@ -10,7 +10,7 @@ import { SourcePause, verificationMessage } from './comix.js'
 import { batchLimits, GptBatch } from './gpt-batch.js'
 import { reviewSpread, sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
 import { proofread, translatePanels, letteringPrompt, type Lettering } from './gpt-lettering.js'
-import { hasDialect, notebook } from './gpt-continuity.js'
+import { conflictingTerms, hasDialect, notebook } from './gpt-continuity.js'
 import { changedMargins, repairBox, mergeRepair, type PageReport } from './gpt-repair.js'
 import { editImage, InvalidEdit, ImageContentDeclined, imageModel, imageSettings } from './image-api.js'
 import { ImageJobs } from './image-jobs.js'
@@ -1644,6 +1644,19 @@ test('a glossary conflict needs evidence, catches normalized aliases and allows 
   assert.deepEqual(fixed.journal,[])
   for(const exception of [{category:'context' as const},{confirmed:false},{anchor:'Arrie'},{choice:'小里'}])
     assert.equal((await check({...row,journal:[{...line,...exception}]},false)).pages[0].kind,'letter')
+})
+
+test('a longer spelling of a confirmed name is not the same name just because it contains it',()=>{
+  const person={anchor:'SERA',choice:'瑟拉德',category:'name' as const,context:'公爵的女兒',number:4,position:8,confirmed:true}
+  const known:[string,string][]=[['Sera','瑟拉']]
+  const check=(choice:string,line:string)=>conflictingTerms({lines:['右上・'+line],journal:[{...person,choice}]},known)
+  assert.deepEqual(check('瑟拉德','瑟拉德的婚事呢？'),[{line:1,source:'SERA',proposed:'瑟拉德',expected:'瑟拉'}])
+  assert.equal(check('瑟拉德','瑟拉德與瑟拉小姐。').length,1)
+  assert.deepEqual(check('瑟拉小姐','瑟拉小姐的婚事呢？'),[])
+  assert.deepEqual(check('瑟拉','瑟拉大人。'),[])
+  assert.deepEqual(check('瑟拉德','瑟拉的婚事呢？'),[])
+  assert.deepEqual(check('瑟拉德','她的婚事呢？'),[])
+  assert.deepEqual(conflictingTerms({lines:['左・瑟拉德帶隊。'],journal:[{...person,choice:'瑟拉'}]},[['Sera','瑟拉德']]),[])
 })
 
 test('a new spelling within a pair is checked before sending either page for editing',async t=>{
