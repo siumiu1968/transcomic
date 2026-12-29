@@ -88,7 +88,7 @@ function verifyCuts(pages:DirectPage[],rows:Lettering[],sources:Map<number,strin
     }
   }
 }
-type Context={job:Job;hid:string;number:number;terms:[string,string][];sources:Map<number,string>;warnings:Set<number>;mac?:boolean;
+type Context={job:Job;hid:string;number:number;terms:[string,string][];sources:Map<number,string>;warnings:Set<number>;mac?:boolean;preview?:Story;
   revision?:{pages:Map<number,Saved>;scripts:Map<number,Lettering>}}
 type BatchLimits={chapters:number;requests:number;stepMs?:number}
 export type ReaderBinding={current:()=>string|undefined;run:<T>(id:string,fn:()=>T)=>T;connected?:(chapter?:number)=>boolean;paired?:<T>(fn:()=>T)=>T}
@@ -598,8 +598,13 @@ export class GptBatch {
     const saved=this.store.db.prepare('SELECT content FROM gpt_story WHERE hid=?').get(c.hid) as {content:string}|undefined
     if(saved)return JSON.parse(saved.content)
     if(c.job.target_page)return {summary:'',terms:[],chapters:[]}
+    if(c.mac&&c.preview)return c.preview
     const pending=this.guides.get(c.hid)
-    if(pending)try{return await pending}catch(e){
+    if(pending)try{
+      const story=await pending
+      if(c.mac)c.preview=story
+      return story
+    }catch(e){
       if(!(e instanceof PremiumInputError&&e.message===interrupted))throw e
       this.check(c.job)
       return this.guide(c)
@@ -607,11 +612,13 @@ export class GptBatch {
     const task=this.createGuide(c).catch(error=>{
       if(!(error instanceof PageProblem))throw error
       const empty:Story={summary:'',terms:[],chapters:[]}
-      this.store.db.prepare('INSERT OR IGNORE INTO gpt_story(hid,content) VALUES (?,?)').run(c.hid,JSON.stringify(empty))
+      if(!c.mac)this.store.db.prepare('INSERT OR IGNORE INTO gpt_story(hid,content) VALUES (?,?)').run(c.hid,JSON.stringify(empty))
       return empty
     }).finally(()=>this.guides.delete(c.hid))
     this.guides.set(c.hid,task)
-    return task
+    const story=await task
+    if(c.mac)c.preview=story
+    return story
   }
 
   private async createGuide(c:Context){
@@ -625,6 +632,20 @@ export class GptBatch {
     })??this.store.listChapters(c.hid)
     const ordered=[...new Map(available.map(ch=>[ch.number,ch])).values()].sort((a,b)=>a.number-b.number)
     const chapters=(ordered.some(ch=>ch.number===1)?ordered.filter(ch=>ch.number>=1):ordered).slice(0,3)
+    // A source may list several scanlations of the same chapter. Prefer the
+    // edition requested by this reader; an empty alternative is not an opening.
+    const selected=new Set(local?this.store.db.prepare(`SELECT DISTINCT j.chapter_id
+      FROM gpt_jobs j JOIN gpt_job_owners o ON o.job_id=j.id JOIN chapters ch ON ch.id=j.chapter_id
+      WHERE ch.series_hid=? AND j.status IN ('queued','running','review','completed')
+        AND o.account_id=(SELECT account_id FROM gpt_job_owners WHERE job_id=?)`)
+      .all(c.hid,c.job.id).map(row=>Number(row.chapter_id)):[])
+    const candidates=(chapter:{id:number;number:number})=>{
+      if(!local)return [chapter]
+      if(chapter.number===c.number)return [{id:c.job.chapter_id,number:c.number}]
+      const editions=available.filter(ch=>ch.number===chapter.number)
+      const preferred=editions.filter(ch=>selected.has(ch.id))
+      return preferred.length?preferred:editions
+    }
     const previews:ChapterPreview[]=[]
     const read=async(chapter:{id:number;number:number})=>{
       this.check(c.job)
@@ -655,10 +676,14 @@ export class GptBatch {
     // A missing opening chapter must not block a cached chapter. A later
     // chapter's local context never becomes the book's permanent opening.
     for(const chapter of chapters){
-      try{await read(chapter)}catch(error){
-        this.check(c.job)
-        const wait=sourcePause(error)
-        if(wait)throw wait
+      const count=previews.length
+      for(const edition of candidates(chapter)){
+        try{await read(edition)}catch(error){
+          this.check(c.job)
+          const wait=sourcePause(error)
+          if(wait)throw wait
+        }
+        if(previews.length>count)break
       }
     }
     const opening=previews.length>0&&previews[0].number===chapters[0].number&&chapters[0].number<=1

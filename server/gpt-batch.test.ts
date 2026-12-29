@@ -225,6 +225,8 @@ test('a refusal in a Mac burst takes precedence over an earlier timeout and neve
 test('story context on the Mac only uses saved pages, never navigating to another chapter',async t=>{
   const {store,batch,images,config,model,dir,page,sourcePages,log}=await setup(t)
   await batch.stop()
+  // These alternate editions sort last and have no files on disk.
+  store.upsertChapters('captain',[1,2,3].map(n=>({id:50+n,number:n,mangaId:10,volume:1,name:'',language:'en',url:'/alt/'+n})),false)
   for(const id of [101,102,103])for(const n of [1,2]){
     writeFileSync(path.join(dir,id+'-'+n+'.png'),page)
     store.updatePage(id,n,{original_path:id+'-'+n+'.png'})
@@ -238,8 +240,32 @@ test('story context on the Mac only uses saved pages, never navigating to anothe
     reader.enqueue([103]);await reader.idle()
     assert.deepEqual(visited,[103,103,103,103])
     assert.equal(log.guides,1)
+    assert.equal(store.db.prepare('SELECT COUNT(*) n FROM gpt_story').get()?.n,1)
     assert.equal(log.reads,1)
     assert.equal(store.db.prepare("SELECT status FROM gpt_jobs").get()?.status,'completed')
+  }finally{await reader.stop()}
+})
+
+test('a local preview is reused within the chapter without committing a late opening',async t=>{
+  const {store,batch,images,config,model,dir,page,sourcePages,log}=await setup(t)
+  await batch.stop()
+  store.upsertPages(102,[1,2,3,4,5].map(source))
+  writeFileSync(path.join(dir,'first.png'),page)
+  store.updatePage(102,1,{original_path:'first.png'})
+  const previews:number[][]=[]
+  const reader=new GptBatch(store,dir,sourcePages,images,config,{...model,
+    readStory:async(_title,_about,chapters)=>{
+      previews.push(chapters.map(p=>p.number))
+      return {story,...usage}
+    },
+  },{chapters:1,requests:2},{current:()=>'test',connected:()=>true,run:(_,fn)=>fn()})
+  try{
+    const [job]=reader.enqueue([102]).jobs
+    await reader.idle()
+    assert.equal(job.status,'completed')
+    assert.ok(log.reads>1)
+    assert.deepEqual(previews,[[2]])
+    assert.equal(store.db.prepare('SELECT COUNT(*) n FROM gpt_story').get()?.n,0)
   }finally{await reader.stop()}
 })
 
