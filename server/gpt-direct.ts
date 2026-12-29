@@ -1,5 +1,5 @@
 import sharp from 'sharp'
-import { addSeams, seamInstructions, type Seam } from './strip-seam.js'
+import { addSeams, publishedRule, seamInstructions, type Seam } from './strip-seam.js'
 import { glossary, writtenChinese, hasDialect, placedLine } from './gpt-continuity.js'
 import { changedMargins, type PageReport } from './gpt-repair.js'
 import { imageModel, type DialogueModel } from './image-api.js'
@@ -63,7 +63,9 @@ export async function reviewSpread(original:DirectPage[],edited:Buffer[],context
     'Retained sound effects never count as missing text. Do not supply glosses. Flag invented explanations of sound effects printed over the page as unwanted lettering.',
     'Only script text values should appear. Reject printed placement hints from at, retained source dialogue, new frames or detached translations. Check for text clipped by a page edge, including inside a connected balloon.',
     ...(original.some(p=>p.seams?.length)?[seamInstructions]:[]),
-    ...(original.some(p=>p.seams?.some(edge=>edge.clean))?['A cut marked clean=true requires complete removal of BOTH halves of the source glyphs. Inspect the two candidate edges together. The owner must contain the entire approved line. Its continuation must have no clipped source strokes or duplicated dialogue. Report remaining fragments on the affected strip.']:[]),
+    ...(original.some(p=>p.seams?.some(edge=>edge.published))?[publishedRule,
+      'For a clean continuation, the entire source fragment must be gone. Check the matching published crop for the full translation. No second copy, detached text, added boxes or damage to the artwork.']:[]),
+    ...(original.some(p=>p.seams?.some(edge=>edge.clean&&!edge.published))?['A cut marked clean=true requires complete removal of BOTH halves of the source glyphs. Inspect the two candidate edges together. The owner must contain the entire approved line. Its continuation must have no clipped source strokes or duplicated dialogue. Report remaining fragments on the affected strip.']:[]),
   ].join(' ')
   const kinds=['pass','lettering','meaning','missing','art','uncertain']
   const report=pageSchema(original,{problem:{type:'string'},
