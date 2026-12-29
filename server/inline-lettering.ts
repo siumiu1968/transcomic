@@ -41,11 +41,11 @@ export function soundLabels(effects:PlotEffect[],w:number,h:number,reserved:Box[
 
 // Match in both directions. Two scripts pointing at one bubble, two plausible
 // bubbles for one hint, or a contradictory hint must not erase either source.
-function distance(note:InlineNote,target:Balloon,w:number,h:number){
+function distance(note:InlineNote,target:Balloon,w:number,h:number,relative=false){
   if(!('position' in note)||/旁白|標題|招牌|格外/u.test(note.position))return Infinity
   const {x,y,width,height}=target.ink
   const dx=(x+width/2)/w-(/左/.test(note.position)?.24:/右/.test(note.position)?.76:.5)
-  const dy=(y+height/2)/h-(/上|頂/.test(note.position)?.18:/下|底/.test(note.position)?.82:.5)
+  const dy=relative?0:(y+height/2)/h-(/上|頂/.test(note.position)?.18:/下|底/.test(note.position)?.82:.5)
   return dx*dx+dy*dy
 }
 function matches(note:InlineNote,targets:Balloon[],w:number,h:number){
@@ -64,6 +64,11 @@ export function matchDialogue(speech:InlineNote[],targets:Balloon[],w:number,h:n
     const linked=a.linked!==undefined&&a.linked===b.linked
     const upper=speech[first.ink.y<last.ink.y?0:1],lower=speech[first.ink.y<last.ink.y?1:0]
     const ordered=linked&&'position' in upper&&'position' in lower&&/上|頂/u.test(upper.position)&&/下|底/u.test(lower.position)
+    // A whole pair can fit at one end of a long strip. Do not relax the
+    // horizontal check or extend the match to a caption or another balloon.
+    if(ordered&&!/下|底/u.test(upper.position)&&!/上|頂/u.test(lower.position)&&
+       Math.abs(ab-ba)>.08&&distance(speech[0],first,w,h,true)<.09&&distance(speech[1],last,w,h,true)<.09)
+      return [first,last]
     const max=ordered?.30:.16
     if(Math.abs(ab-ba)>.08&&score(0,first)<max&&score(1,last)<max)return [first,last]
   }
