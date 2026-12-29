@@ -8,7 +8,8 @@ import { sourcePage } from '../src/api.js'
 import { Store } from './db.js'
 import { PageProblem, RetryLater } from './gpt-errors.js'
 import { vision } from './gpt-story.js'
-import { SourcePause, verificationMessage } from './comix.js'
+import { type ComicSource, SourcePause, verificationMessage } from './comix.js'
+import { LibraryMedia } from './media.js'
 import { batchLimits, GptBatch } from './gpt-batch.js'
 import { prepareSpread, splitSpread, reviewSpread, continuationProof, sceneContext, type DirectPage, type StoryContext } from './gpt-direct.js'
 import { proofread, translatePanels, letteringPrompt, type Lettering } from './gpt-lettering.js'
@@ -107,6 +108,65 @@ test('one Mac reads adjacent pages in parallel without switching the tab between
     assert.deepEqual(calls,[101,101,101,101,101,101,102,102,102,102,102,102])
     assert.equal(log.reads+log.edits+log.guides,0)
     assert.equal(store.db.prepare("SELECT count(*) n FROM gpt_jobs WHERE status='completed'").get()?.n,2)
+  }finally{await reader.stop()}
+})
+
+test('a paired reader commits its cached prefix before a slow original, then reuses the whole burst',async t=>{
+  const {store,batch,images,config,model,dir,blank,log}=await setup(t)
+  await batch.stop()
+  store.upsertPages(101,Array.from({length:6},(_,i)=>source(i+1)))
+  const calls:number[]=[],progress:number[]=[]
+  let slow=true
+  const media=new LibraryMedia(dir,store,{async downloadSource(_url,{pagePosition:n}={}){
+    calls.push(n!)
+    progress.push(Number(store.db.prepare('SELECT COUNT(*) n FROM gpt_pages WHERE chapter_id=101').get()?.n))
+    if(n===3&&slow)throw Error('Comix 在這部 Mac 載入頁面逾時。')
+    return {body:blank,contentType:'image/png'}
+  }} as ComicSource)
+  await Promise.all([1,2].map(n=>media.original(101,n)))
+  calls.length=progress.length=0
+  const reader=new GptBatch(store,dir,{prepare:async()=>{},original:(id,n)=>media.original(id,n)},
+    images,config,model,{chapters:2,requests:2},{current:()=>'test',connected:()=>true,run:(_,f)=>f()})
+  try{
+    const [job]=reader.enqueue([101]).jobs
+    await reader.idle()
+    assert.equal(job.status,'queued')
+    assert.equal(job.current_page,2)
+    assert.deepEqual(calls.sort(),[3,4,5])
+    assert.deepEqual(progress,[2,2,2])
+    assert.equal(job.attempts,0)
+    slow=false
+    calls.length=0
+    const now=job.retry_at
+    t.mock.method(Date,'now',()=>now)
+    reader.enqueue([101]);await reader.idle()
+    assert.deepEqual(calls.sort(),[3,6])
+    assert.equal(job.status,'completed')
+    assert.equal(log.reads+log.edits+log.guides,0)
+  }finally{await reader.stop()}
+})
+
+test('cached tall strips still wait for their missing neighbour before any paid translation',async t=>{
+  const {store,batch,images,config,model,dir,page,log}=await setup(t)
+  await batch.stop()
+  const tall=await sharp(page).resize(680,1400).png().toBuffer()
+  store.upsertPages(101,[1,2,3].map(n=>({...source(n),height:1400})))
+  for(const n of [1,2]){
+    writeFileSync(path.join(dir,n+'.png'),tall)
+    store.updatePage(101,n,{original_path:n+'.png'})
+  }
+  const reader=new GptBatch(store,dir,{prepare:async()=>{},original:async(_id,n)=>{
+    if(n===3)throw Error('Comix 在這部 Mac 載入頁面逾時。')
+    return tall
+  }},images,config,model,{chapters:2,requests:2},{current:()=>'test',connected:()=>true,run:(_,f)=>f()})
+  try{
+    const [job]=reader.enqueue([101]).jobs
+    await reader.idle()
+    assert.equal(job.status,'queued')
+    assert.match(job.error,/逾時/)
+    assert.equal(job.current_page,0)
+    assert.equal(log.reads+log.edits+log.guides,0)
+    assert.equal(store.db.prepare('SELECT COUNT(*) n FROM gpt_requests').get()?.n,0)
   }finally{await reader.stop()}
 })
 
