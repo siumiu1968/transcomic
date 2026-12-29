@@ -7,6 +7,9 @@
   const active='這部 Mac 正在處理同一帳戶的 Comix 搜尋、封面、目錄和漫畫頁。關閉分頁即可停止轉接。'
   const legacy='封面尚未轉接。請在 Chrome 的擴充功能頁面重新載入「TransComic · Mac 轉接」。'
   const device=crypto.randomUUID()
+  // The worker port can outlive an HTTP connection. Only accept one reply
+  // per ID dispatched on the current, authenticated connection.
+  const dispatched=new Map()
   let port,scope,controller,timer,heartbeat,paused=false,waiting=false,retries=0,paired=false,covers=false
   const show=(key,label,text)=>{
     state.dataset.state=key
@@ -20,6 +23,7 @@
     show('online','已連線',covers?active:legacy)
   const headers=()=>({'X-Transcomic-Scope':scope,'X-Transcomic-Device':device})
   const stop=(notify=true,keepPort=false)=>{
+    dispatched.clear()
     controller?.abort()
     controller=null
     clearTimeout(timer)
@@ -41,14 +45,14 @@
     show('off','正在重新連線','請保持 Chrome 開啟。連線恢復後會自動繼續。')
     timer=setTimeout(start,Math.min(15_000,1000*2**Math.min(retries++,4)))
   }
-  async function request(action,signal,body){
+  async function request(action,signal,body,timeout=24_000){
     const response=await fetch(base+action,{
       method:action==='status'?'GET':'POST',
       headers:{...(scope?headers():{}),...(action==='poll'?{'X-Transcomic-Batch':'1'}:{}),
         ...(action==='poll'&&covers?{'X-Transcomic-Covers':'1'}:{}),
         ...(body?{'Content-Type':body instanceof Uint8Array?'application/octet-stream':'application/json'}:{})},
       credentials:'same-origin',redirect:'manual',cache:'no-store',body,
-      signal:AbortSignal.any([signal,AbortSignal.timeout(24_000)])
+      signal:AbortSignal.any([signal,AbortSignal.timeout(timeout)])
     })
     if(signal.aborted)throw Error('已停止')
     if(response.status===409&&action==='poll'&&response.headers.get('X-Transcomic-Scope')===scope){
@@ -63,10 +67,11 @@
     if(!response.ok&&!(action.startsWith('reply/')&&response.status===410))throw Error('未收到回應')
     return response
   }
-  async function postReply(msg,signal){
+  async function postReply(msg,signal,uploadUntil){
     const data=msg.result
     const body=data?.image?(Uint8Array.fromBase64?.(data.image)??Uint8Array.from(atob(data.image),ch=>ch.charCodeAt(0))):JSON.stringify(data)
-    await request('reply/'+msg.id,signal,body)
+    const remaining=Math.min(data?.image?45_000:24_000,uploadUntil===undefined?24_000:uploadUntil-Date.now())
+    if(remaining>0)await request('reply/'+msg.id,signal,body,remaining)
   }
   async function poll(signal){
     while(!signal.aborted){
@@ -76,8 +81,14 @@
       if(!paired){paired=true;retries=0;display()}
       if(job.id){
         const {others,...first}=job
-        port.postMessage({...first,kind:'job'})
-        for(const item of (others??[]).slice(0,3))port.postMessage({...item,kind:'job'})
+        const now=Date.now()
+        for(const [id,entry] of dispatched)if(entry.expires<=now)dispatched.delete(id)
+        for(const item of [first,...(others??[]).slice(0,3)]){
+          const uploadUntil=item.task?.op==='page'&&Number.isSafeInteger(item.uploadTtl)
+            ?now+Math.min(45_000,Math.max(0,item.uploadTtl)):undefined
+          dispatched.set(item.id,{expires:uploadUntil??now+45_000,uploadUntil})
+          port.postMessage({...item,kind:'job'})
+        }
       }
       else port.postMessage({kind:'heartbeat'})
     }
@@ -118,8 +129,15 @@
               return
             }
             const connection=controller?.signal
-            if(!connection||connection.aborted||!paired)return
-            if(msg.kind==='reply')void postReply(msg,connection).catch(()=>{if(!connection.aborted)reconnect()})
+            if(!connection||connection.aborted||!paired||msg.kind!=='reply')return
+            const entry=dispatched.get(msg.id)
+            if(!entry)return
+            dispatched.delete(msg.id)
+            if(entry.expires<=Date.now())return
+            // An individual upload can fail after the server has received
+            // it. Never replay it or abort sibling uploads. request() still
+            // stops the entire connection on an account or permission error.
+            void postReply(msg,connection,entry.uploadUntil).catch(()=>{})
           })
         })
         if(!await ready||signal.aborted)return

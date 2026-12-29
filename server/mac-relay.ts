@@ -11,7 +11,7 @@ import type { Store } from './db.js'
 import type { SourceChapter, SourceSeries } from './types.js'
 
 type Task=Exclude<Operation,{op:'suggest'|'discover'}>
-type Work={id:string;task:Task;expires:number;sent:boolean;finish:(value:unknown)=>void;fail:(error:Error)=>void}
+type Work={id:string;task:Task;expires:number;uploadUntil?:number;sent:boolean;finish:(value:unknown)=>void;fail:(error:Error)=>void}
 type Reply={data?:unknown;error?:unknown}
 type Link={device:string;covers:boolean;timer:NodeJS.Timeout;jobs:Map<string,Work>;wake?:(superseded?:boolean)=>void}
 const offline='Comix 無法連接這部 Mac，請確認 Chrome 已開啟轉接。'
@@ -163,18 +163,23 @@ export class MacRelay implements ComicSource {
       // The extension can peek at neighbours simultaneously but only scroll
       // to one page at a time. Leave time for the next page and the upload.
       const inFlight=[...link.jobs.values()].filter(j=>j.sent).length
-      const ttl=(j:Work,slot:number)=>Math.max(0,Math.min(j.expires-Date.now()-800,
-        batch&&j.task.op==='page'?5_500+3_500*(slot-1):Infinity))
+      const now=Date.now()
+      const timing=(j:Work,slot:number)=>({
+        ttl:Math.max(0,Math.min(j.expires-now-800,batch&&j.task.op==='page'?5_500+3_500*(slot-1):Infinity)),
+        // Relative to dispatch, including local capture time. Never grant
+        // the worker more read time or give foreground reads upload grace.
+        uploadTtl:j.uploadUntil===undefined?undefined:Math.max(0,j.uploadUntil-now-800),
+      })
       if(task.op==='page'&&batch){
         let slots=4-inFlight
         for(const j of link.jobs.values()){
           if(slots<=0)break
           if(j.sent||j.task.op!=='page'||j.task.chapter!==task.chapter)continue
           j.sent=true;slots--
-          others.push({id:j.id,ttl:ttl(j,4-slots),task:j.task})
+          others.push({id:j.id,...timing(j,4-slots),task:j.task})
         }
       }
-      res.json({id:work.id,ttl:ttl(work,inFlight),others:others.length?others:undefined,task:task.op==='search'?
+      res.json({id:work.id,...timing(work,inFlight),others:others.length?others:undefined,task:task.op==='search'?
         {...task,path:browsePath(task.query,task.page,task.filters)}:task})
     })
     api.post('/disconnect',(_req,res)=>{
@@ -226,18 +231,19 @@ export class MacRelay implements ComicSource {
       const id=randomUUID(),timeout=task.op==='verification'?6000:task.op==='pages'?16_000:remaining
       const pairedPage=task.op==='page'&&this.pairedReader.getStore()
       const expires=Date.now()+timeout
+      const uploadUntil=pairedPage?expires+24_000:undefined
       const done=()=>{clearTimeout(timer);link.jobs.delete(id);link.wake?.()}
       const expire=()=>{done();reject(new PageTimeout())}
       let timer=setTimeout(()=>{
         // A paired translation may still be uploading a decoded image. Keep
         // its existing ID for one upload window without extending Chrome's
         // read TTL, the retry budget, the device lease or any foreground read.
-        const left=expires+24_000-Date.now()
+        const left=(uploadUntil??expires)-Date.now()
         if(pairedPage&&link.jobs.get(id)?.sent&&left>0)
           timer=setTimeout(expire,left).unref()
         else expire()
       },timeout).unref()
-      link.jobs.set(id,{id,task,expires,sent:false,
+      link.jobs.set(id,{id,task,expires,uploadUntil,sent:false,
         finish:value=>{done();resolve(value)},fail:error=>{done();reject(error)}})
       link.wake?.()
     })

@@ -224,6 +224,8 @@ test('only dispatched paired translation pages can finish uploading after the re
   assert.equal(reader.task.position,1)
   assert.equal(background.task.position,2)
   assert.equal(background.ttl,reader.ttl)
+  assert.equal(reader.uploadTtl,undefined)
+  assert.equal(background.uploadTtl,44_200)
   t.mock.timers.tick(25_000)
   assert.equal((await post('reply/'+reader.id,image)).status,410)
   assert.equal((await post('reply/'+background.id,image)).status,204)
@@ -231,6 +233,20 @@ test('only dispatched paired translation pages can finish uploading after the re
   assert.deepEqual(result.map(r=>r.status),['rejected','fulfilled','rejected'])
   assert.ok(result[1].status==='fulfilled'&&result[1].value.body.equals(image))
   assert.equal(calls(),0)
+})
+
+test('the upload window follows each paired job in a mixed burst without increasing its read deadline',async t=>{
+  const {relay,run,poll,post}=fixture(t)
+  await poll()
+  const read=(pagePosition:number)=>relay.downloadSource('',{chapterUrl:chapter.url,pagePosition})
+  const reads=run(()=>Promise.allSettled([relay.paired(()=>read(1)),read(2),relay.paired(()=>read(3)),read(4)]))
+  const job=await (await post('poll',undefined,{'X-Transcomic-Batch':'1'})).json()
+  const burst=[job,...job.others]
+  assert.deepEqual(burst.map(j=>j.ttl),[5500,9000,12500,16000])
+  assert.deepEqual(burst.map(j=>j.uploadTtl!==undefined),[true,false,true,false])
+  for(const j of [job,job.others[1]])assert.ok(j.uploadTtl>24_000&&j.uploadTtl<=44_200)
+  await post('disconnect')
+  await reads
 })
 
 test('late Mac timeout reports never grant another read or bypass the upload limit',async t=>{
