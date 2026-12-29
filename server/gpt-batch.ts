@@ -19,6 +19,8 @@ import { plotEffects, type InlineNote } from './plot-effects.js'
 import type { PageRow } from './types.js'
 import { alignSeam, clippedDialogue, continuationPaper, inspectSeam, repeatedMargin } from './strip-seam.js'
 import { inlineLettering, retainedDialogue } from './inline-lettering.js'
+import { remainingLines } from './remaining-lines.js'
+import { seamPaper } from './seam-paper.js'
 
 type Status='queued'|'running'|'failed'|'review'|'cancelled'|'completed'
 interface Job {
@@ -120,6 +122,8 @@ export function batchLimits(env:NodeJS.ProcessEnv=process.env):BatchLimits{
 const interrupted='處理中斷，已保留已完成的頁面。'
 const incompleteDialogue='未能完整核對對白，請檢查跨頁或細字。'
 const failedSeamReview='跨圖譯文未能核對，已保留譯稿。'
+const reviewGap='跨圖對白未能重新核對，已保留譯稿。'
+const missingPaper='跨圖原文尚未清除，已保留譯稿。'
 const changedContinuation='續頁或相鄰譯圖已更新，已保留現有版本。'
 
 export class GptBatch {
@@ -139,6 +143,9 @@ export class GptBatch {
   private cacheMiss=new WeakSet<Job>()
   private checkPair=new WeakSet<Job>()
   private reviewedCut=new WeakSet<Job>()
+  private paperRetry=new WeakSet<Job>()
+  private gapRetry=new WeakSet<Job>()
+  private remainders=new WeakMap<DirectPage,{owner:PageRow;original:string;file:string}>()
   private linkedProof=new WeakMap<DirectPage,()=>boolean>()
   private unavailable=new Map<string,number>()
   private writing=new Map<number,Promise<void>>()
@@ -146,7 +153,7 @@ export class GptBatch {
   private readerPhase=new Map<string,'waiting_source'|'loading_source'>()
   private next:(()=>void)[]=[]
   constructor(private store:Store,private root:string,private source:PageSource,private images:ImageJobs,
-    private settings=imageSettings(),private model=providers,private limits:BatchLimits=batchLimits(),
+    private settings=imageSettings(),private model:typeof providers & {remaining?:typeof remainingLines}=providers,private limits:BatchLimits=batchLimits(),
     private binding?:ReaderBinding) {
     this.slots=limits.requests
     this.parallel=Math.min(limits.chapters,2)
@@ -409,6 +416,8 @@ export class GptBatch {
     try{
       if(j.status==='review'&&problem.reason===incompleteDialogue)this.checkPair.add(j)
       if(j.status==='review'&&problem.reason===failedSeamReview)this.reviewedCut.add(j)
+      if(j.status==='review'&&problem.reason===missingPaper)this.paperRetry.add(j)
+      if(j.status==='review'&&problem.reason===reviewGap)this.gapRetry.add(j)
       j.status='queued';j.target_page=position;j.attempts=j.retry_at=0;j.error=''
       this.rememberSubmission([j])
       this.store.db.prepare('DELETE FROM gpt_problems WHERE job_id=? AND position=?').run(id,position)
@@ -595,7 +604,7 @@ export class GptBatch {
     restored??=this.linkedProof.get(p)
     if(!image){
       if(p.seams?.some(edge=>edge.clean)){
-        this.flag(c,n,'跨圖原文尚未清除，已保留譯稿。')
+        this.flag(c,n,missingPaper)
         return
       }
       const count=notes.filter(note=>'position' in note).length
@@ -982,6 +991,12 @@ export class GptBatch {
         JSON.stringify(sheet.rects.map(r=>[r.left,r.top,r.width,r.height]))
       for(const [i,p] of panels.entries())for(const edge of p.seams??[])if(edge.clean){
         const side=edge.upper===p.position?'bottom':'top'
+        if(this.remainders.has(p)){
+          sheet.prompt+='\nStrip '+(i+1)+', '+side+' edge: restore the paper under all clipped source words. '+
+            'Set only the assigned addition inside this fragment of the shared balloon, or leave it blank if no line was assigned here. '+
+            'Never repeat the part already printed on the adjacent strip. Keep independent dialogue in its own balloon or lobe.'
+          continue
+        }
         sheet.prompt+='\nStrip '+(i+1)+', '+side+' edge: remove all clipped source lettering, preserving the background. '+
           (edge.published?'Erase the whole source line of the shared balloon, including intact letters. Leave only that fragment empty. Keep independent scripted clauses in their own lobes, even when connected. ':'')+
           (edge.inverse?'Remove the white letters and their glow. Preserve the underlying art and contrast. Never add a white patch. ':'')+
@@ -1037,6 +1052,12 @@ export class GptBatch {
   // path cannot invoke the image model, replay a refusal, or skip the quota.
   private async inspectDraft(job:Job,check:DirectPage[],edited:Buffer[],context:StoryContext,lines:string[][],
       previous?:{image:Buffer;problem:string}){
+    const link=this.remainders.get(check[0])
+    if(link){
+      const proof=check.length===1&&edited.length===1&&await continuationProof(check[0],edited[0],link.owner,link.original,link.file).catch(()=>undefined)
+      if(!proof||!this.linkedProof.get(check[0])?.())throw new PageProblem(reviewGap)
+      check=[{...check[0],remainderProof:proof}]
+    }
     const inspect=()=>this.call(job,job.dialogue_model,k=>this.model.review(check,edited,context,k,fetch,lines,previous))
     try{return await inspect()}
     catch(error){
@@ -1119,10 +1140,11 @@ export class GptBatch {
     const content=query.get(id,n,source)?.content
     const row=JSON.parse(String(content??'null')) as Lettering|null
     if(row?.kind==='art')return
-    const reject=()=>new PageProblem('跨圖對白未能重新核對，已保留譯稿。')
+    const reject=()=>new PageProblem(reviewGap)
     if(row?.kind!=='letter')throw reject()
     const link=row.aligned?.[0],owner=this.store.listPages(id)[m-1]
-    if((recovered?row.checkedAgainst!==saved.job_id:!this.reviewedCut.has(job))||
+    const remainder=recovered?row.remainder===true:this.gapRetry.has(job)
+    if((recovered?row.checkedAgainst!==saved.job_id:!this.reviewedCut.has(job)&&!remainder)||
        !owner||!saved.file||!saved.aligned||!row.lines.length||row.effects.length||
        row.position!==n||row.aligned?.length!==1||!link?.clean||link.other!==m||link.owner!==m||link.publishedVersion||
        link.source!==saved.source||(below?row.nextCut:row.previousCut)!=='continuation'||Math.abs(m-n)!==1||
@@ -1152,7 +1174,16 @@ export class GptBatch {
     const published=await this.publishedEdge(owner,saved,!below,true)
     if(!published)throw reject()
     const check={...edge,fixed:true,clean:false,published:{...published,lines:[] as string[]}}
-    const target={...page,seams:[check]}
+    const target:DirectPage={...page,seams:[check]}
+    if(remainder){
+      const original=cachedOriginalPath(this.root,owner.original_path)
+      if(!original)throw reject()
+      this.remainders.set(page,{owner,original,file})
+      if(!recovered){
+        target.remainderProof=await continuationProof(page,page.image,owner,original,file).catch(()=>undefined)
+        if(!target.remainderProof)throw reject()
+      }
+    }
     const context={...this.before(c,await this.guide(c),n),edges:await this.nearby(c,page,below?'previous':'next')}
     if(recovered){
       if(!unchanged(String(content),true))throw reject()
@@ -1160,7 +1191,9 @@ export class GptBatch {
       this.linkedProof.set(page,()=>unchanged(String(content),true))
       return {context,rows:[row]}
     }
-    const draft=await this.call(job,job.dialogue_model,key=>this.model.translate([target],context,key,fetch,true))
+    const draft=await this.call(job,job.dialogue_model,key=>target.remainderProof
+      ?(this.model.remaining??remainingLines)(target,target.remainderProof.after,context,key)
+      :this.model.translate([target],context,key,fetch,true))
     const valid=(r:Lettering)=>r?.position===n&&r.kind==='letter'&&r.lines.length&&!r.effects.length&&
       r.lines.some(s=>/\p{Script=Han}/u.test(placedLine(s).text))&&
       (below?r.nextCut:r.previousCut)==='continuation'
@@ -1173,7 +1206,7 @@ export class GptBatch {
     if(proof.pages.length!==1||!check.clean||!valid(result)||result.lines.some(hasDialect)||
        result.lines.some(line=>published.lines.some(s=>words(s)===words(line)))||
        result.journal?.length&&conflictingTerms(result,sceneContext(context).glossary).length)throw reject()
-    const revised={...result,aligned:row.aligned,checkedAgainst:saved.job_id},update=JSON.stringify(revised)
+    const revised={...result,aligned:row.aligned,checkedAgainst:saved.job_id,remainder:remainder||undefined},update=JSON.stringify(revised)
     if(!unchanged(String(content))||!db.prepare('UPDATE gpt_scripts SET content=? WHERE chapter_id=? AND position=? AND source=? AND content=?')
       .run(update,id,n,source,String(content)).changes)throw reject()
     page.seams=target.seams
@@ -1191,7 +1224,7 @@ export class GptBatch {
     const original=this.store.listPages(id)
     const saved=this.records(id,original).get(other)
     if(saved)return this.recheckLinked(c,page,saved)
-    const reject=()=>new PageProblem('跨圖對白未能重新核對，已保留譯稿。')
+    const reject=()=>new PageProblem(reviewGap)
     if(!this.reviewedCut.has(job)||!edge.cut||edge.fixed||edge.aligned||edge.repeated||edge.reviewOnly||
        page.seams?.length!==1||lower!==upper+1||owner!==upper&&owner!==lower)throw reject()
     const evidence=db.prepare(`SELECT s.position,s.content,r.feedback FROM gpt_scripts s
@@ -1247,9 +1280,115 @@ export class GptBatch {
     return {context,rows:[rows[page.position-upper]]}
   }
 
+  // A checked sentence with two missing images can be set locally. Never
+  // enqueue the other page or fall through to another paid edit on failure.
+  private async restorePaper(c:Context,page:DirectPage){
+    const {job}=c,id=job.chapter_id,db=this.store.db,n=page.position
+    const reject=()=>new PageProblem(missingPaper)
+    const edge=page.seams?.[0]
+    if(c.revision||job.retranslate||job.target_page!==n||!this.paperRetry.has(job)||
+       !/^[a-f0-9-]{36}$/.test(job.id)||page.seams?.length!==1||!edge?.clean||!edge.cut?.length||
+       edge.upper+1!==edge.lower||n!==edge.upper&&n!==edge.lower||edge.owner!==edge.upper&&edge.owner!==edge.lower)
+      throw reject()
+    const {upper,lower,owner}=edge,other=n===upper?lower:upper,positions=[upper,lower]
+    const script=db.prepare(`SELECT content FROM gpt_scripts WHERE chapter_id=? AND position=? AND source=?
+      AND NOT EXISTS(SELECT 1 FROM gpt_pages WHERE chapter_id=? AND position=?)
+      AND NOT EXISTS(SELECT 1 FROM gpt_drafts WHERE chapter_id=? AND position=?)
+      AND NOT EXISTS(SELECT 1 FROM gpt_review WHERE chapter_id=? AND position=?)
+      AND NOT EXISTS(SELECT 1 FROM gpt_pending p JOIN gpt_jobs j ON j.id=p.job_id WHERE j.chapter_id=?
+        AND p.position=? AND NOT(p.job_id=? AND p.position=?))`)
+    const snapshot=()=>{
+      this.check(job)
+      const rows=this.store.listPages(id),manual=this.images.pageUrls(id,rows)
+      const current=db.prepare('SELECT id,status,target_page,retranslate FROM gpt_jobs WHERE chapter_id=? ORDER BY rowid DESC LIMIT 1').get(id)
+      const problems=this.problems(job.id)
+      if(current?.id!==job.id||current.status!=='running'||current.target_page!==n||current.retranslate||
+         this.images.correcting(id)||problems.some(p=>p.position===n)||
+         !problems.some(p=>p.position===other&&p.reason===missingPaper))throw reject()
+      return positions.map(pos=>{
+        const row=rows[pos-1],source=c.sources.get(pos)
+        if(!row||row.position!==pos||!source||identity(row)!==source||manual.has(pos))throw reject()
+        const file=cachedOriginalPath(this.root,row.original_path)
+        const content=script.get(id,pos,source,id,pos,id,pos,id,pos,id,pos,job.id,n)?.content
+        if(!file||typeof content!=='string')throw reject()
+        const stat=fs.lstatSync(file,{throwIfNoEntry:false})
+        if(!stat?.isFile()||!stat.size||stat.size>32*1024*1024)throw reject()
+        return {pos,source,file,content,width:row.width,height:row.height,
+          ino:stat.ino,size:stat.size,mtime:stat.mtimeMs,ctime:stat.ctimeMs}
+      })
+    }
+    const before=snapshot()
+    const scripts=before.map(({pos,content},i)=>{
+      const row=JSON.parse(content) as Lettering,link=row.aligned?.[0],neighbor=before[1-i]
+      const role=i?row.previousCut:row.nextCut,outer=i?row.nextCut:row.previousCut
+      if(row.position!==pos||row.paired||row.checkedAgainst||row.aligned?.length!==1||
+         link?.clean!==true||link.other!==neighbor.pos||link.source!==neighbor.source||link.owner!==owner||
+         link.publishedVersion||row.effects.length||outer&&outer!=='none'||
+         role!==(pos===owner?'owner':'continuation')||row.kind!==(pos===owner?'letter':'art')||
+         row.lines.length!==(pos===owner?1:0))throw reject()
+      return row
+    })
+    const {at,text}=placedLine(scripts[owner-upper].lines[0])
+    if(!at||!(owner===upper?/下|底/u:/上|頂/u).test(at)||!text.trim()||hasDialect(text))throw reject()
+    const pair=await Promise.all(before.map(async({file,pos,width,height})=>{
+      const image=await fs.promises.readFile(file).catch(()=>undefined)
+      if(!image||pos===n&&!image.equals(page.image))throw reject()
+      const p=pos===n?page:await inspectPage(pos,image).catch(()=>undefined)
+      if(!p||p.blank||p.width!==width||p.height!==height)throw reject()
+      return p
+    }))
+    const output=await seamPaper(pair[0],pair[1],owner,text).catch(()=>undefined)
+    if(!output)throw reject()
+    const dir='premium-books/'+id
+    const files=positions.map(pos=>{
+      const file=dir+'/'+job.id+'-'+pos+'.png',dest=path.join(this.root,file)
+      return {pos,file,dest,tmp:dest+'.'+randomUUID()+'.part'}
+    })
+    const linked:typeof files=[]
+    try{
+      await fs.promises.mkdir(path.join(this.root,dir),{recursive:true})
+      for(const [i,f] of files.entries())await fs.promises.writeFile(f.tmp,output[i],{mode:0o600,flag:'wx'})
+      // Validate again under the write lock. Hard links never replace a
+      // winner's file. Both database records become visible in one commit.
+      db.exec('BEGIN IMMEDIATE')
+      try{
+        if(JSON.stringify(before)!==JSON.stringify(snapshot()))throw reject()
+        const add=db.prepare("INSERT INTO gpt_pages(chapter_id,position,source,file,notes,job_id) VALUES(?,?,?,?,'[]',?)")
+        for(const [i,f] of files.entries()){
+          fs.linkSync(f.tmp,f.dest)
+          linked.push(f)
+          add.run(id,f.pos,before[i].source,f.file,job.id)
+        }
+        db.prepare('DELETE FROM gpt_problems WHERE job_id=? AND position IN (?,?)').run(job.id,upper,lower)
+        if(!db.prepare(`UPDATE gpt_jobs SET current_page=current_page+2,printed=printed+1,
+          skipped_pages=skipped_pages+1,attempts=0 WHERE id=? AND status='running' AND target_page=?`).run(job.id,n).changes)throw reject()
+        db.exec('COMMIT')
+      }catch(error){
+        try{
+          for(const {dest,tmp} of linked)if(fs.lstatSync(dest,{throwIfNoEntry:false})?.ino===fs.lstatSync(tmp).ino)
+            fs.rmSync(dest,{force:true})
+        }finally{db.exec('ROLLBACK')}
+        throw error
+      }
+    }catch(error){
+      if(error instanceof PremiumInputError)throw error
+      throw reject()
+    }finally{
+      for(const {tmp} of files)fs.rmSync(tmp,{force:true})
+    }
+    c.warnings.delete(upper);c.warnings.delete(lower)
+    job.current_page+=2;job.printed++;job.skipped_pages++;job.attempts=0
+    this.timeouts.delete(job)
+    this.notify(job)
+  }
+
   private async group(c:Context,panels:DirectPage[]){
     const {job}=c,id=job.chapter_id
     this.check(job)
+    if(this.paperRetry.has(job)){
+      if(panels.length!==1||c.revision)throw new PageProblem(missingPaper)
+      return this.restorePaper(c,panels[0])
+    }
     // A paid image with a lost file or script is not a new page. A reader
     // can explicitly retry it, but an automatic resume must not pay twice.
     const recovered=new Map<number,string>()
@@ -1290,6 +1429,7 @@ export class GptBatch {
       if(!c.revision&&panels.length===1&&job.target_page===panels[0].position&&!recovered.size){
         const split=await this.recheckSplit(c,panels[0])
         if(split)return split
+        if(this.gapRetry.has(job))throw new PageProblem(reviewGap)
       }
       return this.script(c,panels)
     })()

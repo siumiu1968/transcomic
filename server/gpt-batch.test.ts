@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test, { type TestContext } from 'node:test'
@@ -1119,14 +1119,16 @@ test('recheck a merged balloon only on a reviewed, unpublished pair and edit jus
 })
 
 test('a failed short line beside a saved owner is checked and edited alone against the actual finished crop',async t=>{
-  for(const guard of ['ok','changed','duplicate','wrong-role','late-change','restart']){
-    const {store,batch,model,dir,config,images,sourcePages}=await cutCaption(t)
+  for(const guard of ['ok','changed','duplicate','wrong-role','late-change','restart','remainder','remainder-restart','remainder-rejected']){
+    const remainder=guard.startsWith('remainder'),restart=guard.endsWith('restart')
+    const {store,batch,model,dir,config,images,sourcePages,originals}=await cutCaption(t)
     store.upsertPages(101,[1,2].map(n=>({...source(n),width:400,height:800})))
     const db=store.db,report='先前的校對指出短句有誤。'
     const script=(n:number)=>JSON.parse(String(db.prepare('SELECT content FROM gpt_scripts WHERE chapter_id=101 AND position=?').get(n)?.content)) as Lettering
     const owner=()=>db.prepare('SELECT * FROM gpt_pages WHERE chapter_id=101 AND position=2').get()!
     const reads:number[][]=[],proofs:number[][]=[],checks:number[][]=[],edits:number[]=[]
-    let retry=false,crop:Buffer
+    let retry=false,crop:Buffer,joined:DirectPage['remainderProof']
+    const remaining:number[]=[]
     const checkReference=(pages:DirectPage[])=>{
       assert.deepEqual(pages.map(p=>p.position),[1])
       const edge=pages[0].seams?.[0]
@@ -1148,19 +1150,32 @@ test('a failed short line beside a saved owner is checked and edited alone again
       proofs.push(pages.map(p=>p.position))
       if(retry){
         checkReference(pages)
+        if(remaining.length){
+          assert.ok(joined)
+          assert.deepEqual(pages[0].remainderProof,joined)
+          if(guard==='remainder-rejected')rows[0].kind='unclear'
+        }
         if(guard==='changed')db.exec("UPDATE gpt_scripts SET content=json_set(content,'$.lines[0]','中間・較新譯稿。') WHERE chapter_id=101 AND position=1")
         if(guard==='duplicate')rows[0].lines=['中間・請把書還給我！']
-        if(guard==='wrong-role')rows[0].nextCut='owner'
+        if(guard==='wrong-role'||remainder&&!remaining.length)rows[0].nextCut='owner'
       }
       return {...usage,pages:rows}
     }
-    Object.assign(model,{translate,proofread:proof})
+    const supplement=async(page:DirectPage,after:Buffer,_context:StoryContext,key:string)=>{
+      remaining.push(page.position)
+      assert.equal(key,settings.key)
+      checkReference([page])
+      assert.ok(joined?.after.equals(after))
+      return {...usage,pages:[{position:page.position,kind:'letter',lines:['中間・等等！'],effects:[],nextCut:'continuation'}]}
+    }
+    Object.assign(model,{translate,proofread:proof,remaining:supplement})
     model.edit=async(sheet,image)=>{
       const rects=(sheet as unknown as {rects:{left:number;top:number}[]}).rects
       edits.push(rects.length)
       if(retry){
         assert.match(sheet.prompt,/等等！/)
         assert.doesNotMatch(sheet.prompt,/先前的校對|請把書還給我|稍候/)
+        if(remainder)assert.doesNotMatch(sheet.prompt,/other strip holds the whole sentence|Leave only that fragment empty/)
       }
       const area=(text:string)=>Buffer.from(`<svg width="200" height="70"><rect width="100%" height="100%" fill="white"/><text x="12" y="42" font-size="21">${text}</text></svg>`)
       const layers=[{left:rects[0].left+100,top:rects[0].top+485,input:area(retry?'等等！':'稍候。')},
@@ -1168,10 +1183,15 @@ test('a failed short line beside a saved owner is checked and edited alone again
       if(!retry)layers.push({left:rects[1].left+100,top:rects[1].top,input:area('請把書還給我！')})
       return {...usage,image:await sharp(image).composite(layers).png().toBuffer()}
     }
-    model.review=async pages=>{
+    model.review=async(pages,edited)=>{
       checks.push(pages.map(p=>p.position))
       if(retry)checkReference(pages)
-      if(guard==='restart'&&checks.length===2)throw new PageProblem('校對連線中斷。')
+      if(retry&&remainder){
+        const expected=await join(pages[0],edited[0])
+        assert.ok(expected&&!expected.after.equals(joined!.after))
+        assert.deepEqual(pages[0].remainderProof,expected)
+      }
+      if(restart&&checks.length===2)throw new PageProblem('校對連線中斷。')
       if(retry&&guard==='late-change')db.exec("UPDATE gpt_scripts SET content=json_set(content,'$.lines[0]','中間・較新譯稿。') WHERE chapter_id=101 AND position=1")
       return {...usage,pages:pages.map(p=>({position:p.position,problem:!retry&&p.position===1?report:''}))}
     }
@@ -1180,11 +1200,23 @@ test('a failed short line beside a saved owner is checked and edited alone again
     assert.equal(job.status,'review')
     const saved=owner(),finished=script(2),failed=script(1)
     const file=path.join(dir,String(saved.file)),bytes=readFileSync(file)
+    const join=(page:DirectPage,image:Buffer)=>continuationProof(page,image,{position:2,width:400,height:800},path.join(dir,'1.png'),file)
+    const billed=()=>db.prepare('SELECT count(*) n FROM gpt_requests WHERE job_id=? AND model=?').get(job.id,imageModel)?.n
     crop=await sharp(bytes).extract({left:0,top:0,width:400,height:288}).jpeg({quality:92}).toBuffer()
     retry=true
     batch.retryPage(job.id,1)
     await batch.idle()
-    if(guard==='restart'){
+    if(remainder){
+      assert.equal(db.prepare('SELECT reason FROM gpt_problems WHERE job_id=? AND position=1').get(job.id)?.reason,'跨圖對白未能重新核對，已保留譯稿。')
+      assert.equal(billed(),1)
+      assert.deepEqual(remaining,[])
+      assert.deepEqual(script(1),failed)
+      const image=originals[0]
+      joined=await join({position:1,image,width:400,height:800,blank:false},image)
+      batch.retryPage(job.id,1)
+      await batch.idle()
+    }
+    if(restart){
       await batch.stop()
       assert.ok(db.prepare('SELECT job_id FROM gpt_drafts WHERE position=1').get())
       const resumed=new GptBatch(store,dir,sourcePages,images,config,model)
@@ -1192,11 +1224,14 @@ test('a failed short line beside a saved owner is checked and edited alone again
       await resumed.idle()
       await resumed.stop()
     }
-    const ok=guard==='ok'||guard==='restart',edited=ok||guard==='late-change'
+    const ok=guard==='ok'||restart||guard==='remainder',edited=ok||guard==='late-change'
     assert.deepEqual(reads,[[1,2],[1]],guard)
-    assert.deepEqual(proofs,[[1,2],[1]],guard)
+    assert.deepEqual(remaining,remainder?[1]:[],guard)
+    assert.deepEqual(proofs,remainder?[[1,2],[1],[1]]:[[1,2],[1]],guard)
     assert.deepEqual(edits,edited?[2,1]:[2],guard)
-    assert.deepEqual(checks,guard==='restart'?[[1,2],[1],[1]]:edited?[[1,2],[1]]:[[1,2]],guard)
+    assert.equal(billed(),edits.length,guard)
+    assert.deepEqual(checks,restart?[[1,2],[1],[1]]:edited?[[1,2],[1]]:[[1,2]],guard)
+    if(remainder&&ok)assert.equal(script(1).remainder,true)
     assert.deepEqual(owner(),saved)
     assert.deepEqual(script(2),finished)
     assert.ok(readFileSync(file).equals(bytes))
@@ -2699,4 +2734,62 @@ test('published lettering is evidence only for the missing page in all three vis
   page.seams![0].clean=true
   await reviewSpread([page],[image],context,settings.key,send,[[]])
   assert.deepEqual(seen,['lettering','verify_translation','review_spread'])
+})
+
+for(const scenario of ['ok','stale','failure'])test(scenario==='failure'?'a failed second insert rolls both seam files and records back':
+  scenario==='stale'?'a stale seam reference never publishes either strip or resends a paid edit':
+  'a single explicit retry letters both halves of a checked paper seam without a model request',async t=>{
+  const blocked=scenario!=='ok'
+  const {store,dir,batch,sourcePages}=await setup(t)
+  const db=store.db,id='aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaa01'
+  const glyphs='M0 13L10 -13L20 13M4 4H16 M30 13V-13H40Q54 -7 40 0Q54 13 40 13Z '+
+    'M75 -8Q53 -24 53 0T75 8 M85 13V-13H95Q116 0 95 13Z'
+  const svg=Buffer.from('<svg width="800" height="3056"><rect width="800" height="3056" fill="#c69e9e"/>'+
+    '<ellipse cx="400" cy="1528" rx="159" ry="193" fill="#f8eced"/>'+
+    '<g transform="translate(275 1530) scale(1.045 1.5)" stroke="#231e20" stroke-width="4" fill="none">'+
+    '<path d="'+glyphs+'"/><path transform="translate(118 0)" d="'+glyphs+'"/></g>'+
+    '<circle cx="521" cy="1548" r="4" fill="#231e20"/></svg>')
+  const originals=await Promise.all([0,1].map(i=>sharp(svg).extract({left:0,top:i*1528,width:800,height:1528}).png().toBuffer()))
+  store.upsertPages(101,[1,2].map(n=>({...source(n),width:800,height:1528})))
+  sourcePages.original=async(_,n)=>originals[n-1]
+  db.prepare("INSERT INTO gpt_jobs(id,chapter_id,status,total_pages) VALUES(?,101,'review',2)").run(id)
+  const rows=store.listPages(101)
+  for(const row of rows){
+    const n=row.position,other=3-n,file=n+'.png'
+    writeFileSync(path.join(dir,file),originals[n-1])
+    store.updatePage(101,n,{original_path:file})
+    const script:Lettering={position:n,kind:n===1?'letter':'art',lines:n===1?['下緣・請等一下！']:[],effects:[],
+      previousCut:n===1?'none':'continuation',nextCut:n===1?'owner':'none',
+      aligned:[{other,owner:1,clean:true,source:identity(rows[other-1])}]}
+    db.prepare('INSERT INTO gpt_scripts VALUES(101,?,?,?)').run(n,identity(row),JSON.stringify(script))
+    db.prepare('INSERT INTO gpt_problems VALUES(?,?,?)').run(id,n,'跨圖原文尚未清除，已保留譯稿。')
+  }
+  if(scenario==='stale')db.exec("UPDATE gpt_scripts SET content=json_set(content,'$.aligned[0].source','stale') WHERE position=1")
+  if(scenario==='failure')db.exec("CREATE TRIGGER abort_second BEFORE INSERT ON gpt_pages WHEN NEW.position=2 BEGIN SELECT RAISE(ABORT,'busy'); END")
+  const scripts=()=>db.prepare('SELECT content FROM gpt_scripts WHERE chapter_id=101 ORDER BY position').all()
+  const before=scripts()
+  batch.retryPage(id,2)
+  await batch.idle()
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM gpt_requests').get()?.n,0)
+  assert.deepEqual(scripts(),before)
+  for(const n of [1,2])assert.ok(readFileSync(path.join(dir,n+'.png')).equals(originals[n-1]))
+  const job=db.prepare('SELECT status,current_page FROM gpt_jobs WHERE id=?').get(id)!
+  assert.equal(job.status,blocked?'review':'completed')
+  assert.equal(job.current_page,blocked?0:2)
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM gpt_problems WHERE job_id=?').get(id)?.n,blocked?2:0)
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM gpt_pages').get()?.n,blocked?0:2)
+  if(blocked){
+    for(const n of [1,2])assert.equal(existsSync(path.join(dir,'premium-books','101',id+'-'+n+'.png')),false)
+    return
+  }
+  const files=[1,2].map(n=>batch.file(101,n,id))
+  assert.ok(files[0]&&files[1])
+  const pixels=await Promise.all(files.map(file=>pagePixels(path.join(dir,file!))))
+  const ink=(data:Buffer,top:number)=>{
+    let count=0
+    for(let y=top;y<top+92;y++)for(let x=265;x<536;x++)if(data[(y*800+x)*4+1]<200)count++
+    return count
+  }
+  assert.ok(ink(pixels[0],1436)>200)
+  assert.equal(ink(pixels[1],0),0)
 })
