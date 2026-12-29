@@ -126,7 +126,7 @@ export function Explore({route,go,library,isAdmin}:{route:Route;go:Go;library:Se
   useEffect(()=>{
     const saved=searching?cachedSearch(source,searchKey):feeds.get(source)
     if(!retry&&saved&&pendingRefresh.has(saved))return
-    if (!searching && !retry && saved?.updated && !saved.cached && Date.now()-saved.updated<600_000) return
+    if (!searching && !retry && saved?.updated && !saved.stale && !saved.cached && Date.now()-saved.updated<600_000) return
     const c=new AbortController()
     queueMicrotask(()=>{if(!c.signal.aborted){setError('');setLoading(true)}})
     const url=searching ? '/search?'+searchKey : '/discover?view=explore'+(source==='comix'?'':'&source='+source)
@@ -148,7 +148,7 @@ export function Explore({route,go,library,isAdmin}:{route:Route;go:Go;library:Se
     const load=async()=>{
       // Automatic retries bypass the stale snapshot but reuse any fresh source pages.
       const mode=!retry?'&snapshot=1':retry.automatic?'&recover=1':'&refresh=1'
-      const first=await api<(Results|Feed)&{stale?:boolean}>(url+mode,{signal:c.signal})
+      const first=await api<Results|Feed>(url+mode,{signal:c.signal})
       display(first)
       if(first.stale && !first.cached && !c.signal.aborted) {
         try {

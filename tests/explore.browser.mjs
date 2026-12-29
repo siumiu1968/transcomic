@@ -289,6 +289,24 @@ test('Android keeps the same comic under the finger when reading progress arrive
   })
 })
 
+test('returning to a recent partial shelf resumes the interrupted full catalogue request',async t=>{
+  const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})
+  t.after(()=>browser.close())
+  const {page,queries,refresh}=await open(t,browser,{
+    reduced:true,stale:true,responses:[{stale:true,updated:Date.parse('2026-01-01T00:00:00Z')}],
+  })
+  assert.equal(await page.locator('.card-name').first().textContent(),'冬夜')
+  assert.equal(queries.length,2)
+  const tabs=page.locator('.nav button,.tc-dock [role=tab]')
+  await tabs.nth(1).evaluate(el=>el.click())
+  await page.locator('.title-line').waitFor()
+  refresh.resolve(503)
+  await tabs.first().evaluate(el=>el.click())
+  await page.getByText('更新後的書名',{exact:true}).first().waitFor()
+  assert.deepEqual(queries.map(q=>q.get('snapshot')),['1',null,'1'])
+  assert.equal(await page.locator('.saved-note').count(),0)
+})
+
 test('Background refresh distinguishes access errors from a temporary outage',async t=>{
   const browser=await chromium.launch({executablePath:process.env.BROWSER_EXECUTABLE_PATH})
   t.after(()=>browser.close())

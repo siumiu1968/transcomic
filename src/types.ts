@@ -121,7 +121,7 @@ export interface Status {
   premium: { allowed: boolean; automatic: boolean; remaining?: number | null; editsRemaining?: number | null; model?: string; until?: string }
   source: { blocked: boolean; message?: string }
 }
-interface CacheStatus { cached?: boolean; retryAfter?: number; defaultRatings?: string }
+interface CacheStatus { stale?: boolean; cached?: boolean; retryAfter?: number; defaultRatings?: string }
 export interface Feed extends CacheStatus { trending: SearchSeries[]; updates: SearchSeries[]; newTitles: SearchSeries[]; updated: number }
 export interface Results extends CacheStatus { labels?: TermLabels; items: SearchSeries[]; meta: { page: number; total?: number; lastPage: number; hasNext: boolean }; updated?: number }
 export type Route = { area: 'explore' | 'library' | 'jobs'; source?: Catalogue; q?: string; page?: number; filters?: Filters; book?: string; read?: number; shelf?: string; imagePage?: number; startAtEnd?: boolean }

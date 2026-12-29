@@ -491,6 +491,47 @@ test('category-only browsing translates the visible results without scanning the
   assert.equal(translated,24)
 })
 
+test('the full selection can show the standard shelf during its first refresh without treating it as current',async t=>{
+  const title={...dotTitle,contentRating:'safe'}
+  const pending=Promise.withResolvers<void>()
+  let calls=0
+  const {books}=dotBooks(t,{discover:async filters=>{
+    calls++
+    const all=filters?.content_rating===allRatings
+    if(all)await pending.promise
+    return {trending:[all?dotTitle:title],updates:[],newTitles:[]}
+  }})
+  const original=await books.discover(false,standard)
+  const loading=books.discover(false,expanded)
+  const first=books.snapshot('discover',expanded)
+  assert.deepEqual(first,{...original,stale:true})
+  assert.equal(books.preview(title.hid,'',1,expanded)?.contentRating,'safe')
+  assert.equal(books.snapshot({query:'',page:1},expanded),undefined)
+  assert.equal(books.snapshot('discover',{content_rating:'erotica,pornographic'}),undefined)
+  assert.equal(books.preview(title.hid,'',1,{content_rating:'erotica'}),undefined)
+  pending.resolve()
+  assert.deepEqual((await loading).trending,[dotTitle])
+  assert.equal(books.snapshot('discover',expanded),undefined)
+  assert.equal(books.preview(title.hid,'',1,expanded)?.contentRating,'erotica')
+  assert.equal(calls,2)
+})
+
+test('a partial shelf must contain validated non-empty shelf rows, never search results',async t=>{
+  const {books,root}=dotBooks(t,{discover:async()=>{throw Error('offline')}})
+  const file=path.join(root,'catalog-v2/mangadot/discover.json')
+  for(const data of [
+    {trending:[],updates:[],newTitles:[]},
+    {trending:[dotTitle],updates:[],newTitles:[]},
+    {items:[],trending:[dotTitle],updates:[],newTitles:[]},
+    {items:[{...dotTitle,contentRating:'safe'}]},
+  ]){
+    fs.writeFileSync(file,JSON.stringify({...data,updated:Date.now()}))
+    assert.equal(books.snapshot('discover',expanded),undefined)
+    assert.equal(books.preview(dotTitle.hid,'',1,expanded),undefined)
+    await assert.rejects(books.discover(false,expanded),/offline/)
+  }
+})
+
 test('the old standard shelf is a fallback only for the full selection',async t=>{
   let offline=false
   const title = {...dotTitle,contentRating:'safe'}
@@ -498,8 +539,11 @@ test('the old standard shelf is a fallback only for the full selection',async t=
     if (offline) throw Error('offline')
     return {trending:[title],updates:[],newTitles:[]}
   }})
-  await books.discover(false,standard)
+  const original=await books.discover(false,standard)
+  t.mock.method(Date,'now',()=>original.updated+16*60_000)
   offline=true
+  assert.deepEqual(books.snapshot('discover',expanded),{...original,stale:true})
+  assert.equal(books.snapshot('discover',{content_rating:'safe'}),undefined)
   const saved=await books.discover(false,expanded)
   assert.equal(saved.cached,true)
   assert.deepEqual(saved.trending,[title])
