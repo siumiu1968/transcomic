@@ -1,6 +1,6 @@
 import sharp from 'sharp'
 import { addSeams, seamInstructions, type Seam } from './strip-seam.js'
-import { glossary, writtenChinese, hasDialect } from './gpt-continuity.js'
+import { glossary, writtenChinese, hasDialect, placedLine } from './gpt-continuity.js'
 import { changedMargins, type PageReport } from './gpt-repair.js'
 import { imageModel, type DialogueModel } from './image-api.js'
 import { bestLayout } from './image-layout.js'
@@ -61,7 +61,7 @@ export async function reviewSpread(original:DirectPage[],edited:Buffer[],context
     'Flag any vernacular Cantonese in the edited dialogue even if it appears in the script. Do not flag sound effects or grunts. Do not duplicate text belonging to adjacent slices of a continuous vertical strip.',
     'The supplied Traditional Chinese lines are the intended lettering; compare actual letters with the original image too. Flag any incorrect name, missing condition, material shift of meaning, new visible text invented from context or change of speaker. Return one entry per page. If any whole balloon was lost or duplicated, English dialogue remains, a name contradicts the glossary, a role or meaning is reversed, an important statement or negation is mistranslated, a figure or panel is missing, or labels are illegible, put a concise Traditional Chinese description of the specific issue and correction in problem. Otherwise problem must be empty. Be precise; ignore minor style, linework, typesetting and punctuation differences, page numbers, marks, credits and deliberately retained effects. Do not flag a name absent from the source.',
     'Retained sound effects never count as missing text. Do not supply glosses. Flag invented explanations of sound effects printed over the page as unwanted lettering.',
-    'Reject retained source dialogue with an added caption, new frame or detached translation. Check for text clipped by a page edge, including inside a connected balloon.',
+    'Only script text values should appear. Reject printed placement hints from at, retained source dialogue, new frames or detached translations. Check for text clipped by a page edge, including inside a connected balloon.',
     ...(original.some(p=>p.seams?.length)?[seamInstructions]:[]),
     ...(original.some(p=>p.seams?.some(edge=>edge.clean))?['A cut marked clean=true requires complete removal of BOTH halves of the source glyphs. Inspect the two candidate edges together. The owner must contain the entire approved line. Its continuation must have no clipped source strokes or duplicated dialogue. Report remaining fragments on the affected strip.']:[]),
   ].join(' ')
@@ -75,7 +75,7 @@ export async function reviewSpread(original:DirectPage[],edited:Buffer[],context
   const content:Record<string,unknown>[]=[{type:'input_text',text:JSON.stringify({glossary,recent:context.recent?.slice(-2)})}]
   for(const [i,page] of original.entries()){
     const inspectMargins=await changedMargins(page.image,edited[i])
-    content.push({type:'input_text',text:JSON.stringify({position:page.position,script:script?.[i],inspectMargins})},
+    content.push({type:'input_text',text:JSON.stringify({position:page.position,script:script?.[i]?.map(placedLine),inspectMargins})},
       await preview(page.image),await preview(edited[i]))
   }
   addSeams(content,original)

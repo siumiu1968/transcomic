@@ -899,7 +899,7 @@ test('a declined spread uses checked text once, including when adopted or resume
   for(const n of [1,2]){
     assert.equal(pages.get(n)?.url,undefined)
     assert.deepEqual(pages.get(n)?.notes,[{source:'',position:'右上',translation:'船長，出發吧！'}])
-    assert.equal(pages.get(n)?.inlineUrl,'/transcomic/api/premium/lettering/101/'+n+'?v='+job.id+'&layout=3')
+    assert.equal(pages.get(n)?.inlineUrl,'/transcomic/api/premium/lettering/101/'+n+'?v='+job.id+'&layout=4')
     assert.equal(batch.lettering(101,n,job.id)?.dialogue,1)
     assert.equal(batch.lettering(101,n,'outdated'),undefined)
   }
@@ -999,7 +999,12 @@ test('translation, proof and review constrain output to the actual batch, includ
       assert.match(body.instructions,/vernacular Cantonese/)
       if(name!=='review_spread')assert.match(JSON.stringify(body.input),/referenceOnly/)
       const {minItems,maxItems,items}=schema.properties.pages
-      if(name==='review_spread')assert.equal(items.properties.notes,undefined)
+      if(name==='review_spread'){
+        assert.equal(items.properties.notes,undefined)
+        const script=body.input[0].content.filter((p:{type:string})=>p.type==='input_text')
+          .map((p:{text:string})=>JSON.parse(p.text)).find((p:{position:number})=>p.position===positions[0]).script
+        assert.deepEqual(script,[{at:'右上',text:'你好'}])
+      }
       assert.equal(minItems,positions.length)
       assert.equal(maxItems,positions.length)
       assert.deepEqual(items.properties.position.enum,positions)
@@ -1011,10 +1016,31 @@ test('translation, proof and review constrain output to the actual batch, includ
     }
     const draft=await translatePanels(originals,context,settings.key,send)
     const proof=await proofread(originals,draft.pages,context,settings.key,send)
-    const checked=await reviewSpread(originals,originals.map(p=>p.image),context,settings.key,send)
+    const prompt=letteringPrompt(proof.pages,true,context)
+    assert.match(prompt,/"at":"右上","text":"你好"/)
+    assert.doesNotMatch(prompt,/右上・你好/)
+    const checked=await reviewSpread(originals,originals.map(p=>p.image),context,settings.key,send,proof.pages.map(p=>p.lines))
     assert.ok(checked.pages.every(row=>row.kind==='pass'))
     for(const {pages} of [draft,proof,checked])assert.deepEqual(pages.map(p=>p.position),positions)
   }
+})
+
+test('only an independently verified, intact punctuation-only page keeps its original',async()=>{
+  const image=await sharp({create:{width:90,height:135,channels:3,background:'white'}}).png().toBuffer()
+  const page={position:5,image,width:90,height:135,blank:false}
+  const draft:Lettering={position:5,kind:'letter',lines:['上方・⋮！？'],effects:[]}
+  const check=async(row=draft,p:DirectPage=page,complete=true,changes:{line:number;translation:string}[]=[],feedback='')=>{
+    const send=async()=>Response.json({status:'completed',output:[{content:[{type:'output_text',
+      text:JSON.stringify({pages:[{position:5,complete,changes}]})}]}]})
+    return (await proofread([p],[row],{story,number:3,terms:[]},settings.key,send,feedback)).pages[0]
+  }
+  assert.deepEqual(await check(),{position:5,kind:'art',lines:[],effects:[],journal:[]})
+  assert.equal((await check(draft,page,false)).kind,'unclear')
+  assert.equal((await check({...draft,lines:['中央・等……','左方・！？']})).kind,'letter')
+  assert.equal((await check({...draft,previousCut:'owner'})).kind,'letter')
+  assert.equal((await check(draft,{...page,adjusted:true})).kind,'letter')
+  assert.equal((await check(draft,page,true,[{line:1,translation:'……'}])).kind,'letter')
+  assert.equal((await check(draft,page,true,[],'請檢查原文')).kind,'letter')
 })
 
 test('wrong, missing and repeated review positions never pass as a matched pair',async()=>{

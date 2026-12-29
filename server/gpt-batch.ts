@@ -288,7 +288,7 @@ export class GptBatch {
       return [n,{
         version:r.job_id,
         url:r.file?'/transcomic/api/premium/batch/'+id+'/'+n+'?v='+r.job_id:undefined,
-        inlineUrl:notes.length?'/transcomic/api/premium/lettering/'+id+'/'+n+'?v='+r.job_id+'&layout=3':undefined,
+        inlineUrl:notes.length?'/transcomic/api/premium/lettering/'+id+'/'+n+'?v='+r.job_id+'&layout=4':undefined,
         notes,
       }] as const
     }))

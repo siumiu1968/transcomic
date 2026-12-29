@@ -1,5 +1,12 @@
 import type { JournalEntry, Story } from './gpt-story.js'
 
+// Keep the saved script format, but never ask the image model to copy a
+// string containing both a placement hint and printable dialogue.
+export function placedLine(line:string){
+  const split=line.indexOf('・')
+  return split>0?{at:line.slice(0,split),text:line.slice(split+1)}:{text:line}
+}
+
 export const writtenChinese='Use standard written Traditional Chinese (繁體中文書面語) throughout, including spoken dialogue, thoughts and captions. Never use vernacular Cantonese. Prefer 我們、他們、這個、沒有、不要、喜歡、甚麼時候. Keep emotional tone and natural interjections.'
 
 // Match distinctive words only. 係 in 關係/係數 and a standalone 唔… are valid.
