@@ -94,6 +94,7 @@
           channel.onDisconnect.addListener(()=>{
             if(port!==channel)return
             port=null
+            waiting=false
             resolve(false)
             if(!controller?.signal.aborted)reconnect()
           })
@@ -105,9 +106,16 @@
               return
             }
             if(msg.kind==='ready'){resolve(true);return}
-            const connection=controller.signal
-            if(connection.aborted||!paired)return
-            if(msg.kind==='verify'){waiting=msg.pending;display()}
+            // The owned tab can finish verification while the HTTP poll is
+            // reconnecting. Keep its state without reporting a connection yet.
+            if(msg.kind==='verify'){
+              waiting=msg.pending===true
+              if(paired)display()
+              else focus.hidden=!waiting
+              return
+            }
+            const connection=controller?.signal
+            if(!connection||connection.aborted||!paired)return
             if(msg.kind==='reply')void postReply(msg,connection).catch(()=>{if(!connection.aborted)reconnect()})
           })
         })

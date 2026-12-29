@@ -44,6 +44,14 @@ test('Mac reader lazy-loads in one unfocused window and respects verification, p
   app.use((_req,res,next)=>{res.locals.accountId=owner;res.set('X-Transcomic-Scope',owner);relay.run(owner,next)})
   let interrupt=false,grouped=false
   let phase='connect'
+  const statusPending=Promise.withResolvers<void>(),resumeStatus=Promise.withResolvers<void>()
+  app.get(base+'/status',async(_req,_res,next)=>{
+    if(phase==='verification during reconnect'){
+      statusPending.resolve()
+      await resumeStatus.promise
+    }
+    next()
+  })
   app.post(base+'/reply/:id',(req,_res,next)=>{
     if(req.body?.error&&req.body.error!=='verification'&&!phase.startsWith('manual '))t.diagnostic(phase+' '+req.body.error)
     next()
@@ -134,7 +142,26 @@ test('Mac reader lazy-loads in one unfocused window and respects verification, p
     assert.deepEqual(await run(()=>relay.verificationState(true)),{pending:true,mac:true})
     const auth=chrome.pages().find(tab=>tab.url()==='https://comix.li/title/ab')
     assert.ok(auth)
+    // The original tab can finish while the control page is between HTTP polls.
+    // Keep that update, but do not show a healthy connection before a new poll.
+    await page.bringToFront()
+    phase='verification during reconnect'
+    interrupt=true
+    relay.stop()
+    await page.getByText('正在連線',{exact:true}).waitFor({timeout:5000})
+    await statusPending.promise
+    const focusButton=page.getByRole('button',{name:'顯示驗證分頁'})
+    assert.equal(await focusButton.count(),1)
     await auth.setContent(book)
+    await focusButton.click({timeout:3000})
+    await auth.waitForFunction(()=>!document.hidden,undefined,{timeout:3000})
+    await focusButton.waitFor({state:'hidden',timeout:3000})
+    assert.equal(await page.getByText('正在連線',{exact:true}).count(),1)
+    phase='manual verification'
+    resumeStatus.resolve()
+    await ready()
+    assert.equal(await focusButton.count(),0)
+    assert.deepEqual(requests,['/title/ab'])
     assert.deepEqual(await run(()=>relay.verificationState(false)),{pending:false,completed:true,mac:true})
     phase='catalogue'
     assert.equal((await run(()=>relay.book('ab'))).chapters[0].id,45)
