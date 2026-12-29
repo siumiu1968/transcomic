@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test, { type TestContext } from 'node:test'
 import sharp from 'sharp'
+import { sourcePage } from '../src/api.js'
 import { Store } from './db.js'
 import { PageProblem, RetryLater } from './gpt-errors.js'
 import { vision } from './gpt-story.js'
@@ -977,10 +978,15 @@ test('a declined spread uses checked text once, including when adopted or resume
   assert.equal(job.status,'completed');assert.equal(job.printed,2);assert.equal(job.generated,0)
   assert.equal(log.edits,1);assert.equal(log.reviewed,0);assert.equal(log.proof,1)
   const pages=batch.pages(101,store.listPages(101))
+  // Feed the published URL to the reader so a layout change cannot silently break saved pages.
+  const fetch=t.mock.method(globalThis,'fetch',async()=>new Response('image',{headers:{'Content-Type':'image/png'}}))
   for(const n of [1,2]){
     assert.equal(pages.get(n)?.url,undefined)
     assert.deepEqual(pages.get(n)?.notes,[{source:'',position:'右上',translation:'船長，出發吧！'}])
     assert.equal(pages.get(n)?.inlineUrl,'/transcomic/api/premium/lettering/101/'+n+'?v='+job.id+'&layout=4')
+    const url=pages.get(n)!.inlineUrl!+(n===2?'&retry=1':'')
+    assert.equal((await sourcePage(url,new AbortController().signal)).type,'image/png')
+    assert.equal(fetch.mock.calls[n-1].arguments[0],url)
     assert.equal(batch.lettering(101,n,job.id)?.dialogue,1)
     assert.equal(batch.lettering(101,n,'outdated'),undefined)
   }

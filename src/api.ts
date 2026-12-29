@@ -121,7 +121,7 @@ function chapterImage(path:string) {
   return /^\/source-image\?chapterId=\d+&position=\d+(?:&retry=\d{1,16})?$/.test(path)
     || /^\/media\/(?:original|translated)\/\d+\/\d+(?:\?retry=\d{1,16})?$/.test(path)
     || /^\/media\/translated\/\d+\/\d+\?lang=(?:zh-Hant|zh-Hans|ja|ko)(?:&retry=\d{1,16})?$/.test(path)
-    || /^\/premium\/(?:batch|lettering)\/\d+\/\d+\?v=[a-f0-9-]{36}(?:&layout=[23])?(?:&retry=\d{1,16})?$/.test(path)
+    || /^\/premium\/(?:batch|lettering)\/\d+\/\d+\?v=[a-f0-9-]{36}(?:&layout=[234])?(?:&retry=\d{1,16})?$/.test(path)
     || /^\/premium\/[a-f0-9-]{36}\/pages\/\d+(?:\?retry=\d{1,16})?$/.test(path)
 }
 

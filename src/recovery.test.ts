@@ -323,8 +323,10 @@ test('a page response from another account is rejected before using a WebP body 
 
 test('a source URL outside the exact chapter image route never gets account headers',async t=>{
   const fetch=t.mock.method(globalThis,'fetch',async()=>new Response())
+  const lettering=batch.replace('/batch/','/lettering/')
   for(const url of ['https://example.com'+source,source+'&url=/private',source+'#extra',source+'&retry=x','/transcomic/api/jobs',
     'https://example.com'+cached,cached+'?url=other',cached+'?retry=1&retry=2',cached+'/../4',batch+'&extra=x',
+    lettering+'&layout=4&layout=4',lettering+'&layout=4&url=other',lettering+'&layout=40',lettering+'&layout=x',
     '/transcomic/api/premium/'+version+'/result','/transcomic/api/premium/batch','/transcomic/api/media/private/42/3']){
     await assert.rejects(sourcePage(url,new AbortController().signal),/無效頁面/)
     await assert.rejects(loadPageImage({} as HTMLImageElement,url,new AbortController().signal,false),/無效頁面/)
